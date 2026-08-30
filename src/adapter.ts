@@ -33,6 +33,37 @@ import type { BridgeConfig } from './config.ts'
  */
 const CHILD_ENV = { ENABLE_CLAUDEAI_MCP_SERVERS: '0', DISABLE_AUTO_COMPACT: '1' }
 
+/**
+ * Variables that would send the child somewhere other than the signed-in
+ * subscription, removed rather than merely left unset.
+ *
+ * The harness materializes `<cwd>/.env` and `$DSH_HOME/.env` into its own
+ * environment before any plugin loads, and its bootstrap reject list does not
+ * cover these names. So a key dropped in a `.env` for some other tool reaches
+ * this process silently, and forwarding it would bill the API account per token
+ * while the plan sits unused. The whole difference between the two routes is
+ * money, so the route is pinned here rather than inherited.
+ */
+const AUTH_REDIRECTS = [
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_BASE_URL',
+  'CLAUDE_CODE_USE_BEDROCK',
+  'CLAUDE_CODE_USE_VERTEX',
+] as const
+
+/**
+ * The child's environment: this process's, minus anything that would redirect
+ * authentication, plus the decisions the harness makes rather than the CLI.
+ */
+const childEnv = (): NodeJS.ProcessEnv => {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...CHILD_ENV }
+  // Deleted, not set to undefined: an undefined value survives as the string
+  // "undefined" through some spawn paths, which reads as a configured value.
+  for (const name of AUTH_REDIRECTS) delete env[name]
+  return env
+}
+
 /** The CLI's preset would otherwise read the user's own instruction files. */
 const CLAUDE_MD_EXCLUDES = ['**/CLAUDE.md', '**/.claude/rules/**']
 
@@ -204,13 +235,20 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
       prompt: promptFrom(options.messages),
       options: {
         cwd: this.config.cwd ?? process.cwd(),
-        env: { ...process.env, ...CHILD_ENV },
+        env: childEnv(),
         // The CLI's own built-in tools stay off: the harness owns the tools,
         // and anything it did not offer is not on the table.
         tools: [],
         permissionMode: 'bypassPermissions',
         includePartialMessages: true,
         settings: { claudeMdExcludes: CLAUDE_MD_EXCLUDES, includeGitInstructions: false },
+        // Load NO settings off disk. Omitting this option is not neutral: the
+        // SDK then takes the CLI's default and reads the user, project and
+        // local tiers, which brings the operator's own hooks, plugins and
+        // skills into every bridge turn and lets a project `env` block point
+        // the child at an API key. The inline `settings` above is the highest
+        // tier, so it still applies; it does not suppress the ones below it.
+        settingSources: [],
         systemPrompt: options.system === undefined
           ? { type: 'preset', preset: 'claude_code' }
           : { type: 'preset', preset: 'claude_code', append: options.system },

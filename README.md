@@ -10,7 +10,16 @@ dsh plugin --profile web add dsh-claude-bridge
 
 Restart `dsh`. It registers one provider route, `claude-bridge`, and does not disable anything: it sits beside whatever else serves models and is chosen per agent by provider id.
 
-You need the `claude` CLI installed and already signed in. This bridge does not authenticate; it uses the session the CLI already holds.
+You need to be signed in to Claude Code already. This bridge does not authenticate: it runs a CLI
+that reads the credential `claude` login wrote, at `~/.claude/.credentials.json` (or
+`$CLAUDE_CONFIG_DIR/.credentials.json`). Sign in with `claude` in a terminal, then `/login` there.
+
+The CLI it runs is the one bundled with the Agent SDK, not whatever `claude` is on your PATH; PATH is
+not consulted. Only the credential file is shared. Set `pathToClaudeCodeExecutable` to run a
+different binary.
+
+Settings are not read off disk. The child loads no user, project or local `settings.json`, so your own
+hooks, plugins and skills stay out of it, and a stray `env` block cannot move the route off your plan.
 
 ## Why not just sign in to Anthropic
 
