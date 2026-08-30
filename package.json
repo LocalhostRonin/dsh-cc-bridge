@@ -2,19 +2,41 @@
   "name": "dsh-claude-bridge",
   "version": "0.1.0",
   "description": "Use a Claude Pro or Max subscription as a DeepSeek Harness model provider, by driving the Claude Code CLI through the Agent SDK.",
-  "keywords": ["dsh-plugin", "dsh", "anthropic", "claude", "llm", "provider"],
+  "keywords": [
+    "dsh-plugin",
+    "dsh",
+    "anthropic",
+    "claude",
+    "llm",
+    "provider"
+  ],
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
   "exports": {
-    ".": { "types": "./lib/index.d.ts", "default": "./lib/index.js" },
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
     "./package.json": "./package.json"
   },
-  "files": ["lib", "src", "cordis.patch.yml", "README.md", "LICENSE"],
+  "files": [
+    "lib",
+    "src",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
   "license": "MIT",
   "author": "Shane Conner",
-  "engines": { "node": "^22.19.0 || >=24.0.0" },
-  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.141",
     "@modelcontextprotocol/sdk": "^1.0.0",
@@ -24,10 +46,19 @@
     "@deepseek-ai/cordis": "*",
     "@deepseek-ai/dsh-llm": "*"
   },
-  "devDependencies": { "typescript": "^5.9.0", "@types/node": "^24.0.0" },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json --noCheck",
     "check": "tsc -p tsconfig.json --noEmit 2>&1 | grep \"^src/\" && exit 1 || exit 0",
     "prepack": "npm run check && npm run build"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shaneconner/dsh-claude-bridge.git"
+  },
+  "bugs": "https://github.com/shaneconner/dsh-claude-bridge/issues",
+  "homepage": "https://github.com/shaneconner/dsh-claude-bridge#readme"
 }

@@ -14,7 +14,7 @@ You need the `claude` CLI installed and already signed in. This bridge does not 
 
 ## Why not just sign in to Anthropic
 
-The harness can already do that, and it works. [`dsh-login`](https://www.npmjs.com/package/dsh-login) reaches the OAuth flow labelled "Anthropic (Claude Pro/Max)" that the harness registers.
+The harness can already do that, and it works. [`dsh-provider-login`](https://www.npmjs.com/package/dsh-provider-login) reaches the OAuth flow labelled "Anthropic (Claude Pro/Max)" that the harness registers.
 
 The difference is billing, not capability. Per Pi's documentation of the same underlying library, third-party harness usage through that route **draws from extra usage and is billed per token, not against Claude plan limits**. Driving the CLI through the Agent SDK is the mechanism that lands usage on the plan instead.
 
