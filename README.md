@@ -41,7 +41,13 @@ So the query is not closed when the first `stream()` returns. It is parked, with
 
 A result can also arrive before the CLI has got round to asking for it, so delivery and waiting are decoupled: whichever comes second finds the other. Assuming an order there deadlocks the pair.
 
+What a parked round is waiting for is the set of calls the adapter reported to the harness, not the set the child has dispatched. Those differ on every parallel round, because the child dispatches its calls one at a time while the harness answers all of them in one message. Gating on the dispatched set drops the answers to the rest, and nothing carries them again.
+
 **A named limitation on history.** The CLI owns its own session history, and the faithful way to carry a conversation into it is to write its session file and resume. This build states the turns inline in the prompt instead. The model sees the whole conversation, but the CLI's prefix cache sees a new one each turn: correct, and expensive, in that order. Within a single tool round the query stays open, so that round does reuse the cache.
+
+**Cancelling.** The harness cancels by abandoning the stream, so that is where the child is ended: the abort reaches it directly rather than only through a control request it has to be well enough to answer, and an interrupt that is not acknowledged within five seconds stops being waited on. Otherwise a cancelled turn keeps running to completion, on your plan.
+
+**Concurrency.** Sessions are held per harness session id, but a call that offers no tools never takes one: with no MCP server it cannot park, so it runs detached and cannot evict a round parked under the same id. The shipped session-title provider issues exactly that call, concurrently, under the live turn's own id.
 
 ## Configuration
 
@@ -52,13 +58,26 @@ A result can also arrive before the CLI has got round to asking for it, so deliv
     # Ask for the 1M window. Off by default: outside a Max plan it draws extra
     # usage, which is the exact thing this bridge exists to avoid.
     longContext: false
-    # The claude executable, when it is not where the SDK looks.
+    # Run a different claude binary. PATH is not consulted; left unset, the SDK
+    # runs the one bundled in its own dependency.
     pathToClaudeCodeExecutable: /home/you/.local/bin/claude
     # Working directory for the CLI child. Defaults to the harness process's.
     cwd: /home/you/project
 ```
 
-Two decisions are taken for you and are not options. The CLI child runs with `ENABLE_CLAUDEAI_MCP_SERVERS=0` and `DISABLE_AUTO_COMPACT=1`, and its preset is told to exclude `CLAUDE.md` and `.claude/rules`. Each hands a decision back to the harness that the CLI would otherwise make for itself: the harness owns tool discovery, compaction, and context files.
+Some decisions are taken for you and are not options. The CLI child runs with `ENABLE_CLAUDEAI_MCP_SERVERS=0` and `DISABLE_AUTO_COMPACT=1`, its preset is told to exclude `CLAUDE.md` and `.claude/rules`, and it loads no settings files at all. Each hands a decision back to the harness that the CLI would otherwise make for itself: the harness owns tool discovery, compaction, and context files.
+
+The variables that would move the child onto a different account, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_BEDROCK` and `CLAUDE_CODE_USE_VERTEX`, are removed from its environment rather than forwarded. The harness materializes `<cwd>/.env` and `$DSH_HOME/.env` into its own environment before any plugin loads, so one of these left in a `.env` for another tool would otherwise reach the child and bill per token.
+
+## Development
+
+```sh
+npm run check   # typecheck
+npm test        # the gate suite
+npm run build   # emit lib/
+```
+
+The suite covers the orderings the two sides can arrive in, which is where every real defect here has been. The adapter tests replace the CLI but not its tool calls: a genuine MCP client drives the server the adapter builds, through the same handler and the same tool-use id pairing the CLI uses.
 
 ## License
 

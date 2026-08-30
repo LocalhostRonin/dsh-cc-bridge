@@ -19,8 +19,7 @@ import type {
 import { MODELS, EFFORT, cliModelId, contextWindowFor } from './models.ts'
 import { createToolServer } from './tools.ts'
 import type { McpResult } from './tools.ts'
-import { SessionStore } from './session.ts'
-import type { BridgeSession } from './session.ts'
+import { BridgeSession, SessionStore } from './session.ts'
 import type { BridgeConfig } from './config.ts'
 
 /**
@@ -85,7 +84,28 @@ const textOf = (content: readonly ContentBlock[]): string => content
 const promptFrom = (messages: readonly { role: string; content: ContentBlock[] }[]): string => {
   const turns: string[] = []
   for (const message of messages) {
-    const text = textOf(message.content)
+    const lines: string[] = []
+    for (const block of message.content) {
+      if (block.type === 'text') { lines.push(block.text); continue }
+      // A tool call and its result are the record of what the model already
+      // learned. Keeping only text blocks dropped both, so a turn that read a
+      // file came back with no trace of having read it and the model answered
+      // from nothing. They are stated rather than replayed, because the CLI
+      // owns its own tool history and this prompt cannot reach into it.
+      if (block.type === 'tool-call') {
+        lines.push(`[called ${block.name} with ${block.arguments}]`)
+        continue
+      }
+      if (block.type === 'tool-result') {
+        const body = textOf(block.content) || '(no output)'
+        lines.push(`[${block.isError === true ? 'that call failed' : 'that call returned'}: ${body}]`)
+        continue
+      }
+      // Reasoning stays out: it is the model's own scratch work, not shared
+      // conversation. Anything else is named so the turn is not silently empty.
+      if (block.type !== 'reasoning') lines.push(`[${block.type} content]`)
+    }
+    const text = lines.filter(line => line.length > 0).join('\n')
     if (!text) continue
     turns.push(message.role === 'assistant' ? `Assistant: ${text}` : `Human: ${text}`)
   }
@@ -114,9 +134,9 @@ const usageFrom = (raw: Record<string, unknown> | undefined): TokenUsage => {
  *
  * The harness delivers a result by appending a message and calling `stream()`
  * again, so "what is new since the CLI asked" is read off the messages rather
- * than tracked separately. Only ids the session is actually waiting on are
- * taken, which is what keeps a replayed conversation from re-delivering a
- * round that already closed.
+ * than tracked separately. `wanted` is the set the adapter announced for the
+ * parked round, which both keeps a replayed conversation from re-delivering a
+ * round that already closed AND covers calls the child has not dispatched yet.
  */
 const resultsFor = (
   messages: readonly { content: ContentBlock[] }[],
@@ -201,28 +221,58 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
    */
   async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     const key = String(options.sessionId ?? 'default')
-    const existing = this.sessions.get(key)
 
+    /*
+     * A call offering no tools can never park: with no MCP server there is
+     * nothing for the child to block in, so it runs to completion in one pass.
+     * It therefore has no claim on the session key and must not evict a round
+     * parked under it. This is not hypothetical. The shipped session-title
+     * provider fires a toolless call from `onRequestHeader`, concurrently with
+     * the turn it is titling and under that turn's own session id.
+     */
+    if ((options.tools ?? []).length === 0) {
+      yield * this.consume(key, await this.begin(key, options, false), options)
+      return
+    }
+
+    const existing = this.sessions.get(key)
     if (existing !== undefined && existing.awaitingResults) {
-      const results = resultsFor(options.messages, existing.outstanding)
+      const results = resultsFor(options.messages, existing.expected)
       if (results.size > 0) {
+        /*
+         * Every result this call carries is handed over, including ones whose
+         * MCP handler has not run yet: those wait in `delivered` and are
+         * collected when it does. Keeping only the dispatched subset stranded
+         * the rest permanently, because the harness appends each result once
+         * and this is the only call that ever carries it. Two calls in one
+         * message hit that every time, since the child dispatches them one at
+         * a time and the second was always still undispatched here.
+         */
         for (const [id, result] of results) existing.deliver(id, result)
         yield * this.consume(key, existing, options)
         return
       }
       // Waiting on results that this call does not carry: the round cannot be
       // resumed and cannot be left parked, so it ends rather than deadlocking.
-      await this.sessions.drop(key)
+      await this.sessions.drop(key, existing)
     } else if (existing !== undefined) {
-      await this.sessions.drop(key)
+      await this.sessions.drop(key, existing)
     }
 
-    yield * this.consume(key, await this.begin(key, options), options)
+    yield * this.consume(key, await this.begin(key, options, true), options)
   }
 
-  /** Start a CLI query and the tool server it answers through. */
-  private async begin(key: string, options: GenerateOptions): Promise<BridgeSession> {
-    const session = this.sessions.open(key)
+  /**
+   * Start a CLI query and the tool server it answers through.
+   *
+   * @param store - whether this session takes the session key. Only a call that
+   *   can park needs to be findable by a later one; a toolless call is detached
+   *   so it cannot evict a round parked under the same id.
+   */
+  private async begin(
+    key: string, options: GenerateOptions, store: boolean,
+  ): Promise<BridgeSession> {
+    const session = store ? this.sessions.open(key) : new BridgeSession()
     const tools = options.tools ?? []
     const server = tools.length === 0
       ? undefined
@@ -231,9 +281,16 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
 
     const longContext = this.config.longContext === true
     const effort = options.reasoningEffort === undefined ? undefined : EFFORT[options.reasoningEffort]
+    /*
+     * The child's own abort route. Without it the only teardown is a control
+     * request the child has to be well enough to answer, which is exactly what
+     * is not true when teardown is needed.
+     */
+    const controller = new AbortController()
     const sdk = query({
       prompt: promptFrom(options.messages),
       options: {
+        abortController: controller,
         cwd: this.config.cwd ?? process.cwd(),
         env: childEnv(),
         // The CLI's own built-in tools stay off: the harness owns the tools,
@@ -267,6 +324,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
 
     session.iterator = (sdk as AsyncIterable<unknown>)[Symbol.asyncIterator]()
     session.interrupt = async () => { await (sdk as { interrupt?: () => Promise<void> }).interrupt?.() }
+    session.abort = () => controller.abort()
     return session
   }
 
@@ -290,6 +348,21 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     const parts: string[] = []
     let sawToolCall = false
     let closed = false
+    /*
+     * Whether this turn ended by parking a live round. It is the one ending
+     * that must NOT reap the session, and it has to be distinguished from
+     * abandonment: the harness cancels by calling `.return()` on this
+     * generator while it is suspended at a yield, which runs the `finally`
+     * below with the loop never having ended. Keying that on `closed` reaped
+     * nothing, so an aborted turn left the child running to completion,
+     * billing the plan after the user pressed Stop.
+     */
+    let parked = false
+    const announced: string[] = []
+    // The harness's abort has to reach the child, not just this loop: once
+    // suspended in `next()` nothing here runs again until the child speaks.
+    const onAbort = (): void => session.abort?.()
+    options.signal?.addEventListener('abort', onAbort, { once: true })
 
     try {
       while (true) {
@@ -319,6 +392,10 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
             sawToolCall = true
             const reported = String(block['name'] ?? '')
             call = { id: String(block['id'] ?? ''), name: session.toolNames?.(reported) ?? reported }
+            // What the harness is about to be told to answer. Recorded here,
+            // not when the child dispatches the call, so the round's expected
+            // set is complete before the first result can come back.
+            announced.push(call.id)
             yield { type: 'block-start', index, blockType: 'tool-call' }
           } else {
             kind = block?.['type'] === 'thinking' ? 'reasoning' : 'text'
@@ -403,6 +480,8 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         if (event['type'] === 'message_stop' && sawToolCall) {
           // The harness's turn ends here; the CLI's does not. Leave the session
           // parked so the next call can hand the results back into it.
+          session.expect(announced)
+          parked = true
           yield { type: 'usage', usage: usage ?? { inputTokens: 0, outputTokens: 0 } }
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
           return
@@ -410,11 +489,15 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
       }
       closed = true
     } catch (error) {
+      // The reap belongs to `finally`, which runs on this path too and is the
+      // only one that also covers abandonment.
       closed = true
-      await this.sessions.drop(key)
       throw error
     } finally {
-      if (closed) await this.sessions.drop(key)
+      options.signal?.removeEventListener('abort', onAbort)
+      // Anything that is not a parked round is finished with this child, and
+      // that includes being abandoned mid-stream.
+      if (!parked) await this.sessions.drop(key, session)
     }
 
     yield { type: 'usage', usage: usage ?? { inputTokens: 0, outputTokens: 0 } }

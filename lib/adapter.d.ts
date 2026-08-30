@@ -47,7 +47,13 @@ export declare class ClaudeBridgeAdapter extends LlmAdapter {
      * handler.
      */
     stream(options: GenerateOptions): AsyncIterable<StreamChunk>;
-    /** Start a CLI query and the tool server it answers through. */
+    /**
+     * Start a CLI query and the tool server it answers through.
+     *
+     * @param store - whether this session takes the session key. Only a call that
+     *   can park needs to be findable by a later one; a toolless call is detached
+     *   so it cannot evict a round parked under the same id.
+     */
     private begin;
     /**
      * Read the CLI's stream until this harness turn ends.

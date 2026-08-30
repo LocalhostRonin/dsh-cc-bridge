@@ -1,6 +1,6 @@
 {
   "name": "dsh-claude-bridge",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Use a Claude Pro or Max subscription as a DeepSeek Harness model provider, by driving the Claude Code CLI through the Agent SDK.",
   "keywords": [
     "dsh-plugin",
@@ -53,7 +53,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.json --noCheck",
     "check": "tsc -p tsconfig.json --noEmit 2>&1 | grep \"^src/\" && exit 1 || exit 0",
-    "prepack": "npm run check && npm run build"
+    "prepack": "npm run check && npm run test && npm run build",
+    "test": "node --test tests/session.test.mjs && node --experimental-test-module-mocks --test tests/adapter.test.mjs"
   },
   "repository": {
     "type": "git",
