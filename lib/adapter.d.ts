@@ -1,0 +1,61 @@
+/**
+ * A DeepSeek Harness LLM adapter that answers through the Claude Code CLI.
+ *
+ * WHY THIS EXISTS AND WHY IT IS NOT pi-ai's `anthropic` ROUTE. The harness can
+ * already sign in to Anthropic with a Pro or Max account, and that route works.
+ * It bills per token from extra usage rather than against the plan. Driving the
+ * CLI through the Agent SDK is the mechanism that draws on the plan instead, so
+ * the difference between the two routes is money, not capability.
+ *
+ * @module dsh-claude-bridge/adapter
+ */
+import { LlmAdapter } from '@deepseek-ai/dsh-llm';
+import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm';
+import type { BridgeConfig } from './config.ts';
+export declare class ClaudeBridgeAdapter extends LlmAdapter {
+    private readonly config;
+    private readonly sessions;
+    constructor(config: BridgeConfig);
+    /** Drop every parked CLI child. Called when the plugin is disposed. */
+    dispose(): Promise<void>;
+    providerInfo(provider: string): LlmProviderInfo;
+    listModels(provider: string): Promise<readonly LlmModelInfo[]>;
+    resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo>;
+    /**
+     * Bind model metadata and the dispatch that follows it to one generation.
+     *
+     * DEFINED HERE RATHER THAN INHERITED. `@deepseek-ai/dsh-llm` 0.1.1-rc.2 ships
+     * two builds of `LlmAdapter`, and only one carries a default `prepareCall`:
+     * the runtime that calls it lives in `lib/types/`, while the package root
+     * resolves to `lib/`, whose base class has no such method. An adapter that
+     * relies on inheriting it registers cleanly, answers `listModels` and
+     * `resolveModel`, and then fails on the first real call with
+     * "adapter.prepareCall is not a function". Stating it costs three lines and
+     * does not care which build wins. The types the package root exposes do not
+     * declare it either, so it carries no `override`.
+     */
+    prepareCall(provider: string, model: string, _signal?: AbortSignal): Promise<{
+        model: LlmResolvedModelInfo;
+        stream: (options: GenerateOptions) => AsyncIterable<StreamChunk>;
+    }>;
+    /**
+     * Stream one call, resuming a parked tool round when there is one.
+     *
+     * The harness's half of a tool round is two calls; the CLI's half is one call
+     * that never ended. Which of those this is gets decided first, because a fresh
+     * query here would abandon a child that is still blocked inside our own MCP
+     * handler.
+     */
+    stream(options: GenerateOptions): AsyncIterable<StreamChunk>;
+    /** Start a CLI query and the tool server it answers through. */
+    private begin;
+    /**
+     * Read the CLI's stream until this harness turn ends.
+     *
+     * A turn that ended in tool use RETURNS WITHOUT CLOSING the session: the child
+     * is still parked inside our MCP handler and the next call resumes it here.
+     * Any other ending closes it, because nothing is coming back for it.
+     */
+    private consume;
+}
+//# sourceMappingURL=adapter.d.ts.map
