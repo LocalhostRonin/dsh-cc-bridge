@@ -73,7 +73,7 @@ class FakeQuery {
 const calls = []
 
 mock.module('@anthropic-ai/claude-agent-sdk', {
-  exports: {
+  namedExports: {
     query: ({ prompt, options }) => {
       const fake = new FakeQuery()
       const record = { prompt, options, fake, aborted: false }
