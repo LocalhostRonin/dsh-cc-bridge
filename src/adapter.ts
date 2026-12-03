@@ -263,6 +263,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
          * message hit that every time, since the child dispatches them one at
          * a time and the second was always still undispatched here.
          */
+        existing.unwatchCancel()
         for (const [id, result] of results) existing.deliver(id, result)
         yield * this.consume(key, existing, options)
         return
@@ -510,9 +511,16 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
       throw error
     } finally {
       options.signal?.removeEventListener('abort', onAbort)
-      // Anything that is not a parked round is finished with this child, and
-      // that includes being abandoned mid-stream.
-      if (!parked) await this.sessions.drop(key, session)
+      if (parked) {
+        // No stream() reads the child while the host runs the tools, so the
+        // listener above is gone exactly when a Stop would need it. The turn's
+        // signal outlives this call, so the session watches it until it resumes.
+        session.watchCancel(options.signal, () => { void this.sessions.drop(key, session) })
+      } else {
+        // Anything that is not a parked round is finished with this child, and
+        // that includes being abandoned mid-stream.
+        await this.sessions.drop(key, session)
+      }
     }
 
     yield { type: 'usage', usage: usage ?? { inputTokens: 0, outputTokens: 0 } }

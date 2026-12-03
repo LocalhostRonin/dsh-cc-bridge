@@ -36,6 +36,22 @@ import type { McpResult } from './tools.ts'
 type Waiter = (result: McpResult) => void
 
 /**
+ * Where a session is in its life. A closed session has been ended and takes no
+ * further waiters, and it cannot carry a cancel guard, because the guard lives
+ * only in the open state.
+ */
+type State =
+  /** `unwatch` detaches the cancel guard, and is present only while one is armed. */
+  | { kind: 'open'; unwatch?: () => void }
+  | { kind: 'closed' }
+
+/** What the CLI's handler is answered with once the harness has ended its call. */
+const ended = (): McpResult => ({
+  content: [{ type: 'text', text: 'the harness ended this call' }],
+  isError: true,
+})
+
+/**
  * Longest to wait for a child to acknowledge an interrupt before abandoning it.
  *
  * `interrupt()` resolves on a matching control response, on a write failure, or
@@ -61,6 +77,7 @@ const withTimeout = async (work: Promise<void>, ms: number): Promise<void> => {
 }
 
 export class BridgeSession {
+  private state: State = { kind: 'open' }
   /** Handlers parked inside the CLI's query, by tool-use id. */
   private readonly waiting = new Map<string, Waiter>()
   /** Results that arrived before the handler that wants them. */
@@ -95,6 +112,10 @@ export class BridgeSession {
    * so this promise is what keeps the CLI's query parked.
    */
   awaitResult(toolUseId: string): Promise<McpResult> {
+    // The child can dispatch a call after the harness has ended the round, in
+    // the window while close() still waits on the interrupt. Parking it would
+    // hold the query open for a result that is never coming.
+    if (this.state.kind === 'closed') return Promise.resolve(ended())
     this.outstanding.add(toolUseId)
     const early = this.delivered.get(toolUseId)
     if (early !== undefined) {
@@ -134,12 +155,39 @@ export class BridgeSession {
     return this.expected.size > 0 || this.waiting.size > 0 || this.outstanding.size > 0
   }
 
+  /**
+   * Run `onCancel` when `signal` aborts, for as long as this round stays parked.
+   *
+   * The harness aborts one signal for a whole turn, and a tool round is the
+   * stretch of that turn where no `stream()` is reading the child. Without this
+   * the child sits idle until the next prompt or shutdown.
+   */
+  watchCancel(signal: AbortSignal | undefined, onCancel: () => void): void {
+    if (this.state.kind === 'closed' || signal === undefined) return
+    this.unwatchCancel()
+    // A cancel that landed before the guard was armed will not fire again.
+    if (signal.aborted) { onCancel(); return }
+    signal.addEventListener('abort', onCancel, { once: true })
+    this.state = { kind: 'open', unwatch: () => signal.removeEventListener('abort', onCancel) }
+  }
+
+  /** Disarm the cancel guard, as when the parked round resumes. */
+  unwatchCancel(): void {
+    if (this.state.kind !== 'open') return
+    this.state.unwatch?.()
+    this.state = { kind: 'open' }
+  }
+
   /** End the CLI child and drop everything parked on it. */
   async close(): Promise<void> {
+    // Closed first, before any await: the child may dispatch calls while the
+    // interrupt below is outstanding, and they must be answered, not parked.
+    this.unwatchCancel()
+    this.state = { kind: 'closed' }
     // Anything still parked is answered rather than left hanging: an unresolved
     // MCP handler keeps the child alive and the interrupt below never lands.
     for (const [id, waiter] of this.waiting) {
-      waiter({ content: [{ type: 'text', text: 'the harness ended this call' }], isError: true })
+      waiter(ended())
       this.waiting.delete(id)
     }
     this.waiting.clear()

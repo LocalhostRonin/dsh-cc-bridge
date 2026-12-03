@@ -31,6 +31,7 @@
  */
 import type { McpResult } from './tools.ts';
 export declare class BridgeSession {
+    private state;
     /** Handlers parked inside the CLI's query, by tool-use id. */
     private readonly waiting;
     /** Results that arrived before the handler that wants them. */
@@ -74,6 +75,16 @@ export declare class BridgeSession {
      * between reporting a call and the child dispatching it.
      */
     get awaitingResults(): boolean;
+    /**
+     * Run `onCancel` when `signal` aborts, for as long as this round stays parked.
+     *
+     * The harness aborts one signal for a whole turn, and a tool round is the
+     * stretch of that turn where no `stream()` is reading the child. Without this
+     * the child sits idle until the next prompt or shutdown.
+     */
+    watchCancel(signal: AbortSignal | undefined, onCancel: () => void): void;
+    /** Disarm the cancel guard, as when the parked round resumes. */
+    unwatchCancel(): void;
     /** End the CLI child and drop everything parked on it. */
     close(): Promise<void>;
 }

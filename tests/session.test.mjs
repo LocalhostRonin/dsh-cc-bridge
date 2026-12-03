@@ -105,3 +105,39 @@ test('dropping the current holder releases the key', async () => {
   await store.drop('S', session)
   assert.equal(store.get('S'), undefined)
 })
+
+/** Fail instead of hanging when a handler that should be answered is not. */
+const within = (promise, ms = 1000) => {
+  let timer
+  const expiry = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`still pending after ${ms}ms`)), ms)
+  })
+  return Promise.race([promise, expiry]).finally(() => clearTimeout(timer))
+}
+
+test('a handler that registers after close is answered with the close text, not parked', async () => {
+  const session = new BridgeSession()
+  session.expect(['toolu_1'])
+  const parked = session.awaitResult('toolu_1')
+  await session.close()
+  const answeredAtClose = await parked
+
+  const late = await within(session.awaitResult('toolu_2'))
+  assert.deepEqual(late, answeredAtClose)
+  assert.equal(late.isError, true)
+  assert.equal(session.awaitingResults, false, 'a closed session expects nothing from the harness')
+})
+
+test('close ends the session before it waits on the child', async () => {
+  const session = new BridgeSession()
+  let acknowledge
+  session.interrupt = () => new Promise(resolve => { acknowledge = resolve })
+
+  const closing = session.close()
+  // The interrupt is outstanding, so the child may still be dispatching calls.
+  const late = await within(session.awaitResult('toolu_1'))
+  assert.equal(late.isError, true)
+
+  acknowledge()
+  await closing
+})

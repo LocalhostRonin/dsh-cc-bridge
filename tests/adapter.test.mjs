@@ -12,6 +12,7 @@
 
 import { test, mock } from 'node:test'
 import assert from 'node:assert/strict'
+import { getEventListeners } from 'node:events'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { ToolCallId, createAssistantMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm'
@@ -177,6 +178,49 @@ const within = (promise, ms = 1000) => {
 const queriesStarted = async (count, ms = 200) => {
   const deadline = Date.now() + ms
   while (calls.length < count && Date.now() < deadline) await new Promise(resolve => setImmediate(resolve))
+}
+
+/** Poll until `predicate` holds, failing with `message` instead of hanging when it never does. */
+const eventually = async (predicate, message, ms = 1000) => {
+  const deadline = Date.now() + ms
+  while (!predicate()) {
+    assert.ok(Date.now() < deadline, message)
+    await new Promise(resolve => setTimeout(resolve, 2))
+  }
+}
+
+/** What a handler was answered with, or a marker when it is still parked after `ms`. */
+const outcomeOf = (handler, ms = 300) => Promise.race([
+  handler.then(result => result.content[0].text, error => `rejected: ${error.message}`),
+  new Promise(resolve => setTimeout(() => resolve('still parked'), ms)),
+])
+
+/** What the session answers a call it can no longer serve. */
+const ENDED = 'the harness ended this call'
+
+const abortListeners = signal => getEventListeners(signal, 'abort').length
+
+/** A round of calls parked under the default session, as the host sees it once the first stream() returns. */
+const parkRound = async (adapter, ids, extra = {}) => {
+  const tools = [TOOL('alpha')]
+  const first = drain(adapter.stream(baseOptions({ tools, ...extra })))
+  const round = calls.at(-1)
+  round.fake.pushToolCalls(ids.map(id => ({ id, name: 'alpha' })))
+  await first
+  return {
+    tools,
+    round,
+    client: await clientFor(round),
+    history: [ask('go'), calledTools(ids.map(id => ({ id, name: 'alpha' })))],
+  }
+}
+
+/** Answer the query the adapter started last, and let its stream finish. */
+const finishFresh = async next => {
+  const fresh = calls.at(-1)
+  fresh.fake.pushText('fresh')
+  fresh.fake.end()
+  await next
 }
 
 test.beforeEach(() => { calls.length = 0 })
@@ -477,4 +521,182 @@ test('a failed tool result is carried as a failure, not as output', async () => 
   calls[0].fake.pushText('ok')
   calls[0].fake.end()
   await stream
+})
+
+test('cancelling while a tool round is parked ends the child', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const controller = new AbortController()
+  const parked = await parkRound(adapter, ['toolu_A'], { signal: controller.signal })
+  const dispatched = callTool(parked.client, 'alpha', 'toolu_A')
+
+  // The host is running the tool, so no stream() is in flight when Stop lands.
+  controller.abort()
+
+  await eventually(
+    () => parked.round.fake.interrupted && parked.round.aborted,
+    'the parked child was not ended after the signal aborted',
+  )
+  assert.equal(await outcomeOf(dispatched), ENDED, 'the handler that kept the query parked was released')
+})
+
+test('a cancel that lands as the round parks still ends the child', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const controller = new AbortController()
+  const iterator = adapter.stream(baseOptions({
+    tools: [TOOL('alpha')], signal: controller.signal,
+  }))[Symbol.asyncIterator]()
+
+  let step = iterator.next()
+  const round = calls[0]
+  round.fake.pushToolCalls([{ id: 'toolu_A', name: 'alpha' }])
+  while ((await step).value.type !== 'usage') step = iterator.next()
+
+  // Suspended at a yield of the finished turn, which is where the host
+  // abandons a generator when the signal has already fired.
+  controller.abort()
+  await iterator.return()
+
+  await eventually(() => round.fake.interrupted, 'the parked child was not interrupted')
+})
+
+test('a parked round holds one abort listener, passed on when it resumes and gone when the turn ends', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const controller = new AbortController()
+  const parked = await parkRound(adapter, ['toolu_A'], { signal: controller.signal })
+  assert.equal(abortListeners(controller.signal), 1, 'the parked round watches the signal')
+
+  const dispatched = callTool(parked.client, 'alpha', 'toolu_A')
+  const resumed = drain(adapter.stream(baseOptions({
+    tools: parked.tools,
+    signal: controller.signal,
+    messages: [...parked.history, answer('toolu_A', 'answer-A')],
+  })))
+
+  // The handler is answered by the resumed call, so that call is reading the child by now.
+  await within(dispatched)
+  assert.equal(abortListeners(controller.signal), 1, 'the resumed call watches it, and the parked guard is released')
+  parked.round.fake.pushText('done')
+  parked.round.fake.end()
+  await resumed
+  assert.equal(abortListeners(controller.signal), 0, 'nothing is left on the signal once the turn is over')
+})
+
+test('an abandoned parked round releases its abort listener', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const controller = new AbortController()
+  const parked = await parkRound(adapter, ['toolu_A'], { signal: controller.signal })
+
+  const next = drain(adapter.stream(baseOptions({
+    tools: parked.tools,
+    signal: controller.signal,
+    messages: [...parked.history, answer('toolu_A', 'Error: tool call aborted', true), ask('NEW')],
+  })))
+  await queriesStarted(2)
+  await finishFresh(next)
+
+  assert.equal(abortListeners(controller.signal), 0)
+})
+
+test('a handler that registers after the host ended the round is answered, not parked: cancelled tool, then a new prompt', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+
+  const next = drain(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [...parked.history, answer('toolu_A', 'Error: tool call aborted', true), ask('NEW')],
+  })))
+  await queriesStarted(2)
+  const late = await outcomeOf(callTool(parked.client, 'alpha', 'toolu_A'))
+  await finishFresh(next)
+
+  assert.equal(late, ENDED)
+})
+
+test('a handler that registers while the old round is still being ended is answered at once', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+  // A child that takes its time to acknowledge the interrupt.
+  let acknowledge
+  parked.round.fake.interrupt = () => new Promise(resolve => {
+    parked.round.fake.interrupted = true
+    acknowledge = resolve
+  })
+
+  const next = drain(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [...parked.history, answer('toolu_A', 'Error: tool call aborted', true), ask('NEW')],
+  })))
+  await eventually(() => parked.round.fake.interrupted, 'the abandoned round was never interrupted')
+  const late = await outcomeOf(callTool(parked.client, 'alpha', 'toolu_A'))
+  acknowledge()
+  await queriesStarted(2)
+  await finishFresh(next)
+
+  assert.equal(late, ENDED, 'answered while the interrupt was still outstanding')
+})
+
+test('both calls of an abandoned two-call round are answered, the dispatched one and the late one', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
+  const dispatchedA = callTool(parked.client, 'alpha', 'toolu_A')
+  assert.equal(await settled(dispatchedA), false, 'A is parked before the host moves on')
+
+  const next = drain(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [...parked.history, answer('toolu_A', 'a'), answer('toolu_B', 'b'), ask('NEW')],
+  })))
+  await queriesStarted(2)
+  const handlerA = await outcomeOf(dispatchedA)
+  const lateB = await outcomeOf(callTool(parked.client, 'alpha', 'toolu_B'))
+  await finishFresh(next)
+
+  assert.equal(handlerA, ENDED)
+  assert.equal(lateB, ENDED)
+})
+
+test('a handler that registers after a new prompt dropped a round with no results is answered, not parked', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+
+  const next = drain(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [...parked.history, ask('NEW')],
+  })))
+  await queriesStarted(2)
+  const late = await outcomeOf(callTool(parked.client, 'alpha', 'toolu_A'))
+  await finishFresh(next)
+
+  assert.equal(late, ENDED)
+})
+
+test('a late handler of an abandoned round does not disturb the next tool round on the same session id', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+
+  const next = drain(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [...parked.history, ask('NEW')],
+  })))
+  await queriesStarted(2)
+  const fresh = calls[1]
+  callTool(parked.client, 'alpha', 'toolu_A').catch(() => {})
+  fresh.fake.pushToolCalls([{ id: 'toolu_C', name: 'alpha' }])
+  await next
+
+  const dispatchedC = callTool(await clientFor(fresh), 'alpha', 'toolu_C')
+  const resumed = drain(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [
+      ...parked.history, ask('NEW'),
+      calledTools([{ id: 'toolu_C', name: 'alpha' }]), answer('toolu_C', 'answer-C'),
+    ],
+  })))
+  const resultC = await outcomeOf(dispatchedC)
+  fresh.fake.pushText('after C')
+  fresh.fake.end()
+  const tail = await resumed
+
+  assert.equal(resultC, 'answer-C')
+  assert.deepEqual(tail.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['after C'])
+  assert.equal(calls.length, 2, 'the second round resumed its own query')
 })
