@@ -63,7 +63,11 @@ What a parked round is waiting for is the set of calls the adapter reported to t
     pathToClaudeCodeExecutable: /home/you/.local/bin/claude
     # Working directory for the CLI child. Defaults to the harness process's.
     cwd: /home/you/project
+    # Let Extra Usage pay for requests. Off by default.
+    allowExtraUsage: false
 ```
+
+**Extra Usage.** Unless you set `allowExtraUsage: true`, a request that Extra Usage is paying for, or would pay for because the plan limit is reached, stops with a non-retryable error naming the plan's reset time, and new requests are refused until that time. Anthropic's own "out of extra usage" refusal ends a turn the same way. The refusal rests on the last state this adapter saw, so a reset earlier than reported, or Extra Usage changed by hand, is not noticed until the reported reset passes or the plugin reloads.
 
 Some decisions are taken for you and are not options. The CLI child runs with `ENABLE_CLAUDEAI_MCP_SERVERS=0` and `DISABLE_AUTO_COMPACT=1`, its preset is told to exclude `CLAUDE.md` and `.claude/rules`, and it loads no settings files at all. Each hands a decision back to the harness that the CLI would otherwise make for itself: the harness owns tool discovery, compaction, and context files.
 

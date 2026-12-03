@@ -15,7 +15,9 @@ import assert from 'node:assert/strict'
 import { getEventListeners } from 'node:events'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
-import { ToolCallId, createAssistantMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm'
+import {
+  QUOTA_EXCEEDED_CODE, ToolCallId, createAssistantMessage, createToolResultMessage, resolveRetryPolicy,
+} from '@deepseek-ai/dsh-llm'
 
 /** One fake CLI query: a stream the test pushes events into, plus its teardown. */
 class FakeQuery {
@@ -26,12 +28,16 @@ class FakeQuery {
     this.interrupted = false
   }
 
-  /** One SDK message. Stream events must be typed as such or the adapter skips them. */
-  push(event) {
-    const message = { type: 'stream_event', event }
+  /** One SDK message of any type, as the CLI streams it. */
+  pushMessage(message) {
     const waiter = this.pending.shift()
     if (waiter) waiter({ value: message, done: false })
     else this.queue.push(message)
+  }
+
+  /** One stream event. Stream events must be typed as such or the adapter skips them. */
+  push(event) {
+    this.pushMessage({ type: 'stream_event', event })
   }
 
   /** Events for one assistant message that ends by calling `names`. */
@@ -968,4 +974,273 @@ test('a Stop that lands while a new prompt is ending the parked round starts no 
   release()
   await next
   assert.equal(calls.length, 1, 'the call stopped while the old round was closing started no query')
+})
+
+/*
+ * The billing guard. The bridge exists to land usage on the plan, so Extra Usage
+ * must never be paid for silently and a stop must never be retried into a bill.
+ * What each report means is pinned in billing.test.mjs; these drive the same
+ * rules through the CLI's message stream, to the error the harness would see.
+ */
+
+const HOUR = 3600
+const nowSeconds = () => Math.floor(Date.now() / 1000)
+const RETRYABLE = resolveRetryPolicy(undefined, 'test').retryableCodes
+
+/** A rate-limit report as the CLI streams it. */
+const rateLimit = info => ({ type: 'rate_limit_event', rate_limit_info: info, uuid: 'u', session_id: 's' })
+
+/** How the CLI ends a call whose API request failed: a success-shaped result with `is_error` set. */
+const failedResult = (text, status = 400) => ({
+  type: 'result', subtype: 'success', is_error: true, api_error_status: status, result: text,
+})
+
+const OUT_OF_EXTRA_USAGE = "API Error: 400 You're out of extra usage. Add more at claude.ai/settings/usage and keep going."
+
+/** The three reports that stop a request, built for a plan that resets at `resetsAt`. */
+const STOPPING_REPORTS = resetsAt => ({
+  billed: { status: 'allowed', rateLimitType: 'overage', overageInUse: true, isUsingOverage: false, resetsAt },
+  'would-bill': { status: 'rejected', overageStatus: 'allowed', resetsAt },
+  exhausted: { status: 'rejected', overageStatus: 'rejected', overageDisabledReason: 'out_of_credits', resetsAt },
+})
+
+/** What the user is shown for a moment, which the guard has to match. */
+const localTime = seconds =>
+  `${new Date(seconds * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })} local time`
+
+/** Collect a stream to its end or its failure: the chunks that got out, and the error when it threw. */
+const collect = async stream => {
+  const chunks = []
+  try {
+    for await (const chunk of stream) chunks.push(chunk)
+  } catch (error) {
+    return { chunks, error }
+  }
+  return { chunks, error: undefined }
+}
+
+/** Begin a turn on its own fresh query, which the test then speaks for. */
+const startTurn = (adapter, extra = {}) => {
+  const turn = collect(adapter.stream(baseOptions(extra)))
+  return { turn, round: calls.at(-1) }
+}
+
+/** One whole turn in which the CLI says `say(fake)` and then ends. */
+const runTurn = async (adapter, say, extra = {}) => {
+  const { turn, round } = startTurn(adapter, extra)
+  say(round.fake)
+  round.fake.end()
+  return { round, ...(await within(turn)) }
+}
+
+/** What a turn that was stopped must show: a quota-coded failure, no retry, no more output, the child closed. */
+const assertStopped = ({ chunks, error, round }) => {
+  assert.ok(error, 'the turn failed instead of finishing')
+  assert.equal(error.code, QUOTA_EXCEEDED_CODE)
+  assert.ok(!RETRYABLE.includes(error.code), `${error.code} is retried by default, and a retry could bill again`)
+  assert.deepEqual(
+    chunks.filter(chunk => chunk.type === 'text-delta' || chunk.type === 'finish'), [],
+    'nothing is delivered after the stop',
+  )
+  assert.equal(round.aborted, true, 'the child was closed')
+}
+
+/** A turn that ran to its end, with the text the CLI said. */
+const assertFinished = ({ chunks, error }, text) => {
+  assert.equal(error, undefined, `the turn failed: ${error?.message}`)
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+  if (text !== undefined) assert.ok(chunks.some(chunk => chunk.type === 'text-delta' && chunk.text === text), 'the text arrived')
+}
+
+test('a billed report ends the turn with a non-retryable error naming Extra Usage and the reset, and no more text', async () => {
+  const resetsAt = nowSeconds() + HOUR
+  const stopped = await runTurn(new ClaudeBridgeAdapter({}), fake => {
+    fake.pushMessage(rateLimit(STOPPING_REPORTS(resetsAt).billed))
+    fake.pushText('words that must not arrive')
+  })
+  assertStopped(stopped)
+  assert.match(stopped.error.message, /Extra Usage/)
+  assert.ok(stopped.error.message.includes(localTime(resetsAt)), stopped.error.message)
+  assert.match(stopped.error.message, /allowExtraUsage: true/)
+})
+
+test('a billed report in the SDK-declared fields alone, a rejected window the CLI is serving from overage, stops too', async () => {
+  const stopped = await runTurn(new ClaudeBridgeAdapter({}), fake => {
+    fake.pushMessage(rateLimit({ status: 'rejected', isUsingOverage: true, overageStatus: 'allowed', resetsAt: nowSeconds() + HOUR }))
+    fake.pushText('words that must not arrive')
+  })
+  assertStopped(stopped)
+  assert.match(stopped.error.message, /Extra Usage/)
+})
+
+test('a rejected window with Extra Usage available stops before it can bill, and says nothing was billed', async () => {
+  const resetsAt = nowSeconds() + HOUR
+  const stopped = await runTurn(new ClaudeBridgeAdapter({}), fake => {
+    fake.pushMessage(rateLimit(STOPPING_REPORTS(resetsAt)['would-bill']))
+    fake.pushText('words that must not arrive')
+  })
+  assertStopped(stopped)
+  assert.match(stopped.error.message, /would bill Extra Usage/)
+  assert.match(stopped.error.message, /nothing was billed/i)
+  assert.ok(stopped.error.message.includes(localTime(resetsAt)), stopped.error.message)
+  assert.match(stopped.error.message, /allowExtraUsage: true/)
+})
+
+test('a rejected window with Extra Usage off or empty is a clear limit error, not a retryable rate limit', async () => {
+  const resetsAt = nowSeconds() + HOUR
+  const stopped = await runTurn(new ClaudeBridgeAdapter({}), fake => {
+    fake.pushMessage(rateLimit(STOPPING_REPORTS(resetsAt).exhausted))
+    fake.pushText('words that must not arrive')
+  })
+  assertStopped(stopped)
+  assert.match(stopped.error.message, /plan limit/i)
+  assert.match(stopped.error.message, /Extra Usage is off or empty/)
+  assert.match(stopped.error.message, /nothing was billed/i)
+  assert.ok(stopped.error.message.includes(localTime(resetsAt)), `the reset is printed as a time, not an epoch: ${stopped.error.message}`)
+})
+
+test('the out-of-extra-usage refusal is a clear non-retryable error, not a silent empty turn', async () => {
+  const stopped = await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushMessage(failedResult(OUT_OF_EXTRA_USAGE)))
+  assertStopped(stopped)
+  assert.match(stopped.error.message, /out of extra usage/i)
+  assert.match(stopped.error.message, /plan limit/i)
+  assert.match(stopped.error.message, /was not billed/i)
+})
+
+test('the out-of-extra-usage refusal is matched only as a failed result, never as words the model said', async () => {
+  const phrase = "You're out of extra usage"
+  const said = await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushText(phrase))
+  assertFinished(said, phrase)
+
+  const clean = await runTurn(new ClaudeBridgeAdapter({}), fake => {
+    fake.pushText('answer')
+    fake.pushMessage({ ...failedResult(phrase), is_error: false })
+  })
+  assertFinished(clean, 'answer')
+})
+
+test('a warning, and a plain allowed report with Extra Usage merely switched on, let the turn run', async () => {
+  const reports = [
+    { status: 'allowed_warning', rateLimitType: 'five_hour', utilization: 0.92, surpassedThreshold: 0.9, resetsAt: nowSeconds() + HOUR },
+    { status: 'allowed', overageStatus: 'allowed', resetsAt: nowSeconds() + HOUR },
+  ]
+  for (const report of reports) {
+    const finished = await runTurn(new ClaudeBridgeAdapter({}), fake => {
+      fake.pushMessage(rateLimit(report))
+      fake.pushText('carried on')
+    })
+    assertFinished(finished, 'carried on')
+  }
+})
+
+test('a billed report ends a resumed tool round too: the report is read when the parked child is resumed', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+  const resumed = collect(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [...parked.history, answer('toolu_A', 'file contents')],
+  })))
+  // CC sends the report after message_stop, so it is the first thing the resumed call reads.
+  parked.round.fake.pushMessage(rateLimit(STOPPING_REPORTS(nowSeconds() + HOUR).billed))
+  parked.round.fake.pushText('words that must not arrive')
+  parked.round.fake.end()
+
+  assertStopped({ ...(await within(resumed)), round: parked.round })
+  assert.equal(calls.length, 1, 'no second query was started')
+})
+
+test('allowExtraUsage lets a request through while Extra Usage pays for it, and a later call is not refused', async () => {
+  const adapter = new ClaudeBridgeAdapter({ allowExtraUsage: true })
+  const finished = await runTurn(adapter, fake => {
+    fake.pushMessage(rateLimit(STOPPING_REPORTS(nowSeconds() + HOUR).billed))
+    fake.pushText('billed and allowed')
+  })
+  assertFinished(finished, 'billed and allowed')
+
+  const next = await runTurn(adapter, fake => fake.pushText('and again'))
+  assertFinished(next, 'and again')
+  assert.equal(calls.length, 2, 'the next call started its own query')
+})
+
+test('allowExtraUsage lets a rejected window through to Extra Usage instead of stopping it', async () => {
+  const finished = await runTurn(new ClaudeBridgeAdapter({ allowExtraUsage: true }), fake => {
+    fake.pushMessage(rateLimit(STOPPING_REPORTS(nowSeconds() + HOUR)['would-bill']))
+    fake.pushText('served from Extra Usage')
+  })
+  assertFinished(finished, 'served from Extra Usage')
+})
+
+test('allowExtraUsage cannot pass an exhausted plan, because there is no Extra Usage to pay for it', async () => {
+  const stopped = await runTurn(new ClaudeBridgeAdapter({ allowExtraUsage: true }), fake => {
+    fake.pushMessage(rateLimit(STOPPING_REPORTS(nowSeconds() + HOUR).exhausted))
+    fake.pushText('words that must not arrive')
+  })
+  assertStopped(stopped)
+})
+
+test('allowExtraUsage does not pass the out-of-extra-usage refusal either', async () => {
+  const stopped = await runTurn(new ClaudeBridgeAdapter({ allowExtraUsage: true }), fake => {
+    fake.pushMessage(failedResult(OUT_OF_EXTRA_USAGE))
+  })
+  assertStopped(stopped)
+})
+
+/** What a call that was refused before it started shows: the error, with no query behind it. */
+const refusal = async (adapter, extra = {}) => {
+  const attempt = collect(adapter.stream(baseOptions(extra)))
+  const outcome = await Promise.race([attempt, new Promise(resolve => setTimeout(() => resolve('started a query and waits'), 100))])
+  return outcome
+}
+
+for (const state of ['billed', 'would-bill', 'exhausted']) {
+  test(`after a ${state} stop with a reset still ahead, a new call is refused before any query starts`, async () => {
+    const adapter = new ClaudeBridgeAdapter({})
+    const resetsAt = nowSeconds() + HOUR
+    assertStopped(await runTurn(adapter, fake => fake.pushMessage(rateLimit(STOPPING_REPORTS(resetsAt)[state]))))
+    assert.equal(calls.length, 1)
+
+    for (const extra of [{}, { tools: [TOOL('alpha')] }, { purpose: 'compaction' }]) {
+      const outcome = await refusal(adapter, extra)
+      assert.equal(outcome.error?.code, QUOTA_EXCEEDED_CODE, `not refused: ${JSON.stringify(outcome.error ?? outcome)}`)
+      assert.ok(outcome.error.message.includes(localTime(resetsAt)), outcome.error.message)
+      assert.match(outcome.error.message, /No request was started/)
+      assert.equal(calls.length, 1, 'the refusal started no child')
+    }
+  })
+}
+
+test('the refusal is lifted by the reset passing, and never recorded without a reset to wait for', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  assertStopped(await runTurn(adapter, fake => fake.pushMessage(rateLimit(STOPPING_REPORTS(nowSeconds() - 10).billed))))
+  assertFinished(await runTurn(adapter, fake => fake.pushText('after the reset')), 'after the reset')
+
+  const undated = new ClaudeBridgeAdapter({})
+  assertStopped(await runTurn(undated, fake => fake.pushMessage(rateLimit(STOPPING_REPORTS(undefined).billed))))
+  assertFinished(await runTurn(undated, fake => fake.pushText('no reset to wait for')), 'no reset to wait for')
+})
+
+test('the refusal belongs to one adapter, so a reloaded plugin or a changed config starts clean', async () => {
+  const resetsAt = nowSeconds() + HOUR
+  assertStopped(await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushMessage(rateLimit(STOPPING_REPORTS(resetsAt).billed))))
+  assertFinished(await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushText('fresh adapter')), 'fresh adapter')
+})
+
+test('a parked round still resumes while the refusal stands, so refusing never strands a child', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+
+  // Another session trips the guard while this one is parked.
+  assertStopped(await runTurn(adapter, fake => {
+    fake.pushMessage(rateLimit(STOPPING_REPORTS(nowSeconds() + HOUR).billed))
+  }, { sessionId: 'T' }))
+  assert.equal(calls.length, 2)
+
+  const resumed = collect(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [...parked.history, answer('toolu_A', 'file contents')],
+  })))
+  parked.round.fake.pushText('finished the round')
+  parked.round.fake.end()
+  assertFinished(await within(resumed), 'finished the round')
+  assert.equal(calls.length, 2, 'the resume was not a new query')
 })

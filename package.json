@@ -56,7 +56,7 @@
     "build": "tsc -p tsconfig.json --noCheck",
     "check": "tsc -p tsconfig.json --noEmit 2>&1 | grep \"^src/\" && exit 1 || exit 0",
     "prepack": "npm run check && npm run test && npm run build",
-    "test": "node --test tests/session.test.mjs tests/models.test.mjs && node --experimental-test-module-mocks --test tests/adapter.test.mjs"
+    "test": "node --test tests/session.test.mjs tests/models.test.mjs tests/billing.test.mjs && node --experimental-test-module-mocks --test tests/adapter.test.mjs"
   },
   "repository": {
     "type": "git",

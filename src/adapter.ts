@@ -11,7 +11,7 @@
  */
 
 import { query } from '@anthropic-ai/claude-agent-sdk'
-import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, LlmError, QUOTA_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
 import type {
   ContentBlock, GenerateOptions, LlmModelInfo, LlmProviderInfo,
   LlmResolvedModelInfo, RequestMessage, StreamChunk, TokenUsage,
@@ -21,6 +21,9 @@ import { createToolServer } from './tools.ts'
 import type { McpResult } from './tools.ts'
 import { BridgeSession, SessionStore } from './session.ts'
 import type { BridgeConfig } from './config.ts'
+import {
+  OUT_OF_EXTRA_USAGE_MESSAGE, classifyRateLimit, decide, isOutOfExtraUsage, resetOf,
+} from './billing.ts'
 
 /**
  * Environment the CLI child runs with.
@@ -174,6 +177,13 @@ const resultsFor = (
 
 export class ClaudeBridgeAdapter extends LlmAdapter {
   private readonly sessions = new SessionStore()
+  /**
+   * The stop that new requests are refused under until the plan resets. Held per
+   * adapter instance, so a reloaded plugin starts clean. It rests on the last
+   * report this adapter saw, so a reset earlier than reported, or Extra Usage
+   * changed by hand, is not noticed until the reported time passes.
+   */
+  private hold: { readonly until: number; readonly message: string } | undefined
 
   constructor(private readonly config: BridgeConfig) { super() }
 
@@ -300,6 +310,18 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     key: string, options: GenerateOptions, store: boolean,
   ): Promise<BridgeSession> {
     options.signal?.throwIfAborted()
+    /*
+     * Refuse before any child starts. It sits here rather than at `stream()`
+     * entry because a parked round resumes without coming through `begin()`:
+     * refusing at entry would have to drop that session, stranding a live child
+     * mid-tool. Every query start passes through, detached calls included.
+     */
+    if (this.hold !== undefined) {
+      if (Date.now() < this.hold.until) {
+        throw new LlmError(`${this.hold.message} No request was started.`, QUOTA_EXCEEDED_CODE)
+      }
+      this.hold = undefined
+    }
     const session = store ? this.sessions.open(key) : new BridgeSession()
     const tools = store ? options.tools ?? [] : []
     const server = tools.length === 0
@@ -403,13 +425,17 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         const message = step.value as Record<string, unknown>
 
         if (message['type'] === 'rate_limit_event') {
-          const info = message['rate_limit_info'] as Record<string, unknown> | undefined
-          if (info?.['status'] === 'rejected') {
-            throw new LlmError(
-              `Claude rate limited this account until ${String(info['resetsAt'])}.`, 'RATE_LIMIT')
+          const info = message['rate_limit_info']
+          const resetMs = resetOf(info)
+          const verdict = decide(classifyRateLimit(info), this.config.allowExtraUsage === true, resetMs)
+          if (verdict.stop) {
+            this.holdUntil(verdict.message, resetMs)
+            throw new LlmError(verdict.message, verdict.code)
           }
           continue
         }
+        // Not allowExtraUsage-gated: it means there is no Extra Usage to pay with.
+        if (isOutOfExtraUsage(message)) throw new LlmError(OUT_OF_EXTRA_USAGE_MESSAGE, QUOTA_EXCEEDED_CODE)
         if (message['type'] !== 'stream_event') continue
         const event = message['event'] as Record<string, unknown> | undefined
         if (event === undefined) continue
@@ -544,5 +570,17 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
 
     yield { type: 'usage', usage: usage ?? { inputTokens: 0, outputTokens: 0 } }
     yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+
+  /**
+   * Refuse new requests until a stop's reset passes. Recorded only when the
+   * reset is known and still ahead, since a refusal with no end time would
+   * never lift, and not under allowExtraUsage, which has already decided Extra
+   * Usage may pay.
+   */
+  private holdUntil(message: string, resetMs: number | undefined): void {
+    if (this.config.allowExtraUsage === true) return
+    if (resetMs === undefined || resetMs <= Date.now()) return
+    this.hold = { until: resetMs, message }
   }
 }

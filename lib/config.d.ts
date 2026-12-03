@@ -20,5 +20,12 @@ export interface BridgeConfig {
     pathToClaudeCodeExecutable?: string;
     /** Working directory the CLI child runs in. Defaults to the harness process's. */
     cwd?: string;
+    /**
+     * Let Extra Usage pay for requests. Off by default: this bridge exists to draw
+     * on the plan, so a request that Extra Usage would pay for, or is already
+     * paying for, stops with a non-retryable error naming the plan's reset time,
+     * and further requests are refused until then.
+     */
+    allowExtraUsage?: boolean;
 }
 //# sourceMappingURL=config.d.ts.map

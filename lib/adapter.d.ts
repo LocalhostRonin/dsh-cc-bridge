@@ -15,6 +15,13 @@ import type { BridgeConfig } from './config.ts';
 export declare class ClaudeBridgeAdapter extends LlmAdapter {
     private readonly config;
     private readonly sessions;
+    /**
+     * The stop that new requests are refused under until the plan resets. Held per
+     * adapter instance, so a reloaded plugin starts clean. It rests on the last
+     * report this adapter saw, so a reset earlier than reported, or Extra Usage
+     * changed by hand, is not noticed until the reported time passes.
+     */
+    private hold;
     constructor(config: BridgeConfig);
     /** Drop every parked CLI child. Called when the plugin is disposed. */
     dispose(): Promise<void>;
@@ -67,5 +74,12 @@ export declare class ClaudeBridgeAdapter extends LlmAdapter {
      *   cannot park, so a tool call the model makes on it is not announced.
      */
     private consume;
+    /**
+     * Refuse new requests until a stop's reset passes. Recorded only when the
+     * reset is known and still ahead, since a refusal with no end time would
+     * never lift, and not under allowExtraUsage, which has already decided Extra
+     * Usage may pay.
+     */
+    private holdUntil;
 }
 //# sourceMappingURL=adapter.d.ts.map
