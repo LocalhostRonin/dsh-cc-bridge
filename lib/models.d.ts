@@ -10,6 +10,26 @@
  */
 /** What the harness offers, newest first. Mirrors what the CLI itself accepts. */
 export declare const MODELS: readonly [{
+    readonly id: "claude-fable-5-2";
+    readonly name: "Claude Fable 5.2";
+    readonly contextWindow: 200000;
+    readonly longContext: true;
+}, {
+    readonly id: "claude-opus-5-5";
+    readonly name: "Claude Opus 5.5";
+    readonly contextWindow: 200000;
+    readonly longContext: true;
+}, {
+    readonly id: "claude-sonnet-5-5";
+    readonly name: "Claude Sonnet 5.5";
+    readonly contextWindow: 200000;
+    readonly longContext: true;
+}, {
+    readonly id: "claude-haiku-5-5";
+    readonly name: "Claude Haiku 5.5";
+    readonly contextWindow: 200000;
+    readonly longContext: true;
+}, {
     readonly id: "claude-opus-5";
     readonly name: "Claude Opus 5";
     readonly contextWindow: 200000;
