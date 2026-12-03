@@ -62,6 +62,9 @@ export declare class ClaudeBridgeAdapter extends LlmAdapter {
      * A turn that ended in tool use RETURNS WITHOUT CLOSING the session: the child
      * is still parked inside our MCP handler and the next call resumes it here.
      * Any other ending closes it, because nothing is coming back for it.
+     *
+     * @param store - whether `stream()` stored this session. One that was not
+     *   cannot park, so a tool call the model makes on it is not announced.
      */
     private consume;
 }

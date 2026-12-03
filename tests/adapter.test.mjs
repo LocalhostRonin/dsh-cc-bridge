@@ -526,6 +526,80 @@ test('any auxiliary purpose is detached, tools offered or not: a title call and 
   }
 })
 
+/** One assistant message that says `text`, then calls a tool anyway, as a model can whatever it was offered. */
+const pushTextThenToolCall = (fake, text, { id, name }) => {
+  fake.push({ type: 'content_block_start', index: 0, content_block: { type: 'text' } })
+  fake.push({ type: 'content_block_delta', index: 0, delta: { text } })
+  fake.push({ type: 'content_block_stop', index: 0 })
+  fake.push({ type: 'content_block_start', index: 1,
+    content_block: { type: 'tool_use', id, name: `mcp__harness-tools__${name}` } })
+  fake.push({ type: 'content_block_delta', index: 1, delta: { partial_json: '{}' } })
+  fake.push({ type: 'content_block_stop', index: 1 })
+  fake.push({ type: 'message_stop' })
+}
+
+const announcesToolCall = chunk =>
+  chunk.type === 'tool-call-delta' || chunk.blockType === 'tool-call' || chunk.block?.type === 'tool-call'
+
+test('a detached call whose model calls a tool anyway announces nothing, finishes stop, and closes its child', async () => {
+  const shapes = {
+    'an auxiliary call offered tools': tools => ({ tools, purpose: 'compaction' }),
+    'a toolless call': () => ({ tools: [] }),
+  }
+  for (const [shape, offered] of Object.entries(shapes)) {
+    calls.length = 0
+    const adapter = new ClaudeBridgeAdapter({})
+    const turn = new AbortController()
+    const parked = await parkRound(adapter, ['toolu_A'], { signal: turn.signal })
+    const dispatched = callTool(parked.client, 'alpha', 'toolu_A')
+    try {
+      const detached = drain(adapter.stream(baseOptions({
+        ...offered(parked.tools), signal: turn.signal, messages: [ask('summarize')],
+      })))
+      await queriesStarted(2)
+      assert.equal(calls.length, 2, `${shape}: one query of its own`)
+      pushTextThenToolCall(calls[1].fake, 'before ', { id: 'toolu_X', name: 'alpha' })
+      const chunks = await within(detached)
+
+      // One comparison, so a failing run reports every difference at once.
+      assert.deepEqual({ [shape]: {
+        announced: chunks.filter(announcesToolCall).length,
+        text: chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text),
+        finish: chunks.at(-1).reason.kind,
+        childInterrupted: calls[1].fake.interrupted,
+        childAborted: calls[1].aborted,
+        turnListeners: abortListeners(turn.signal),
+        parkedInterrupted: parked.round.fake.interrupted,
+        parkedHandlerAnswered: await settled(dispatched),
+      } }, { [shape]: {
+        announced: 0,
+        text: ['before '],
+        finish: 'stop',
+        childInterrupted: true,
+        childAborted: true,
+        turnListeners: 1,
+        parkedInterrupted: false,
+        parkedHandlerAnswered: false,
+      } })
+
+      const resumed = drain(adapter.stream(baseOptions({
+        tools: parked.tools,
+        signal: turn.signal,
+        messages: [...parked.history, answer('toolu_A', 'answer-A')],
+      })))
+      assert.equal((await within(dispatched)).content[0].text, 'answer-A', `${shape}: the round still resumes`)
+      assert.equal(calls.length, 2, `${shape}: no extra query for the continuation`)
+      parked.round.fake.pushText('done')
+      parked.round.fake.end()
+      await resumed
+      assert.equal(abortListeners(turn.signal), 0, `${shape}: nothing is left on the turn signal`)
+    } finally {
+      // A failing run leaves children parked on this signal; Stop reaps them.
+      turn.abort()
+    }
+  }
+})
+
 test('an ordinary call with a trailing user message still ends the parked round and takes the key', async () => {
   const adapter = new ClaudeBridgeAdapter({})
   const parked = await parkRound(adapter, ['toolu_A'])
