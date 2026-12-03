@@ -114,6 +114,9 @@ const answer = (id, text, isError = false) => createToolResultMessage({
   isError,
 })
 
+/** A developer message, as the host appends when the tool set changes. */
+const toolsChanged = () => ({ role: 'developer', content: [{ type: 'text', text: 'tool added: beta' }] })
+
 const baseOptions = (overrides = {}) => ({
   provider: 'claude-bridge',
   model: 'claude-haiku-4-5',
@@ -164,6 +167,16 @@ const within = (promise, ms = 1000) => {
     timer = setTimeout(() => reject(new Error(`still pending after ${ms}ms`)), ms)
   })
   return Promise.race([promise, expiry]).finally(() => clearTimeout(timer))
+}
+
+/**
+ * Give the adapter time to have started `count` queries, then return either way
+ * so the caller's assertion names what is missing. A fresh start first ends
+ * whatever was parked under the key, so its query is not there on return.
+ */
+const queriesStarted = async (count, ms = 200) => {
+  const deadline = Date.now() + ms
+  while (calls.length < count && Date.now() < deadline) await new Promise(resolve => setImmediate(resolve))
 }
 
 test.beforeEach(() => { calls.length = 0 })
@@ -258,13 +271,12 @@ test('the host tool message resumes the parked query, which then finishes the tu
   assert.ok(!result.isError, 'a successful result is not marked as an error')
   assert.equal(calls.length, 1, 'the parked query was resumed, not restarted')
 
-  // The turn is finished by the query that was parked, not by a new one.
   round.fake.pushText('done')
   round.fake.end()
   const tail = await resumed
   assert.deepEqual(tail.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['done'])
   assert.equal(tail.at(-1).reason.kind, 'stop')
-  assert.equal(calls.length, 1)
+  assert.equal(calls.length, 1, 'the turn was finished by the query that was parked, not by a new one')
 })
 
 test('a failed tool message reaches the CLI handler as an error result', async () => {
@@ -289,6 +301,68 @@ test('a failed tool message reaches the CLI handler as an error result', async (
   assert.equal(result.isError, true)
   assert.equal(result.content[0].text, 'no such file')
   assert.equal(calls.length, 1)
+
+  round.fake.pushText('done')
+  round.fake.end()
+  await resumed
+})
+
+test('a new prompt after an abandoned round starts a fresh query instead of resuming the old one', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const tools = [TOOL('alpha')]
+
+  const first = drain(adapter.stream(baseOptions({ tools })))
+  const round = calls[0]
+  round.fake.pushToolCalls([{ id: 'toolu_A', name: 'alpha' }])
+  await first
+
+  const client = await clientFor(round)
+  const dispatched = callTool(client, 'alpha', 'toolu_A').catch(() => {})
+  assert.equal(await settled(dispatched), false, 'the handler is parked before the host moves on')
+
+  // What the host sends after Stop on a running tool: the call is answered
+  // with an abort error, and the user's next message follows it.
+  const next = drain(adapter.stream(baseOptions({
+    tools,
+    messages: [
+      ask('go'),
+      calledTools([{ id: 'toolu_A', name: 'alpha' }]),
+      answer('toolu_A', 'Error: tool call aborted', true),
+      ask('new question'),
+    ],
+  })))
+
+  await queriesStarted(2)
+  assert.equal(calls.length, 2, 'the new prompt got its own query')
+  assert.match(calls[1].prompt, /new question/)
+  assert.equal(round.fake.interrupted, true, 'the abandoned round was ended')
+
+  calls[1].fake.pushText('fresh answer')
+  calls[1].fake.end()
+  const chunks = await next
+  assert.deepEqual(chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['fresh answer'])
+  await within(dispatched)
+})
+
+test('a developer message after the tool results does not cost the parked query', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const tools = [TOOL('alpha')]
+
+  const first = drain(adapter.stream(baseOptions({ tools })))
+  const round = calls[0]
+  round.fake.pushToolCalls([{ id: 'toolu_A', name: 'alpha' }])
+  await first
+
+  const client = await clientFor(round)
+  const dispatched = callTool(client, 'alpha', 'toolu_A')
+  const resumed = drain(adapter.stream(baseOptions({
+    tools,
+    messages: [ask('go'), calledTools([{ id: 'toolu_A', name: 'alpha' }]), answer('toolu_A', 'answer-A'), toolsChanged()],
+  })))
+
+  const result = await within(dispatched)
+  assert.equal(result.content[0].text, 'answer-A')
+  assert.equal(calls.length, 1, 'a developer message is not shown to the model, so it forces no restart')
 
   round.fake.pushText('done')
   round.fake.end()

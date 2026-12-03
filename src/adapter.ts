@@ -87,8 +87,6 @@ const promptFrom = (messages: readonly RequestMessage[]): string => {
     // A developer message records tool additions and removals for the harness's
     // own bookkeeping. It is not something either party said.
     if (message.role === 'developer') continue
-    // The harness delivers each tool result as a message of its own, so the
-    // call id and the failure flag are fields of the message, not of a block.
     if (message.role === 'tool') {
       const outcome = message.isError === true ? 'failed' : 'returned'
       turns.push(`Tool: [${String(message.toolCallId)} ${outcome}: ${textOf(message.content) || '(no output)'}]`)
@@ -136,6 +134,14 @@ const usageFrom = (raw: Record<string, unknown> | undefined): TokenUsage => {
 }
 
 /**
+ * Whether a message in a parked round's tail must reach the model. Results
+ * reach the parked child through its MCP handler, and `promptFrom` omits
+ * `developer` messages, so any other role needs a prompt only a new query takes.
+ */
+const needsFreshQuery = (message: RequestMessage): boolean =>
+  message.role !== 'tool' && message.role !== 'developer'
+
+/**
  * Tool results in the tail of the conversation, by the call id they answer.
  *
  * The harness delivers a result by appending a `tool` message and calling
@@ -143,14 +149,18 @@ const usageFrom = (raw: Record<string, unknown> | undefined): TokenUsage => {
  * messages rather than tracked separately: everything after the last assistant
  * message. `wanted` is the set the adapter announced for the parked round, which
  * both keeps a replayed conversation from re-delivering a round that already
- * closed AND covers calls the child has not dispatched yet.
+ * closed AND covers calls the child has not dispatched yet. A tail that also
+ * carries something the model must read (a new prompt after a cancelled tool)
+ * delivers nothing, because only a fresh query can show the model that.
  */
 const resultsFor = (
   messages: readonly RequestMessage[],
   wanted: ReadonlySet<string>,
 ): Map<string, McpResult> => {
   const found = new Map<string, McpResult>()
-  for (const message of messages.slice(messages.findLastIndex(entry => entry.role === 'assistant') + 1)) {
+  const tail = messages.slice(messages.findLastIndex(entry => entry.role === 'assistant') + 1)
+  if (tail.some(needsFreshQuery)) return found
+  for (const message of tail) {
     if (message.role !== 'tool') continue
     const id = String(message.toolCallId)
     if (!wanted.has(id) || found.has(id)) continue
