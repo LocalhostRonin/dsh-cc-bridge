@@ -14,7 +14,7 @@ import { query } from '@anthropic-ai/claude-agent-sdk'
 import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
 import type {
   ContentBlock, GenerateOptions, LlmModelInfo, LlmProviderInfo,
-  LlmResolvedModelInfo, StreamChunk, TokenUsage,
+  LlmResolvedModelInfo, RequestMessage, StreamChunk, TokenUsage,
 } from '@deepseek-ai/dsh-llm'
 import { MODELS, EFFORT, cliModelId, contextWindowFor } from './models.ts'
 import { createToolServer } from './tools.ts'
@@ -81,9 +81,19 @@ const textOf = (content: readonly ContentBlock[]): string => content
  * inline instead, so the model sees the whole conversation but the CLI's prefix
  * cache sees a new one each turn. That is correct and expensive, in that order.
  */
-const promptFrom = (messages: readonly { role: string; content: ContentBlock[] }[]): string => {
+const promptFrom = (messages: readonly RequestMessage[]): string => {
   const turns: string[] = []
   for (const message of messages) {
+    // A developer message records tool additions and removals for the harness's
+    // own bookkeeping. It is not something either party said.
+    if (message.role === 'developer') continue
+    // The harness delivers each tool result as a message of its own, so the
+    // call id and the failure flag are fields of the message, not of a block.
+    if (message.role === 'tool') {
+      const outcome = message.isError === true ? 'failed' : 'returned'
+      turns.push(`Tool: [${String(message.toolCallId)} ${outcome}: ${textOf(message.content) || '(no output)'}]`)
+      continue
+    }
     const lines: string[] = []
     for (const block of message.content) {
       if (block.type === 'text') { lines.push(block.text); continue }
@@ -91,14 +101,10 @@ const promptFrom = (messages: readonly { role: string; content: ContentBlock[] }
       // learned. Keeping only text blocks dropped both, so a turn that read a
       // file came back with no trace of having read it and the model answered
       // from nothing. They are stated rather than replayed, because the CLI
-      // owns its own tool history and this prompt cannot reach into it.
+      // owns its own tool history and this prompt cannot reach into it. The id
+      // is what pairs a call with its result when a round made several.
       if (block.type === 'tool-call') {
-        lines.push(`[called ${block.name} with ${block.arguments}]`)
-        continue
-      }
-      if (block.type === 'tool-result') {
-        const body = textOf(block.content) || '(no output)'
-        lines.push(`[${block.isError === true ? 'that call failed' : 'that call returned'}: ${body}]`)
+        lines.push(`[called ${block.name} (${String(block.id)}) with ${block.arguments}]`)
         continue
       }
       // Reasoning stays out: it is the model's own scratch work, not shared
@@ -132,27 +138,26 @@ const usageFrom = (raw: Record<string, unknown> | undefined): TokenUsage => {
 /**
  * Tool results in the tail of the conversation, by the call id they answer.
  *
- * The harness delivers a result by appending a message and calling `stream()`
- * again, so "what is new since the CLI asked" is read off the messages rather
- * than tracked separately. `wanted` is the set the adapter announced for the
- * parked round, which both keeps a replayed conversation from re-delivering a
- * round that already closed AND covers calls the child has not dispatched yet.
+ * The harness delivers a result by appending a `tool` message and calling
+ * `stream()` again, so "what is new since the CLI asked" is read off the
+ * messages rather than tracked separately: everything after the last assistant
+ * message. `wanted` is the set the adapter announced for the parked round, which
+ * both keeps a replayed conversation from re-delivering a round that already
+ * closed AND covers calls the child has not dispatched yet.
  */
 const resultsFor = (
-  messages: readonly { content: ContentBlock[] }[],
+  messages: readonly RequestMessage[],
   wanted: ReadonlySet<string>,
 ): Map<string, McpResult> => {
   const found = new Map<string, McpResult>()
-  for (const message of messages) {
-    for (const block of message.content) {
-      if (block.type !== 'tool-result') continue
-      const id = String(block.toolCallId)
-      if (!wanted.has(id) || found.has(id)) continue
-      found.set(id, {
-        content: [{ type: 'text', text: textOf(block.content) || '(no output)' }],
-        ...(block.isError === true ? { isError: true } : {}),
-      })
-    }
+  for (const message of messages.slice(messages.findLastIndex(entry => entry.role === 'assistant') + 1)) {
+    if (message.role !== 'tool') continue
+    const id = String(message.toolCallId)
+    if (!wanted.has(id) || found.has(id)) continue
+    found.set(id, {
+      content: [{ type: 'text', text: textOf(message.content) || '(no output)' }],
+      ...(message.isError === true ? { isError: true } : {}),
+    })
   }
   return found
 }

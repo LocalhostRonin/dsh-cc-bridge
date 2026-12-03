@@ -14,6 +14,7 @@ import { test, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import { ToolCallId, createAssistantMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm'
 
 /** One fake CLI query: a stream the test pushes events into, plus its teardown. */
 class FakeQuery {
@@ -94,6 +95,25 @@ const TOOL = name => ({
 
 const ask = text => ({ role: 'user', content: [{ type: 'text', text }] })
 
+/**
+ * The assistant message the host appends after a round that ended in tool
+ * calls. Built with the harness's own constructor so a change to its shape
+ * reaches these tests instead of being matched by a hand-written copy.
+ */
+const calledTools = calls => createAssistantMessage({
+  content: calls.map(({ id, name, args = '{}' }) => ({
+    type: 'tool-call', id: ToolCallId(id), name, arguments: args,
+  })),
+  source: { provider: 'claude-bridge', model: 'claude-haiku-4-5' },
+})
+
+/** One tool result as the host delivers it: a message of its own, role `tool`. */
+const answer = (id, text, isError = false) => createToolResultMessage({
+  callId: ToolCallId(id),
+  content: [{ type: 'text', text }],
+  isError,
+})
+
 const baseOptions = (overrides = {}) => ({
   provider: 'claude-bridge',
   model: 'claude-haiku-4-5',
@@ -133,6 +153,19 @@ const settled = promise => {
   return new Promise(resolve => setTimeout(() => resolve(done), 10))
 }
 
+/**
+ * Wait for a parked handler, failing instead of hanging. A result that never
+ * reaches its handler is the defect under test, and an unbounded await would
+ * stall the whole run rather than report it.
+ */
+const within = (promise, ms = 1000) => {
+  let timer
+  const expiry = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`still pending after ${ms}ms`)), ms)
+  })
+  return Promise.race([promise, expiry]).finally(() => clearTimeout(timer))
+}
+
 test.beforeEach(() => { calls.length = 0 })
 
 test('both results of a parallel tool round are delivered, including the undispatched one', async () => {
@@ -157,24 +190,19 @@ test('both results of a parallel tool round are delivered, including the undispa
     tools,
     messages: [
       ask('go'),
-      { role: 'assistant', content: [
-        { type: 'tool-call', id: 'toolu_A', name: 'alpha', arguments: '{}' },
-        { type: 'tool-call', id: 'toolu_B', name: 'beta', arguments: '{}' },
-      ] },
-      { role: 'user', content: [{ type: 'tool-result', toolCallId: 'toolu_A',
-        content: [{ type: 'text', text: 'answer-A' }] }] },
-      { role: 'user', content: [{ type: 'tool-result', toolCallId: 'toolu_B',
-        content: [{ type: 'text', text: 'answer-B' }] }] },
+      calledTools([{ id: 'toolu_A', name: 'alpha' }, { id: 'toolu_B', name: 'beta' }]),
+      answer('toolu_A', 'answer-A'),
+      answer('toolu_B', 'answer-B'),
     ],
   })
   const resumed = drain(adapter.stream(withResults))
 
-  const resultA = await dispatchedA
+  const resultA = await within(dispatchedA)
   assert.equal(resultA.content[0].text, 'answer-A')
 
   // B's answer was carried by that same call and nothing will carry it again.
   // It has to be waiting when the child finally gets round to asking.
-  const resultB = await callTool(client, 'beta', 'toolu_B')
+  const resultB = await within(callTool(client, 'beta', 'toolu_B'))
   assert.equal(resultB.content[0].text, 'answer-B')
 
   assert.equal(calls.length, 1, 'the parked query was resumed, not restarted')
@@ -196,18 +224,71 @@ test('a result that outruns the child is held rather than restarting the round',
   // The harness answers before the child has dispatched anything at all.
   const resumed = drain(adapter.stream(baseOptions({
     tools,
+    messages: [ask('go'), calledTools([{ id: 'toolu_A', name: 'alpha' }]), answer('toolu_A', 'answer-A')],
+  })))
+
+  const client = await clientFor(round)
+  const result = await within(callTool(client, 'alpha', 'toolu_A'))
+  assert.equal(result.content[0].text, 'answer-A')
+  assert.equal(calls.length, 1, 'no second query was started')
+
+  round.fake.pushText('done')
+  round.fake.end()
+  await resumed
+})
+
+test('the host tool message resumes the parked query, which then finishes the turn', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const tools = [TOOL('alpha')]
+
+  const first = drain(adapter.stream(baseOptions({ tools })))
+  const round = calls[0]
+  round.fake.pushToolCalls([{ id: 'toolu_A', name: 'alpha' }])
+  await first
+
+  const client = await clientFor(round)
+  const dispatched = callTool(client, 'alpha', 'toolu_A')
+  const resumed = drain(adapter.stream(baseOptions({
+    tools,
+    messages: [ask('go'), calledTools([{ id: 'toolu_A', name: 'alpha' }]), answer('toolu_A', 'answer-A')],
+  })))
+
+  const result = await within(dispatched)
+  assert.equal(result.content[0].text, 'answer-A')
+  assert.ok(!result.isError, 'a successful result is not marked as an error')
+  assert.equal(calls.length, 1, 'the parked query was resumed, not restarted')
+
+  // The turn is finished by the query that was parked, not by a new one.
+  round.fake.pushText('done')
+  round.fake.end()
+  const tail = await resumed
+  assert.deepEqual(tail.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['done'])
+  assert.equal(tail.at(-1).reason.kind, 'stop')
+  assert.equal(calls.length, 1)
+})
+
+test('a failed tool message reaches the CLI handler as an error result', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const tools = [TOOL('alpha')]
+
+  const first = drain(adapter.stream(baseOptions({ tools })))
+  const round = calls[0]
+  round.fake.pushToolCalls([{ id: 'toolu_A', name: 'alpha' }])
+  await first
+
+  const client = await clientFor(round)
+  const dispatched = callTool(client, 'alpha', 'toolu_A')
+  const resumed = drain(adapter.stream(baseOptions({
+    tools,
     messages: [
-      ask('go'),
-      { role: 'assistant', content: [{ type: 'tool-call', id: 'toolu_A', name: 'alpha', arguments: '{}' }] },
-      { role: 'user', content: [{ type: 'tool-result', toolCallId: 'toolu_A',
-        content: [{ type: 'text', text: 'answer-A' }] }] },
+      ask('go'), calledTools([{ id: 'toolu_A', name: 'alpha' }]), answer('toolu_A', 'no such file', true),
     ],
   })))
 
-  assert.equal(calls.length, 1, 'no second query was started')
-  const client = await clientFor(round)
-  const result = await callTool(client, 'alpha', 'toolu_A')
-  assert.equal(result.content[0].text, 'answer-A')
+  const result = await within(dispatched)
+  assert.equal(result.isError, true)
+  assert.equal(result.content[0].text, 'no such file')
+  assert.equal(calls.length, 1)
 
   round.fake.pushText('done')
   round.fake.end()
@@ -241,15 +322,10 @@ test('a toolless call does not evict a round parked under the same session id', 
   // And the round still resumes afterwards.
   const resumed = drain(adapter.stream(baseOptions({
     tools,
-    messages: [
-      ask('go'),
-      { role: 'assistant', content: [{ type: 'tool-call', id: 'toolu_A', name: 'alpha', arguments: '{}' }] },
-      { role: 'user', content: [{ type: 'tool-result', toolCallId: 'toolu_A',
-        content: [{ type: 'text', text: 'answer-A' }] }] },
-    ],
+    messages: [ask('go'), calledTools([{ id: 'toolu_A', name: 'alpha' }]), answer('toolu_A', 'answer-A')],
   })))
   assert.equal(calls.length, 2, 'resumed the parked query rather than starting a third')
-  assert.equal((await dispatched).content[0].text, 'answer-A')
+  assert.equal((await within(dispatched)).content[0].text, 'answer-A')
   round.fake.pushText('done')
   round.fake.end()
   await resumed
@@ -298,18 +374,15 @@ test('the prompt carries tool calls and their results', async () => {
   const stream = drain(adapter.stream(baseOptions({
     messages: [
       ask('read the config'),
-      { role: 'assistant', content: [
-        { type: 'tool-call', id: 'toolu_A', name: 'read_file', arguments: '{"path":"a.txt"}' },
-      ] },
-      { role: 'user', content: [{ type: 'tool-result', toolCallId: 'toolu_A',
-        content: [{ type: 'text', text: 'port = 8080' }] }] },
+      calledTools([{ id: 'toolu_A', name: 'read_file', args: '{"path":"a.txt"}' }]),
+      answer('toolu_A', 'port = 8080'),
       ask('what port?'),
     ],
   })))
   const { prompt } = calls[0]
 
-  assert.match(prompt, /\[called read_file with \{"path":"a\.txt"\}\]/)
-  assert.match(prompt, /\[that call returned: port = 8080\]/)
+  assert.match(prompt, /\[called read_file \(toolu_A\) with \{"path":"a\.txt"\}\]/)
+  assert.match(prompt, /\[toolu_A returned: port = 8080\]/)
   assert.match(prompt, /what port\?/)
 
   calls[0].fake.pushText('8080')
@@ -322,14 +395,11 @@ test('a failed tool result is carried as a failure, not as output', async () => 
   const stream = drain(adapter.stream(baseOptions({
     messages: [
       ask('read it'),
-      { role: 'assistant', content: [
-        { type: 'tool-call', id: 'toolu_A', name: 'read_file', arguments: '{}' },
-      ] },
-      { role: 'user', content: [{ type: 'tool-result', toolCallId: 'toolu_A', isError: true,
-        content: [{ type: 'text', text: 'no such file' }] }] },
+      calledTools([{ id: 'toolu_A', name: 'read_file' }]),
+      answer('toolu_A', 'no such file', true),
     ],
   })))
-  assert.match(calls[0].prompt, /\[that call failed: no such file\]/)
+  assert.match(calls[0].prompt, /\[toolu_A failed: no such file\]/)
   calls[0].fake.pushText('ok')
   calls[0].fake.end()
   await stream
