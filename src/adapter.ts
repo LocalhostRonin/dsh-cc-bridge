@@ -22,7 +22,7 @@ import type { McpResult } from './tools.ts'
 import { BridgeSession, SessionStore } from './session.ts'
 import type { BridgeConfig } from './config.ts'
 import {
-  OUT_OF_EXTRA_USAGE_MESSAGE, classifyRateLimit, decide, isOutOfExtraUsage, resetOf,
+  OUT_OF_EXTRA_USAGE_MESSAGE, classifyRateLimit, decide, isOutOfExtraUsage, resetOf, windowModelOf,
 } from './billing.ts'
 
 /**
@@ -181,9 +181,11 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
    * The stop that new requests are refused under until the plan resets. Held per
    * adapter instance, so a reloaded plugin starts clean. It rests on the last
    * report this adapter saw, so a reset earlier than reported, or Extra Usage
-   * changed by hand, is not noticed until the reported time passes.
+   * changed by hand, is not noticed until the reported time passes. `family` is
+   * set when the closed window belongs to one model family, and then only that
+   * family is refused; undefined refuses every model.
    */
-  private hold: { readonly until: number; readonly message: string } | undefined
+  private hold: { readonly until: number; readonly refusal: string; readonly family: string | undefined } | undefined
 
   constructor(private readonly config: BridgeConfig) { super() }
 
@@ -317,10 +319,10 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
      * mid-tool. Every query start passes through, detached calls included.
      */
     if (this.hold !== undefined) {
-      if (Date.now() < this.hold.until) {
-        throw new LlmError(`${this.hold.message} No request was started.`, QUOTA_EXCEEDED_CODE)
+      if (Date.now() >= this.hold.until) this.hold = undefined
+      else if (this.hold.family === undefined || options.model.includes(this.hold.family)) {
+        throw new LlmError(this.hold.refusal, QUOTA_EXCEEDED_CODE)
       }
-      this.hold = undefined
     }
     const session = store ? this.sessions.open(key) : new BridgeSession()
     const tools = store ? options.tools ?? [] : []
@@ -429,7 +431,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
           const resetMs = resetOf(info)
           const verdict = decide(classifyRateLimit(info), this.config.allowExtraUsage === true, resetMs)
           if (verdict.stop) {
-            this.holdUntil(verdict.message, resetMs)
+            this.holdUntil(verdict.refusal, resetMs, windowModelOf(info))
             throw new LlmError(verdict.message, verdict.code)
           }
           continue
@@ -578,9 +580,9 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
    * never lift, and not under allowExtraUsage, which has already decided Extra
    * Usage may pay.
    */
-  private holdUntil(message: string, resetMs: number | undefined): void {
+  private holdUntil(refusal: string, resetMs: number | undefined, family: string | undefined): void {
     if (this.config.allowExtraUsage === true) return
     if (resetMs === undefined || resetMs <= Date.now()) return
-    this.hold = { until: resetMs, message }
+    this.hold = { until: resetMs, refusal, family }
   }
 }

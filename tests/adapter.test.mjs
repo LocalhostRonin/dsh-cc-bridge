@@ -1185,6 +1185,13 @@ test('allowExtraUsage does not pass the out-of-extra-usage refusal either', asyn
   assertStopped(stopped)
 })
 
+/** Run `body` with the clock moved forward, so a reset can pass without the test waiting for it. */
+const withClock = async (offsetMs, body) => {
+  const realNow = Date.now
+  Date.now = () => realNow() + offsetMs
+  try { return await body() } finally { Date.now = realNow }
+}
+
 /** What a call that was refused before it started shows: the error, with no query behind it. */
 const refusal = async (adapter, extra = {}) => {
   const attempt = collect(adapter.stream(baseOptions(extra)))
@@ -1209,7 +1216,7 @@ for (const state of ['billed', 'would-bill', 'exhausted']) {
   })
 }
 
-test('the refusal is lifted by the reset passing, and never recorded without a reset to wait for', async () => {
+test('no refusal is recorded for a reset already past or never reported', async () => {
   const adapter = new ClaudeBridgeAdapter({})
   assertStopped(await runTurn(adapter, fake => fake.pushMessage(rateLimit(STOPPING_REPORTS(nowSeconds() - 10).billed))))
   assertFinished(await runTurn(adapter, fake => fake.pushText('after the reset')), 'after the reset')
@@ -1217,6 +1224,19 @@ test('the refusal is lifted by the reset passing, and never recorded without a r
   const undated = new ClaudeBridgeAdapter({})
   assertStopped(await runTurn(undated, fake => fake.pushMessage(rateLimit(STOPPING_REPORTS(undefined).billed))))
   assertFinished(await runTurn(undated, fake => fake.pushText('no reset to wait for')), 'no reset to wait for')
+})
+
+test('a recorded refusal lifts once its reset passes, and the next call starts its own query', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  assertStopped(await runTurn(adapter, fake => fake.pushMessage(rateLimit(STOPPING_REPORTS(nowSeconds() + 60).billed))))
+  const refused = await refusal(adapter)
+  assert.equal(refused.error?.code, QUOTA_EXCEEDED_CODE, 'refused while the reset is ahead')
+  assert.equal(calls.length, 1)
+
+  await withClock(61_000, async () => {
+    assertFinished(await runTurn(adapter, fake => fake.pushText('after the reset')), 'after the reset')
+  })
+  assert.equal(calls.length, 2, 'the call after the reset started its own query')
 })
 
 test('the refusal belongs to one adapter, so a reloaded plugin or a changed config starts clean', async () => {
@@ -1229,7 +1249,6 @@ test('a parked round still resumes while the refusal stands, so refusing never s
   const adapter = new ClaudeBridgeAdapter({})
   const parked = await parkRound(adapter, ['toolu_A'])
 
-  // Another session trips the guard while this one is parked.
   assertStopped(await runTurn(adapter, fake => {
     fake.pushMessage(rateLimit(STOPPING_REPORTS(nowSeconds() + HOUR).billed))
   }, { sessionId: 'T' }))
@@ -1243,4 +1262,104 @@ test('a parked round still resumes while the refusal stands, so refusing never s
   parked.round.fake.end()
   assertFinished(await within(resumed), 'finished the round')
   assert.equal(calls.length, 2, 'the resume was not a new query')
+})
+
+/** What CLI 2.1.141 sends when an allowed window's request is paid by Extra Usage: the claim is `overage`, the flag stays false. */
+const CLI_BILLED_SHAPE = resetsAt => ({
+  status: 'allowed', resetsAt, unifiedRateLimitFallbackAvailable: false,
+  rateLimitType: 'overage', overageStatus: 'allowed', isUsingOverage: false,
+})
+
+test('the billed shape the shipped CLI builds, an allowed window claiming overage, stops the turn', async () => {
+  const stopped = await runTurn(new ClaudeBridgeAdapter({}), fake => {
+    fake.pushMessage(rateLimit(CLI_BILLED_SHAPE(nowSeconds() + HOUR)))
+    fake.pushText('words that must not arrive')
+  })
+  assertStopped(stopped)
+})
+
+test('allowExtraUsage lets the shipped CLI\'s billed shape through, and a later call is not refused', async () => {
+  const adapter = new ClaudeBridgeAdapter({ allowExtraUsage: true })
+  assertFinished(await runTurn(adapter, fake => {
+    fake.pushMessage(rateLimit(CLI_BILLED_SHAPE(nowSeconds() + HOUR)))
+    fake.pushText('billed and allowed')
+  }), 'billed and allowed')
+  assertFinished(await runTurn(adapter, fake => fake.pushText('and again')), 'and again')
+})
+
+const DAY = 86400
+
+/** One model's weekly window, closed with Extra Usage unavailable. */
+const MODEL_WEEKLY = (rateLimitType, resetsAt) => ({
+  status: 'rejected', rateLimitType, overageStatus: 'rejected', overageDisabledReason: 'org_level_disabled',
+  resetsAt, isUsingOverage: false,
+})
+
+test('an Opus weekly limit with Extra Usage off refuses Opus calls, and does not refuse a Sonnet call', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  assertStopped(await runTurn(adapter, fake => {
+    fake.pushMessage(rateLimit(MODEL_WEEKLY('seven_day_opus', nowSeconds() + 5 * DAY)))
+  }, { model: 'claude-opus-4-5' }))
+
+  assertFinished(await runTurn(adapter, fake => fake.pushText('sonnet served'), { model: 'claude-sonnet-4-5' }), 'sonnet served')
+  assert.equal(calls.length, 2, 'the Sonnet call started its own query')
+
+  for (const model of ['claude-opus-4-5', 'claude-opus-4-6']) {
+    const refused = await refusal(adapter, { model })
+    assert.equal(refused.error?.code, QUOTA_EXCEEDED_CODE, `${model} was not refused: ${JSON.stringify(refused.error ?? refused)}`)
+  }
+  assert.equal(calls.length, 2, 'the Opus refusals started no query')
+})
+
+test('a Sonnet weekly limit does not refuse an Opus call', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  assertStopped(await runTurn(adapter, fake => {
+    fake.pushMessage(rateLimit(MODEL_WEEKLY('seven_day_sonnet', nowSeconds() + 5 * DAY)))
+  }, { model: 'claude-sonnet-4-5' }))
+  assertFinished(await runTurn(adapter, fake => fake.pushText('opus served'), { model: 'claude-opus-4-5' }), 'opus served')
+})
+
+test('an account-wide weekly limit refuses every model', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  assertStopped(await runTurn(adapter, fake => {
+    fake.pushMessage(rateLimit(MODEL_WEEKLY('seven_day', nowSeconds() + 5 * DAY)))
+  }, { model: 'claude-opus-4-5' }))
+  for (const model of ['claude-sonnet-4-5', 'claude-haiku-4-5']) {
+    const refused = await refusal(adapter, { model })
+    assert.equal(refused.error?.code, QUOTA_EXCEEDED_CODE, `${model} was not refused: ${JSON.stringify(refused.error ?? refused)}`)
+  }
+  assert.equal(calls.length, 1)
+})
+
+for (const state of ['billed', 'would-bill', 'exhausted']) {
+  test(`the refusal after a ${state} stop says no request was sent and nothing was billed for it`, async () => {
+    const adapter = new ClaudeBridgeAdapter({})
+    assertStopped(await runTurn(adapter, fake => fake.pushMessage(rateLimit(STOPPING_REPORTS(nowSeconds() + HOUR)[state]))))
+    const { error } = await refusal(adapter)
+    assert.match(error.message, /No request was started/)
+    assert.match(error.message, /nothing was billed/i)
+    assert.doesNotMatch(error.message, /is paying for this request|was stopped/, `the refusal says the refused call ran: ${error.message}`)
+    assert.equal(/allowExtraUsage: true/.test(error.message), state !== 'exhausted', `opt-in line: ${error.message}`)
+  })
+}
+
+test('a billed stop whose overage window resets first names and holds until the plan window\'s reset', async () => {
+  const planReset = nowSeconds() + 5 * DAY
+  const overageReset = nowSeconds() + 2 * DAY
+  const adapter = new ClaudeBridgeAdapter({})
+  const stopped = await runTurn(adapter, fake => fake.pushMessage(rateLimit({
+    status: 'rejected', rateLimitType: 'seven_day', overageStatus: 'allowed', isUsingOverage: true,
+    resetsAt: planReset, overageResetsAt: overageReset,
+  })))
+  assertStopped(stopped)
+  assert.ok(stopped.error.message.includes(localTime(planReset)), `names the plan window's reset: ${stopped.error.message}`)
+
+  const midway = await withClock((2 * DAY + 60) * 1000, () => refusal(adapter))
+  assert.equal(midway.error?.code, QUOTA_EXCEEDED_CODE, 'the plan window is still rejected after the overage window resets')
+  assert.ok(midway.error.message.includes(localTime(planReset)), midway.error.message)
+  assert.equal(calls.length, 1, 'no query started while the plan window was rejected')
+
+  await withClock((5 * DAY + 60) * 1000, async () => {
+    assertFinished(await runTurn(adapter, fake => fake.pushText('plan window reset')), 'plan window reset')
+  })
 })

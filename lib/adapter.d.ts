@@ -19,7 +19,9 @@ export declare class ClaudeBridgeAdapter extends LlmAdapter {
      * The stop that new requests are refused under until the plan resets. Held per
      * adapter instance, so a reloaded plugin starts clean. It rests on the last
      * report this adapter saw, so a reset earlier than reported, or Extra Usage
-     * changed by hand, is not noticed until the reported time passes.
+     * changed by hand, is not noticed until the reported time passes. `family` is
+     * set when the closed window belongs to one model family, and then only that
+     * family is refused; undefined refuses every model.
      */
     private hold;
     constructor(config: BridgeConfig);

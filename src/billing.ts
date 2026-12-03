@@ -24,10 +24,14 @@ import { QUOTA_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
  */
 export type BillingState = 'plan' | 'warn' | 'would-bill' | 'billed' | 'exhausted'
 
-/** Whether a request goes on, and if not, the error the harness is given. */
+/**
+ * Whether a request goes on, and if not, the error the harness is given.
+ * `refusal` is what a later call is told while the stop holds: no request ran
+ * for it, so it must not describe the one that did.
+ */
 export type BillingVerdict =
   | { readonly stop: false }
-  | { readonly stop: true; readonly code: string; readonly message: string }
+  | { readonly stop: true; readonly code: string; readonly message: string; readonly refusal: string }
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -37,18 +41,20 @@ const record = (value: unknown): Record<string, unknown> | undefined =>
 /**
  * The state a `rate_limit_info` report puts the account in.
  *
- * `overageInUse` is read although the SDK's declared type has no such field:
- * pi-claude-bridge logs it on requests Extra Usage paid for while
- * `isUsingOverage` stayed false. The CLI bundled with SDK 0.2.141 does not emit
- * it, so against that binary only `isUsingOverage` can show a bill. Billing is
- * claimed only on a literal `true`, so a stringly flag is not evidence of a
- * charge. A plain `allowed` report with Extra Usage merely switched on is
- * `plan`: users who only have it enabled are not blocked.
+ * The CLI bundled with SDK 0.2.141 reports a request Extra Usage pays for as an
+ * `allowed` window whose `rateLimitType` claims `overage`, with `isUsingOverage`
+ * false; a request the plan serves claims the window it used (`five_hour`). So
+ * the claim is what shows the bill there. `overageInUse` is read although the
+ * SDK's declared type has no such field: pi-claude-bridge logs it, and a newer
+ * binary may send it. A flag counts only as a literal `true`, so a stringly one
+ * is not evidence of a charge. A plain `allowed` report with Extra Usage merely
+ * switched on is `plan`: users who only have it enabled are not blocked.
  */
 export const classifyRateLimit = (info: unknown): BillingState => {
   const report = record(info)
   if (report === undefined) return 'plan'
   if (report['isUsingOverage'] === true || report['overageInUse'] === true) return 'billed'
+  if (report['status'] === 'allowed' && report['rateLimitType'] === 'overage') return 'billed'
   if (report['status'] === 'rejected') {
     const overage = report['overageStatus']
     return overage === 'allowed' || overage === 'allowed_warning' ? 'would-bill' : 'exhausted'
@@ -57,17 +63,34 @@ export const classifyRateLimit = (info: unknown): BillingState => {
 }
 
 /**
- * When the limit resets, in epoch milliseconds: the earliest of the plan
- * window's and the overage window's reset. The SDK reports Unix seconds.
+ * When the limit resets, in epoch milliseconds. The SDK reports Unix seconds.
+ * The plan window's reset is the one that matters while Extra Usage can still
+ * be drawn on, since that window stays closed until it resets; the overage
+ * window's reset stands in only when the plan's is absent. Once Extra Usage is
+ * rejected both pools are out, so the earlier reset is when anything can run.
  * Undefined when the report names no usable moment.
  */
 export const resetOf = (info: unknown): number | undefined => {
   const report = record(info)
   if (report === undefined) return undefined
-  const moments = [report['resetsAt'], report['overageResetsAt']]
-    .filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0)
-    .map(seconds => seconds * 1000)
-  return moments.length === 0 ? undefined : Math.min(...moments)
+  const moment = (value: unknown): number | undefined =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0 ? value * 1000 : undefined
+  const plan = moment(report['resetsAt'])
+  const overage = moment(report['overageResetsAt'])
+  if (plan === undefined) return overage
+  return report['overageStatus'] === 'rejected' && overage !== undefined ? Math.min(plan, overage) : plan
+}
+
+/**
+ * The model family a rate-limit window belongs to, when it belongs to one: the
+ * SDK names the weekly windows per model. Every other window is account-wide.
+ */
+export const windowModelOf = (info: unknown): 'opus' | 'sonnet' | undefined => {
+  switch (record(info)?.['rateLimitType']) {
+    case 'seven_day_opus': return 'opus'
+    case 'seven_day_sonnet': return 'sonnet'
+    default: return undefined
+  }
 }
 
 /** A moment as the user's local time, to the minute. */
@@ -94,7 +117,9 @@ export const decide = (
   const resets = resetMs === undefined
     ? 'The reset time was not reported.'
     : `The plan resets ${formatReset(resetMs)}.`
-  const stop = (message: string): BillingVerdict => ({ stop: true, code: QUOTA_EXCEEDED_CODE, message })
+  const stop = (message: string, refusal: string): BillingVerdict =>
+    ({ stop: true, code: QUOTA_EXCEEDED_CODE, message, refusal })
+  const unsent = 'No request was started and nothing was billed for this one.'
 
   switch (state) {
     case 'plan':
@@ -102,14 +127,17 @@ export const decide = (
       return CONTINUE
     case 'billed':
       return allowExtraUsage ? CONTINUE : stop(
-        `Extra Usage is paying for this request instead of your plan, so it was stopped and will not be retried. ${resets} ${OPT_IN}`)
+        `Extra Usage is paying for this request instead of your plan, so it was stopped and will not be retried. ${resets} ${OPT_IN}`,
+        `The last request was being paid by Extra Usage instead of your plan, so new requests are refused. ${unsent} ${resets} ${OPT_IN}`)
     case 'would-bill':
       return allowExtraUsage ? CONTINUE : stop(
-        `Your plan limit is reached and Extra Usage is on, so this request would bill Extra Usage. It was stopped and will not be retried; nothing was billed. ${resets} ${OPT_IN}`)
+        `Your plan limit is reached and Extra Usage is on, so this request would bill Extra Usage. It was stopped and will not be retried; nothing was billed. ${resets} ${OPT_IN}`,
+        `Your plan limit is reached and Extra Usage is on, so a new request would bill Extra Usage. ${unsent} ${resets} ${OPT_IN}`)
     case 'exhausted':
       // No opt-in line: there is no Extra Usage to allow, so it would not help.
       return stop(
-        `Your plan limit is reached and Extra Usage is off or empty, so nothing was billed. This request was stopped and will not be retried. ${resets}`)
+        `Your plan limit is reached and Extra Usage is off or empty, so nothing was billed. This request was stopped and will not be retried. ${resets}`,
+        `Your plan limit is reached and Extra Usage is off or empty. ${unsent} ${resets}`)
   }
 }
 

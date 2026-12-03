@@ -8,18 +8,23 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { QUOTA_EXCEEDED_CODE, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
-import {
-  classifyRateLimit, decide, formatReset, isOutOfExtraUsage, resetOf,
-} from '../lib/billing.js'
+import * as billing from '../lib/billing.js'
+
+const { classifyRateLimit, decide, formatReset, isOutOfExtraUsage, resetOf } = billing
 
 const PLAN_RESET = 1_800_000_000
 const OVERAGE_RESET = 1_800_500_000
 
+/** The reset in the objects below, which are the ones CLI 2.1.141 builds. */
+const SHAPE_RESET = 1_796_342_267
+
 /**
  * Each row is a rate-limit report as the SDK delivers it. `overageInUse` is not
- * in the SDK's declared type: the row that carries it is the shape observed in
- * pi-claude-bridge's logs (status allowed, rateLimitType overage, isUsingOverage
- * false), which the declared fields alone cannot tell from a free request.
+ * in the SDK's declared type, and the CLI bundled with SDK 0.2.141 never emits
+ * it. What that CLI does send for a request Extra Usage pays for is an allowed
+ * window that claims `rateLimitType: 'overage'` with `isUsingOverage` false, and
+ * a free request claims the window it used (`five_hour`), so the claim is what
+ * tells them apart. The rows named for the CLI are its objects verbatim.
  */
 const CLASSIFICATIONS = [
   ['a plain allowed window', { status: 'allowed' }, 'plan'],
@@ -30,7 +35,8 @@ const CLASSIFICATIONS = [
   ['the CLI says it is using overage, window allowed', { status: 'allowed', isUsingOverage: true }, 'billed'],
   ['the CLI says it is using overage, window rejected', { status: 'rejected', isUsingOverage: true, overageStatus: 'allowed', resetsAt: PLAN_RESET }, 'billed'],
   ['an overage warning while it is in use', { status: 'allowed_warning', isUsingOverage: true, overageStatus: 'allowed_warning' }, 'billed'],
-  ['the observed billed shape: overageInUse with isUsingOverage false', { status: 'allowed', rateLimitType: 'overage', overageInUse: true, isUsingOverage: false }, 'billed'],
+  ['overageInUse beside a window the plan serves', { status: 'allowed', rateLimitType: 'five_hour', overageInUse: true, isUsingOverage: false }, 'billed'],
+  ['an allowed window claiming overage, nothing else said', { status: 'allowed', rateLimitType: 'overage' }, 'billed'],
   ['overageInUse beside a rejected window', { status: 'rejected', overageInUse: true }, 'billed'],
   ['rejected while Extra Usage is allowed', { status: 'rejected', overageStatus: 'allowed', resetsAt: PLAN_RESET }, 'would-bill'],
   ['rejected while Extra Usage is at its warning level', { status: 'rejected', overageStatus: 'allowed_warning' }, 'would-bill'],
@@ -38,6 +44,14 @@ const CLASSIFICATIONS = [
   ['rejected, Extra Usage disabled by the org', { status: 'rejected', overageStatus: 'rejected', overageDisabledReason: 'org_level_disabled' }, 'exhausted'],
   ['rejected with no overage fields at all', { status: 'rejected' }, 'exhausted'],
   ['rejected, overage fields present but false', { status: 'rejected', isUsingOverage: false, overageInUse: false }, 'exhausted'],
+  ['the CLI, plan control: allowed, claim five_hour, Extra Usage switched on', { status: 'allowed', resetsAt: SHAPE_RESET, unifiedRateLimitFallbackAvailable: false, rateLimitType: 'five_hour', overageStatus: 'allowed', isUsingOverage: false }, 'plan'],
+  ['the CLI, allowed window with an overage claim', { status: 'allowed', resetsAt: SHAPE_RESET, unifiedRateLimitFallbackAvailable: false, rateLimitType: 'overage', overageStatus: 'allowed', isUsingOverage: false }, 'billed'],
+  ['the CLI, overage claim with no overage-status header', { status: 'allowed', resetsAt: SHAPE_RESET, unifiedRateLimitFallbackAvailable: false, rateLimitType: 'overage', isUsingOverage: false }, 'billed'],
+  ['the CLI, rejected window served from overage', { status: 'rejected', resetsAt: SHAPE_RESET, unifiedRateLimitFallbackAvailable: false, rateLimitType: 'five_hour', overageStatus: 'allowed', isUsingOverage: true }, 'billed'],
+  ['the CLI, rejected window and overage out of credits', { status: 'rejected', resetsAt: SHAPE_RESET, unifiedRateLimitFallbackAvailable: false, rateLimitType: 'five_hour', overageStatus: 'rejected', overageDisabledReason: 'out_of_credits', isUsingOverage: false }, 'exhausted'],
+  ['the CLI, rejected weekly window and overage disabled by the org', { status: 'rejected', resetsAt: SHAPE_RESET, unifiedRateLimitFallbackAvailable: false, rateLimitType: 'seven_day', overageStatus: 'rejected', overageDisabledReason: 'org_level_disabled', isUsingOverage: false }, 'exhausted'],
+  ['the CLI, five-hour warning', { status: 'allowed_warning', resetsAt: SHAPE_RESET, rateLimitType: 'five_hour', utilization: 0.92, unifiedRateLimitFallbackAvailable: false, isUsingOverage: false, surpassedThreshold: 0.9 }, 'warn'],
+  ['the CLI, overage warning', { status: 'allowed_warning', resetsAt: SHAPE_RESET, rateLimitType: 'overage', utilization: 0.8, unifiedRateLimitFallbackAvailable: false, isUsingOverage: false, surpassedThreshold: 0.75 }, 'warn'],
 ]
 
 for (const [name, info, expected] of CLASSIFICATIONS) {
@@ -55,11 +69,30 @@ test('classify: anything that is not a report reads as plan, and a non-boolean f
   assert.equal(classifyRateLimit({ status: 'allowed', isUsingOverage: 1 }), 'plan')
 })
 
-test('resetOf: seconds in, the earliest known moment out in milliseconds', () => {
+test('resetOf: seconds in, milliseconds out, and the plan window\'s reset while Extra Usage is not rejected', () => {
   assert.equal(resetOf({ resetsAt: PLAN_RESET }), PLAN_RESET * 1000)
-  assert.equal(resetOf({ overageResetsAt: OVERAGE_RESET }), OVERAGE_RESET * 1000)
-  assert.equal(resetOf({ resetsAt: OVERAGE_RESET, overageResetsAt: PLAN_RESET }), PLAN_RESET * 1000)
-  assert.equal(resetOf({ resetsAt: PLAN_RESET, overageResetsAt: OVERAGE_RESET }), PLAN_RESET * 1000)
+  assert.equal(resetOf({ overageResetsAt: OVERAGE_RESET }), OVERAGE_RESET * 1000, 'the overage reset stands in only when the plan reset is absent')
+  // The overage window resets first, but the plan window is what stays rejected until its own reset.
+  for (const overageStatus of [undefined, 'allowed', 'allowed_warning']) {
+    const info = { status: 'rejected', overageStatus, resetsAt: OVERAGE_RESET, overageResetsAt: PLAN_RESET }
+    assert.equal(resetOf(info), OVERAGE_RESET * 1000, `overageStatus ${overageStatus} read the overage window's reset`)
+  }
+})
+
+test('resetOf: with Extra Usage rejected both pools are out, so the earlier reset is when anything can run', () => {
+  const rejected = { overageStatus: 'rejected' }
+  assert.equal(resetOf({ ...rejected, resetsAt: OVERAGE_RESET, overageResetsAt: PLAN_RESET }), PLAN_RESET * 1000)
+  assert.equal(resetOf({ ...rejected, resetsAt: PLAN_RESET, overageResetsAt: OVERAGE_RESET }), PLAN_RESET * 1000)
+  assert.equal(resetOf({ ...rejected, overageResetsAt: OVERAGE_RESET }), OVERAGE_RESET * 1000)
+  assert.equal(resetOf({ ...rejected, resetsAt: PLAN_RESET }), PLAN_RESET * 1000)
+})
+
+test('windowModelOf: a weekly window for one model names its family, every other window is account-wide', () => {
+  assert.equal(billing.windowModelOf({ rateLimitType: 'seven_day_opus' }), 'opus')
+  assert.equal(billing.windowModelOf({ rateLimitType: 'seven_day_sonnet' }), 'sonnet')
+  for (const info of [{ rateLimitType: 'seven_day' }, { rateLimitType: 'five_hour' }, { rateLimitType: 'overage' }, { rateLimitType: 'seven_day_other' }, { rateLimitType: 7 }, {}, undefined, null, 'seven_day_opus']) {
+    assert.equal(billing.windowModelOf(info), undefined, `scoped ${JSON.stringify(info)} to a model`)
+  }
 })
 
 test('resetOf: no usable moment is undefined, never NaN or zero', () => {
@@ -103,6 +136,21 @@ test('a billed or would-bill stop says Extra Usage, the local reset time, and ho
     assert.match(message, /allowExtraUsage: true/, state)
   }
   assert.match(decide('would-bill', false, PLAN_RESET * 1000).message, /nothing was billed/i)
+})
+
+test('a refusal says no request was started and nothing was billed for it, after any stop', () => {
+  for (const state of ['billed', 'would-bill', 'exhausted']) {
+    const { refusal } = decide(state, false, PLAN_RESET * 1000)
+    assert.match(refusal, /No request was started/, state)
+    assert.match(refusal, /nothing was billed/i, state)
+    assert.ok(refusal.includes(formatReset(PLAN_RESET * 1000)), `${state} omits the reset time: ${refusal}`)
+    // Both describe the request that ran, which this call is not.
+    assert.doesNotMatch(refusal, /is paying for this request|was stopped/, `${state} says the refused call was billed or stopped: ${refusal}`)
+  }
+  assert.match(decide('billed', false, PLAN_RESET * 1000).refusal, /allowExtraUsage: true/)
+  assert.match(decide('would-bill', false, PLAN_RESET * 1000).refusal, /allowExtraUsage: true/)
+  assert.doesNotMatch(decide('exhausted', false, PLAN_RESET * 1000).refusal, /allowExtraUsage/)
+  assert.match(decide('billed', false, undefined).refusal, /reset time was not reported/i)
 })
 
 test('an exhausted stop says nothing was billed and offers no opt-in that would not help', () => {
