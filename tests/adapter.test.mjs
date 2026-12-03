@@ -700,3 +700,107 @@ test('a late handler of an abandoned round does not disturb the next tool round 
   assert.deepEqual(tail.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['after C'])
   assert.equal(calls.length, 2, 'the second round resumed its own query')
 })
+
+/** A rejection that is the signal's own reason, which is what the loop's `throwIfAborted` throws mid-stream. */
+const signalReason = signal => error => error === signal.reason
+
+test('a call whose signal fired before it ran starts no query: Stop between the host tool step and the resume call', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const controller = new AbortController()
+  const parked = await parkRound(adapter, ['toolu_A'], { signal: controller.signal })
+
+  // The guard reaps the parked round at once. The host checked the signal
+  // before an await that runs ahead of stream(), so the resume call can still
+  // arrive with the signal already fired.
+  controller.abort()
+  await eventually(
+    () => parked.round.fake.interrupted && parked.round.aborted,
+    'the parked child was not ended after the signal aborted',
+  )
+
+  await assert.rejects(
+    drain(adapter.stream(baseOptions({
+      tools: parked.tools,
+      signal: controller.signal,
+      messages: [...parked.history, answer('toolu_A', 'answer-A')],
+    }))),
+    signalReason(controller.signal),
+  )
+  assert.equal(calls.length, 1, 'no fresh query was started for a call that was already cancelled')
+})
+
+test('a fresh call on an already aborted signal starts no query, with tools or without', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  for (const tools of [[TOOL('alpha')], undefined]) {
+    const controller = new AbortController()
+    controller.abort(new Error('user stop'))
+    await assert.rejects(
+      drain(adapter.stream(baseOptions({ tools, signal: controller.signal }))),
+      signalReason(controller.signal),
+    )
+  }
+  assert.equal(calls.length, 0, 'neither call reached the CLI')
+})
+
+test('an already aborted call leaves a round parked under another signal alone', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const live = new AbortController()
+  const parked = await parkRound(adapter, ['toolu_A'], { signal: live.signal })
+  const dispatched = callTool(parked.client, 'alpha', 'toolu_A')
+
+  // A call that is already cancelled owns nothing: the round has its own
+  // guard on the signal it was parked under.
+  const dead = new AbortController()
+  dead.abort()
+  await assert.rejects(
+    drain(adapter.stream(baseOptions({
+      tools: parked.tools,
+      signal: dead.signal,
+      messages: [...parked.history, answer('toolu_A', 'answer-A')],
+    }))),
+    signalReason(dead.signal),
+  )
+  assert.equal(calls.length, 1)
+  assert.equal(parked.round.fake.interrupted, false, 'the parked child was not touched')
+  assert.equal(await settled(dispatched), false, 'the parked handler is still parked')
+
+  const resumed = drain(adapter.stream(baseOptions({
+    tools: parked.tools,
+    signal: live.signal,
+    messages: [...parked.history, answer('toolu_A', 'answer-A')],
+  })))
+  assert.equal((await within(dispatched)).content[0].text, 'answer-A')
+  parked.round.fake.pushText('done')
+  parked.round.fake.end()
+  await resumed
+})
+
+test('a Stop that lands while a new prompt is ending the parked round starts no query', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+
+  // The old child answers its interrupt only when the test lets it, so the new
+  // call sits in `drop` with its signal still live.
+  let release
+  const closing = new Promise(resolve => { release = resolve })
+  parked.round.fake.interrupt = async () => {
+    parked.round.fake.interrupted = true
+    await closing
+  }
+
+  const controller = new AbortController()
+  const next = assert.rejects(
+    drain(adapter.stream(baseOptions({
+      tools: parked.tools,
+      signal: controller.signal,
+      messages: [ask('a new prompt, not a tool result')],
+    }))),
+    signalReason(controller.signal),
+  )
+  await eventually(() => parked.round.fake.interrupted, 'the parked round was never ended by the new prompt')
+
+  controller.abort(new Error('user stop'))
+  release()
+  await next
+  assert.equal(calls.length, 1, 'the call stopped while the old round was closing started no query')
+})

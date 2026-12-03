@@ -235,6 +235,8 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
    * handler.
    */
   async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    // The host checks the signal, then awaits a flush before this body runs: a Stop can land in between.
+    options.signal?.throwIfAborted()
     const key = String(options.sessionId ?? 'default')
 
     /*
@@ -288,6 +290,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
   private async begin(
     key: string, options: GenerateOptions, store: boolean,
   ): Promise<BridgeSession> {
+    options.signal?.throwIfAborted()
     const session = store ? this.sessions.open(key) : new BridgeSession()
     const tools = options.tools ?? []
     const server = tools.length === 0
