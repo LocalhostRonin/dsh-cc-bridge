@@ -449,6 +449,97 @@ test('a toolless call does not evict a round parked under the same session id', 
   await resumed
 })
 
+/**
+ * A host auxiliary call landing between a tool-calls finish and the turn's
+ * continuation: same session id, the agent's own tools, and a trailing user
+ * message, which is what dsh-compaction-basic sends from its pre-step hook.
+ */
+const auxiliaryDuringRound = (parked, purpose) => baseOptions({
+  tools: parked.tools,
+  purpose,
+  messages: [...parked.history, ask('summarize the conversation so far')],
+})
+
+/** Let a detached call's own query answer, then collect its stream. */
+const answerAuxiliary = async (auxiliary, text) => {
+  const detached = calls.at(-1)
+  detached.fake.pushText(text)
+  detached.fake.end()
+  return auxiliary
+}
+
+test('a compaction call between a tool round and its continuation leaves the parked child alone', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+  const dispatched = callTool(parked.client, 'alpha', 'toolu_A')
+
+  const compaction = drain(adapter.stream(auxiliaryDuringRound(parked, 'compaction')))
+  await queriesStarted(2)
+  assert.equal(calls.length, 2, 'the compaction call got exactly one query of its own')
+  assert.equal(parked.round.fake.interrupted, false, 'the parked child was not interrupted')
+  assert.equal(await settled(dispatched), false, 'the parked handler is still parked')
+  assert.equal(calls[1].options.mcpServers, undefined, 'a summary call is offered no tools, so it cannot park')
+
+  const summary = await answerAuxiliary(compaction, 'a summary')
+  assert.deepEqual(summary.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['a summary'])
+  assert.equal(summary.at(-1).reason.kind, 'stop')
+  assert.equal(parked.round.fake.interrupted, false, 'finishing the detached call did not reap the parked round either')
+
+  const resumed = drain(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [...parked.history, answer('toolu_A', 'answer-A')],
+  })))
+  assert.equal((await within(dispatched)).content[0].text, 'answer-A')
+  assert.equal(calls.length, 2, 'the continuation resumed the parked query rather than starting another')
+
+  parked.round.fake.pushText('done')
+  parked.round.fake.end()
+  const tail = await resumed
+  assert.deepEqual(tail.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['done'])
+  assert.equal(calls.length, 2)
+})
+
+test('any auxiliary purpose is detached, tools offered or not: a title call and one the host adds later', async () => {
+  for (const purpose of ['session-title', 'a-purpose-the-host-adds-later']) {
+    calls.length = 0
+    const adapter = new ClaudeBridgeAdapter({})
+    const parked = await parkRound(adapter, ['toolu_A'])
+    const dispatched = callTool(parked.client, 'alpha', 'toolu_A')
+
+    const auxiliary = drain(adapter.stream(auxiliaryDuringRound(parked, purpose)))
+    await queriesStarted(2)
+    assert.equal(calls.length, 2, `${purpose}: one query of its own`)
+    assert.equal(parked.round.fake.interrupted, false, `${purpose}: the parked child was not interrupted`)
+    assert.equal(await settled(dispatched), false, `${purpose}: the parked handler is still parked`)
+    assert.equal(calls[1].options.mcpServers, undefined, `${purpose}: no tools offered`)
+    await answerAuxiliary(auxiliary, 'A Title')
+
+    const resumed = drain(adapter.stream(baseOptions({
+      tools: parked.tools,
+      messages: [...parked.history, answer('toolu_A', 'answer-A')],
+    })))
+    assert.equal((await within(dispatched)).content[0].text, 'answer-A', `${purpose}: the round still resumes`)
+    assert.equal(calls.length, 2, `${purpose}: no extra query for the continuation`)
+    parked.round.fake.pushText('done')
+    parked.round.fake.end()
+    await resumed
+  }
+})
+
+test('an ordinary call with a trailing user message still ends the parked round and takes the key', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+  const dispatched = callTool(parked.client, 'alpha', 'toolu_A').catch(() => {})
+  assert.equal(await settled(dispatched), false, 'the handler is parked before the new prompt')
+
+  const next = drain(adapter.stream(auxiliaryDuringRound(parked, undefined)))
+  await queriesStarted(2)
+  assert.equal(calls.length, 2, 'the new prompt got its own query')
+  assert.equal(parked.round.fake.interrupted, true, 'the parked round was ended')
+  assert.ok(calls[1].options.mcpServers !== undefined, 'the fresh query is offered the agent tools')
+  await finishFresh(next)
+})
+
 test('abandoning the stream ends the child instead of leaving it running', async () => {
   const adapter = new ClaudeBridgeAdapter({})
   const stream = adapter.stream(baseOptions({ tools: [TOOL('alpha')] }))

@@ -51,8 +51,9 @@ export declare class ClaudeBridgeAdapter extends LlmAdapter {
      * Start a CLI query and the tool server it answers through.
      *
      * @param store - whether this session takes the session key. Only a call that
-     *   can park needs to be findable by a later one; a toolless call is detached
-     *   so it cannot evict a round parked under the same id.
+     *   can park needs to be findable by a later one. A detached call is offered
+     *   no tools whatever the host passed, so it cannot park and has no use for
+     *   the key; it must not evict a round parked under the same id.
      */
     private begin;
     /**
