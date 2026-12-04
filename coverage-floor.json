@@ -1,44 +1,44 @@
 {
   "overall": {
-    "lines": { "covered": 998, "total": 998 },
-    "branches": { "covered": 489, "total": 492 },
-    "functions": { "covered": 103, "total": 103 }
+    "lines": { "uncovered": 0 },
+    "branches": { "uncovered": 3 },
+    "functions": { "uncovered": 0 }
   },
   "files": {
     "src/adapter.ts": {
-      "lines": { "covered": 431, "total": 431 },
-      "branches": { "covered": 246, "total": 249 },
-      "functions": { "covered": 34, "total": 34 }
+      "lines": { "uncovered": 0 },
+      "branches": { "uncovered": 3 },
+      "functions": { "uncovered": 0 }
     },
     "src/billing.ts": {
-      "lines": { "covered": 98, "total": 98 },
-      "branches": { "covered": 62, "total": 62 },
-      "functions": { "covered": 9, "total": 9 }
+      "lines": { "uncovered": 0 },
+      "branches": { "uncovered": 0 },
+      "functions": { "uncovered": 0 }
     },
     "src/failure.ts": {
-      "lines": { "covered": 81, "total": 81 },
-      "branches": { "covered": 63, "total": 63 },
-      "functions": { "covered": 7, "total": 7 }
+      "lines": { "uncovered": 0 },
+      "branches": { "uncovered": 0 },
+      "functions": { "uncovered": 0 }
     },
     "src/index.ts": {
-      "lines": { "covered": 25, "total": 25 },
-      "branches": { "covered": 4, "total": 4 },
-      "functions": { "covered": 3, "total": 3 }
+      "lines": { "uncovered": 0 },
+      "branches": { "uncovered": 0 },
+      "functions": { "uncovered": 0 }
     },
     "src/models.ts": {
-      "lines": { "covered": 55, "total": 55 },
-      "branches": { "covered": 18, "total": 18 },
-      "functions": { "covered": 6, "total": 6 }
+      "lines": { "uncovered": 0 },
+      "branches": { "uncovered": 0 },
+      "functions": { "uncovered": 0 }
     },
     "src/session.ts": {
-      "lines": { "covered": 246, "total": 246 },
-      "branches": { "covered": 77, "total": 77 },
-      "functions": { "covered": 38, "total": 38 }
+      "lines": { "uncovered": 0 },
+      "branches": { "uncovered": 0 },
+      "functions": { "uncovered": 0 }
     },
     "src/tools.ts": {
-      "lines": { "covered": 62, "total": 62 },
-      "branches": { "covered": 19, "total": 19 },
-      "functions": { "covered": 6, "total": 6 }
+      "lines": { "uncovered": 0 },
+      "branches": { "uncovered": 0 },
+      "functions": { "uncovered": 0 }
     }
   },
   "unmeasured": [

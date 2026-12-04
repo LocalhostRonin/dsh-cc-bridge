@@ -19,6 +19,12 @@ const test = (name, body, timeout = TEST_TIMEOUT_MS) => nodeTest(name, { timeout
 const ROOT = resolve(import.meta.dirname, '..')
 
 const at = (lines, branches, functions) => ({
+  lines: { uncovered: lines },
+  branches: { uncovered: branches },
+  functions: { uncovered: functions },
+})
+
+const legacyAt = (lines, branches, functions) => ({
   lines: { covered: lines[0], total: lines[1] },
   branches: { covered: branches[0], total: branches[1] },
   functions: { covered: functions[0], total: functions[1] },
@@ -45,52 +51,106 @@ LH:30
 end_of_record
 `
 
+const lcovOf = (lines, branches, functions) => `SF:src/a.ts
+FNF:${functions[1]}
+FNH:${functions[0]}
+BRF:${branches[1]}
+BRH:${branches[0]}
+LF:${lines[1]}
+LH:${lines[0]}
+end_of_record
+`
+
 const SOURCES = ['src/a.ts', 'src/b.ts', 'src/c.ts']
 
 const floor = () => ({
-  overall: at([90, 100], [40, 50], [9, 10]),
-  files: { 'src/a.ts': at([60, 60], [30, 30], [6, 6]), 'src/b.ts': at([30, 40], [10, 20], [3, 4]) },
+  overall: at(10, 10, 1),
+  files: { 'src/a.ts': at(0, 0, 0), 'src/b.ts': at(10, 10, 1) },
+  unmeasured: ['src/c.ts'],
+})
+
+const legacyFloor = () => ({
+  overall: legacyAt([90, 100], [40, 50], [9, 10]),
+  files: { 'src/a.ts': legacyAt([60, 60], [30, 30], [6, 6]), 'src/b.ts': legacyAt([30, 40], [10, 20], [3, 4]) },
   unmeasured: ['src/c.ts'],
 })
 
 const measuredAtFloor = () => ({ overall: floor().overall, files: floor().files })
 
-test('lcov is read into per-file counts and their sum', () => {
+test('lcov is read into per-file uncovered counts and their sum', () => {
   assert.deepEqual(parseLcov(LCOV), measuredAtFloor())
 })
 
-test('an lcov with two records for one file, or a record missing a count, is refused', () => {
+test('an lcov with two records for one file, a record missing a count, or one covering more than it has, is refused', () => {
   assert.throws(() => parseLcov(`${LCOV}SF:src/a.ts\nend_of_record\n`), /two records for src\/a\.ts/)
   assert.throws(() => parseLcov(LCOV.replace('BRH:30\n', '')), /src\/a\.ts lacks a branches count/)
+  assert.throws(() => parseLcov(LCOV.replace('LH:60', 'LH:61')), /src\/a\.ts covers more lines than it has/)
 })
 
-test('a measurement equal to the floor passes, and so does one above it', () => {
+test('a measurement equal to the floor passes, and so does one with fewer uncovered', () => {
   assert.deepEqual(check(floor(), measuredAtFloor(), SOURCES), [])
   const better = measuredAtFloor()
-  better.files['src/b.ts'] = at([40, 40], [20, 20], [4, 4])
-  better.overall = at([100, 100], [50, 50], [10, 10])
+  better.files['src/b.ts'] = at(0, 0, 0)
+  better.overall = at(0, 0, 0)
   assert.deepEqual(check(floor(), better, SOURCES), [])
 })
 
-test('a metric below the floor fails, overall and per file, each naming its counts', () => {
+test('a metric with more uncovered than the floor fails, overall and per file, each naming its counts', () => {
   const worse = measuredAtFloor()
-  worse.files['src/b.ts'].branches = { covered: 9, total: 20 }
-  worse.overall.branches = { covered: 39, total: 50 }
+  worse.files['src/b.ts'].branches = { uncovered: 11 }
+  worse.overall.branches = { uncovered: 11 }
   assert.deepEqual(check(floor(), worse, SOURCES), [
-    'overall branches: 39/50 (78.00%) is below the floor 40/50 (80.00%)',
-    'src/b.ts branches: 9/20 (45.00%) is below the floor 10/20 (50.00%)',
+    'overall branches: 11 uncovered is above the floor of 10',
+    'src/b.ts branches: 11 uncovered is above the floor of 10',
   ])
 })
 
-test('more of the same coverage is not a drop, and new uncovered code is', () => {
-  const grown = measuredAtFloor()
-  grown.files['src/a.ts'].lines = { covered: 120, total: 120 }
-  grown.overall.lines = { covered: 150, total: 160 }
-  assert.deepEqual(check(floor(), grown, SOURCES), [])
-  grown.files['src/a.ts'].lines = { covered: 60, total: 61 }
-  assert.deepEqual(check(floor(), grown, SOURCES), [
-    'src/a.ts lines: 60/61 (98.36%) is below the floor 60/60 (100.00%)',
-  ])
+const rose = (metric, now, was) => ['overall', 'src/a.ts'].map(where => `${where} ${metric}: ${now} uncovered is above the floor of ${was}`)
+
+const MEASURED_AGAINST_FLOOR = [
+  {
+    name: 'the branch ranges V8 reports shift by one and the same 3 stay uncovered (489/492 to 488/491)',
+    floor: at(0, 3, 0),
+    lcov: lcovOf([998, 998], [488, 491], [103, 103]),
+    failures: [],
+  },
+  {
+    name: 'covered code is deleted and the same 3 lines stay uncovered (3 of 224 to 3 of 222)',
+    floor: at(3, 0, 0),
+    lcov: lcovOf([219, 222], [10, 10], [5, 5]),
+    failures: [],
+  },
+  {
+    name: 'uncovered falls as the total grows (489/492 to 491/493)',
+    floor: at(0, 3, 0),
+    lcov: lcovOf([998, 998], [491, 493], [103, 103]),
+    failures: [],
+  },
+  {
+    name: 'a branch goes untested and the total holds (489/492 to 488/492)',
+    floor: at(0, 3, 0),
+    lcov: lcovOf([998, 998], [488, 492], [103, 103]),
+    failures: rose('branches', 4, 3),
+  },
+  {
+    name: 'a branch goes untested as the total grows (489/492 to 489/493)',
+    floor: at(0, 3, 0),
+    lcov: lcovOf([998, 998], [489, 493], [103, 103]),
+    failures: rose('branches', 4, 3),
+  },
+  {
+    name: 'a line goes untested as the total grows (998/998 to 998/999)',
+    floor: at(0, 3, 0),
+    lcov: lcovOf([998, 999], [489, 492], [103, 103]),
+    failures: rose('lines', 1, 0),
+  },
+]
+
+test('the floor holds uncovered counts: totals moving with uncovered the same or lower pass, uncovered rising fails', () => {
+  for (const row of MEASURED_AGAINST_FLOOR) {
+    const held = { overall: row.floor, files: { 'src/a.ts': row.floor }, unmeasured: [] }
+    assert.deepEqual(check(held, parseLcov(row.lcov), ['src/a.ts']), row.failures, row.name)
+  }
 })
 
 test('a source file no test loads fails unless the floor lists it as unmeasured', () => {
@@ -111,7 +171,7 @@ test('a file measured without a floor entry, or listed unmeasured while measured
 
 test('floor entries for files that are not sources fail', () => {
   const gone = floor()
-  gone.files['src/gone.ts'] = at([1, 1], [1, 1], [1, 1])
+  gone.files['src/gone.ts'] = at(0, 0, 0)
   gone.unmeasured.push('src/also-gone.ts')
   assert.deepEqual(check(gone, measuredAtFloor(), SOURCES), [
     'src/gone.ts has a floor entry but is not a source file; run npm run coverage:raise',
@@ -119,94 +179,131 @@ test('floor entries for files that are not sources fail', () => {
   ])
 })
 
-test('raising keeps the higher of the floor and the measurement, per metric', () => {
+test('raising lowers the uncovered counts to the measurement, per metric', () => {
   const measured = measuredAtFloor()
-  measured.files['src/b.ts'].branches = { covered: 15, total: 20 }
-  measured.files['src/b.ts'].functions = { covered: 4, total: 4 }
-  measured.overall.branches = { covered: 45, total: 50 }
-  measured.overall.functions = { covered: 10, total: 10 }
+  measured.files['src/b.ts'].branches = { uncovered: 5 }
+  measured.files['src/b.ts'].functions = { uncovered: 0 }
+  measured.overall.branches = { uncovered: 5 }
+  measured.overall.functions = { uncovered: 0 }
   const outcome = raise(floor(), measured, SOURCES)
   assert.deepEqual(outcome.failures, [])
-  assert.deepEqual(outcome.floor.files['src/b.ts'], at([30, 40], [15, 20], [4, 4]))
-  assert.deepEqual(outcome.floor.overall, at([90, 100], [45, 50], [10, 10]))
+  assert.deepEqual(outcome.floor.files['src/b.ts'], at(10, 5, 0))
+  assert.deepEqual(outcome.floor.overall, at(10, 5, 0))
   assert.deepEqual(outcome.floor.files['src/a.ts'], floor().files['src/a.ts'])
   assert.deepEqual(outcome.floor.unmeasured, ['src/c.ts'])
 })
 
-test('raising refuses a measurement below the floor, and writes nothing', () => {
+test('raising leaves the floor as it was when only the totals move', () => {
+  const moved = parseLcov(LCOV.replace('LF:40\nLH:30', 'LF:50\nLH:40').replace('BRF:30\nBRH:30', 'BRF:31\nBRH:31'))
+  assert.deepEqual(moved, measuredAtFloor())
+  const outcome = raise(floor(), moved, SOURCES)
+  assert.deepEqual(outcome.failures, [])
+  assert.equal(formatFloor(outcome.floor), formatFloor(floor()))
+})
+
+test('raising refuses a measurement with more uncovered than the floor, and writes nothing', () => {
   const worse = measuredAtFloor()
-  worse.files['src/b.ts'].lines = { covered: 29, total: 40 }
+  worse.files['src/b.ts'].lines = { uncovered: 11 }
   const outcome = raise(floor(), worse, SOURCES)
-  assert.deepEqual(outcome.failures, ['src/b.ts lines: 29/40 (72.50%) is below the floor 30/40 (75.00%)'])
+  assert.deepEqual(outcome.failures, ['src/b.ts lines: 11 uncovered is above the floor of 10'])
   assert.equal(outcome.floor, undefined)
 })
 
 test('raising adds a new file, drops a deleted one and a file now measured, and refuses a new unmeasured one', () => {
   const measured = measuredAtFloor()
-  measured.files['src/c.ts'] = at([5, 10], [1, 2], [1, 1])
+  measured.files['src/c.ts'] = at(5, 1, 0)
   const added = raise(floor(), measured, SOURCES)
   assert.deepEqual(added.failures, [])
-  assert.deepEqual(added.floor.files['src/c.ts'], at([5, 10], [1, 2], [1, 1]))
+  assert.deepEqual(added.floor.files['src/c.ts'], at(5, 1, 0))
   assert.deepEqual(added.floor.unmeasured, [])
 
   const deleted = floor()
-  deleted.files['src/gone.ts'] = at([1, 1], [1, 1], [1, 1])
+  deleted.files['src/gone.ts'] = at(0, 0, 0)
   assert.deepEqual(Object.keys(raise(deleted, measuredAtFloor(), SOURCES).floor.files), ['src/a.ts', 'src/b.ts'])
 
   const refused = raise(floor(), measuredAtFloor(), [...SOURCES, 'src/d.ts'])
   assert.deepEqual(refused.failures, ['src/d.ts is loaded by no test; test it instead of listing it as unmeasured'])
 })
 
-test('a floor no lower than the base passes the ratchet, and one that rose passes', () => {
+test('a floor with no more uncovered than the base passes the ratchet, and one with fewer passes', () => {
   assert.deepEqual(ratchet(floor(), floor(), SOURCES), [])
-  const higher = floor()
-  higher.files['src/b.ts'].lines = { covered: 40, total: 40 }
-  higher.overall.lines = { covered: 100, total: 100 }
-  assert.deepEqual(ratchet(floor(), higher, SOURCES), [])
+  const lower = floor()
+  lower.files['src/b.ts'].lines = { uncovered: 0 }
+  lower.overall.lines = { uncovered: 0 }
+  assert.deepEqual(ratchet(floor(), lower, SOURCES), [])
 })
 
-test('a floor lowered overall or for one file fails the ratchet, naming the metric', () => {
-  const lower = floor()
-  lower.overall.lines = { covered: 89, total: 100 }
-  lower.files['src/a.ts'].functions = { covered: 5, total: 6 }
-  assert.deepEqual(ratchet(floor(), lower, SOURCES), [
-    'overall lines: 89/100 (89.00%) dropped below the base floor 90/100 (90.00%)',
-    'src/a.ts functions: 5/6 (83.33%) dropped below the base floor 6/6 (100.00%)',
+test('a floor with more uncovered overall or for one file fails the ratchet, naming the metric', () => {
+  const higher = floor()
+  higher.overall.lines = { uncovered: 11 }
+  higher.files['src/a.ts'].functions = { uncovered: 1 }
+  assert.deepEqual(ratchet(floor(), higher, SOURCES), [
+    'overall lines: 11 uncovered is above the base floor of 10',
+    'src/a.ts functions: 1 uncovered is above the base floor of 0',
   ])
 })
 
-test('zero over zero counts as complete: emptying an entry is no drop for the ratchet, and the check then asks for it all', () => {
-  const emptied = floor()
-  emptied.files['src/b.ts'].lines = { covered: 0, total: 0 }
-  assert.deepEqual(ratchet(floor(), emptied, SOURCES), [])
-  assert.deepEqual(check(emptied, measuredAtFloor(), SOURCES), ['src/b.ts lines: 30/40 (75.00%) is below the floor 0/0 (100.00%)'])
+test('a base floor still in { covered, total } is held to what it left uncovered', () => {
+  assert.deepEqual(ratchet(legacyFloor(), floor(), SOURCES), [])
+  const fewer = floor()
+  fewer.overall.lines = { uncovered: 9 }
+  fewer.files['src/b.ts'].lines = { uncovered: 9 }
+  assert.deepEqual(ratchet(legacyFloor(), fewer, SOURCES), [])
+  const more = floor()
+  more.overall.lines = { uncovered: 11 }
+  more.files['src/a.ts'].functions = { uncovered: 1 }
+  assert.deepEqual(ratchet(legacyFloor(), more, SOURCES), [
+    'overall lines: 11 uncovered is above the base floor of 10',
+    'src/a.ts functions: 1 uncovered is above the base floor of 0',
+  ])
+  const lost = floor()
+  delete lost.files['src/b.ts']
+  assert.deepEqual(ratchet(legacyFloor(), lost, SOURCES), ['src/b.ts lost its floor entry'])
+})
+
+test('an entry still in { covered, total } is refused in the head floor by check, raise and ratchet', () => {
+  const head = floor()
+  head.overall.lines = { covered: 90, total: 100 }
+  const want = /^coverage-floor\.json overall lines: expected \{ uncovered \} as a non-negative integer, got \{"covered":90,"total":100\}$/
+  const failures = check(head, measuredAtFloor(), SOURCES)
+  assert.equal(failures.length, 1, failures.join('\n'))
+  assert.match(failures[0], want)
+  const raised = raise(head, measuredAtFloor(), SOURCES)
+  assert.equal(raised.floor, undefined)
+  assert.equal(raised.failures.length, 1, raised.failures.join('\n'))
+  assert.match(raised.failures[0], want)
+  const ratcheted = ratchet(floor(), head, SOURCES)
+  assert.equal(ratcheted.length, 1, ratcheted.join('\n'))
+  assert.match(ratcheted[0], want)
 })
 
 const MALFORMED_COUNTS = {
   'an empty entry': {},
-  'null counts': { covered: null, total: null },
-  'a missing count': { covered: 90 },
-  'sign-flipped counts': { covered: -90, total: -100 },
-  'a negative count': { covered: 0, total: -1 },
-  'negative counts with covered below total': { covered: -100, total: -90 },
-  'equal negative counts': { covered: -1, total: -1 },
-  'covered above total': { covered: 101, total: 100 },
-  'a fraction': { covered: 90.5, total: 100 },
-  'string counts': { covered: '90', total: '100' },
-  'counts past the safe integers': { covered: 1e308, total: 1e308 },
-  'an extra key': { covered: 90, total: 100, spare: 1 },
+  'a null count': { uncovered: null },
+  'a negative count': { uncovered: -1 },
+  'a fraction': { uncovered: 0.5 },
+  'a string count': { uncovered: '1' },
+  'a count past the safe integers': { uncovered: 1e308 },
+  'an extra key': { uncovered: 1, spare: 1 },
+  'a half-migrated entry': { uncovered: 2, covered: 98, total: 100 },
   'a bare number': 90,
+  'a legacy entry missing its total': { covered: 90 },
+  'legacy counts with covered above total': { covered: 101, total: 100 },
+  'legacy sign-flipped counts': { covered: -90, total: -100 },
+  'legacy negative counts with covered below total': { covered: -100, total: -90 },
+  'legacy string counts': { covered: '90', total: '100' },
+  'legacy counts with an extra key': { covered: 90, total: 100, spare: 1 },
 }
 
 const COMMITTED = 'coverage-floor.json'
 
-test('a floor entry that is not non-negative integer counts with covered <= total is refused by check, raise and ratchet', () => {
+test('a floor entry that is not a non-negative integer uncovered count is refused by check, raise and both sides of the ratchet', () => {
   for (const [name, entry] of Object.entries(MALFORMED_COUNTS)) {
     const overall = floor()
     overall.overall.lines = entry
     const perFile = floor()
     perFile.files['src/b.ts'].functions = entry
-    const want = (where, label = COMMITTED) => new RegExp(`^${label.replaceAll('.', '\\.')} ${where}: expected \\{ covered, total \\} as non-negative integers with covered <= total, got `)
+    const want = (where, label = COMMITTED) => new RegExp(`^${label.replaceAll('.', '\\.')} ${where}: expected \\{ uncovered \\} as a non-negative integer, got `)
 
     for (const [bad, where] of [[overall, 'overall lines'], [perFile, 'src/b\\.ts functions']]) {
       const failures = check(bad, measuredAtFloor(), SOURCES)
@@ -226,16 +323,16 @@ test('a floor entry that is not non-negative integer counts with covered <= tota
   }
 })
 
-test('a floor with every entry emptied cannot hold a drop, so a measurement below the old floor is no longer excused', () => {
+test('a floor with every entry emptied cannot hold a rise, so a measurement above the old floor is no longer excused', () => {
   const emptied = floor()
   for (const metric of ['lines', 'branches', 'functions']) {
     emptied.overall[metric] = {}
     emptied.files['src/b.ts'][metric] = {}
   }
-  const dropped = measuredAtFloor()
-  dropped.files['src/b.ts'].lines = { covered: 20, total: 40 }
-  dropped.overall.lines = { covered: 80, total: 100 }
-  const failures = check(emptied, dropped, SOURCES)
+  const worse = measuredAtFloor()
+  worse.files['src/b.ts'].lines = { uncovered: 20 }
+  worse.overall.lines = { uncovered: 20 }
+  const failures = check(emptied, worse, SOURCES)
   assert.equal(failures.length, 6)
   assert.ok(failures.every(failure => /^coverage-floor\.json (overall|src\/b\.ts) (lines|branches|functions): expected /.test(failure)), failures.join('\n'))
   assert.equal(ratchet(floor(), emptied, SOURCES).length, 6)
@@ -245,10 +342,10 @@ test('a floor missing a metric, an entry, or its lists, or with an unknown metri
   const noMetric = floor()
   delete noMetric.files['src/a.ts'].branches
   assert.deepEqual(check(noMetric, measuredAtFloor(), SOURCES), [
-    'coverage-floor.json src/a.ts: expected exactly lines, branches, functions, got {"lines":{"covered":60,"total":60},"functions":{"covered":6,"total":6}}',
+    'coverage-floor.json src/a.ts: expected exactly lines, branches, functions, got {"lines":{"uncovered":0},"functions":{"uncovered":0}}',
   ])
   const extraMetric = floor()
-  extraMetric.overall.statements = { covered: 1, total: 1 }
+  extraMetric.overall.statements = { uncovered: 1 }
   assert.match(check(extraMetric, measuredAtFloor(), SOURCES)[0], /^coverage-floor\.json overall: expected exactly lines, branches, functions, got /)
   const noOverall = floor()
   delete noOverall.overall
@@ -291,7 +388,7 @@ test('npm test runs the same files and flags as the coverage run', () => {
   assert.equal(scripts.test, `node ${[...TEST_FLAGS, '--test', TEST_FILES].join(' ')}`)
 })
 
-test('the ratchet command refuses a lowered floor and accepts the committed one', () => {
+test('the ratchet command refuses a floor with more uncovered and accepts the committed one, against a base in either format', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-bridge-ratchet-'))
   try {
     cpSync(join(ROOT, 'scripts'), join(dir, 'scripts'), { recursive: true })
@@ -301,29 +398,37 @@ test('the ratchet command refuses a lowered floor and accepts the committed one'
     committed.unmeasured = []
     delete committed.files['src/b.ts']
     committed.overall = structuredClone(committed.files['src/a.ts'])
-    writeFileSync(join(dir, 'coverage-floor.json'), formatFloor(committed))
+    const legacy = legacyAt([60, 60], [30, 30], [6, 6])
     const git = (...args) => execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd: dir, stdio: 'pipe' })
     git('init', '--quiet')
+    writeFileSync(join(dir, 'coverage-floor.json'), JSON.stringify({ overall: legacy, files: { 'src/a.ts': legacy }, unmeasured: [] }, null, 2))
     git('add', 'coverage-floor.json')
-    git('commit', '--quiet', '-m', 'floor')
+    git('commit', '--quiet', '-m', 'floor in covered and total')
+    writeFileSync(join(dir, 'coverage-floor.json'), formatFloor(committed))
+    git('add', 'coverage-floor.json')
+    git('commit', '--quiet', '-m', 'floor in uncovered')
     const ratchetAt = rev => spawnSync(process.execPath, ['scripts/coverage.mjs', '--ratchet', rev], { cwd: dir, encoding: 'utf8' })
 
     const same = ratchetAt('HEAD')
     assert.equal(same.status, 0, same.stderr)
+    const fromLegacy = ratchetAt('HEAD~1')
+    assert.equal(fromLegacy.status, 0, fromLegacy.stderr)
 
-    const lowered = committed
-    lowered.files['src/a.ts'].branches = { covered: 29, total: 30 }
-    writeFileSync(join(dir, 'coverage-floor.json'), formatFloor(lowered))
-    const refused = ratchetAt('HEAD')
-    assert.equal(refused.status, 1)
-    assert.match(refused.stderr, /src\/a\.ts branches: 29\/30 \(96\.67%\) dropped below the base floor 30\/30 \(100\.00%\)/)
+    const raised = committed
+    raised.files['src/a.ts'].branches = { uncovered: 1 }
+    writeFileSync(join(dir, 'coverage-floor.json'), formatFloor(raised))
+    for (const rev of ['HEAD', 'HEAD~1']) {
+      const refused = ratchetAt(rev)
+      assert.equal(refused.status, 1, rev)
+      assert.match(refused.stderr, /src\/a\.ts branches: 1 uncovered is above the base floor of 0/, rev)
+    }
 
-    const emptiedText = formatFloor(lowered).replace(/"lines": \{ "covered": 60, "total": 60 \}/g, '"lines": {}')
+    const emptiedText = formatFloor(raised).replace(/"lines": \{ "uncovered": 0 \}/g, '"lines": {}')
     assert.match(emptiedText, /"lines": \{\}/)
     writeFileSync(join(dir, 'coverage-floor.json'), emptiedText)
     const malformed = ratchetAt('HEAD')
     assert.equal(malformed.status, 1)
-    assert.match(malformed.stderr, /coverage: coverage-floor\.json overall lines: expected \{ covered, total \} as non-negative integers with covered <= total, got \{\}/)
+    assert.match(malformed.stderr, /coverage: coverage-floor\.json overall lines: expected \{ uncovered \} as a non-negative integer, got \{\}/)
 
     const unknown = ratchetAt('no-such-rev')
     assert.equal(unknown.status, 1)

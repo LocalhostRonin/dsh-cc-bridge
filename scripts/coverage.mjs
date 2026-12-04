@@ -1,9 +1,9 @@
 /**
  * Coverage of src/ against the committed floor.
  *
- *   node scripts/coverage.mjs                  run the tests, fail if anything is below coverage-floor.json
- *   node scripts/coverage.mjs --raise          run the tests, then raise coverage-floor.json to what they measured
- *   node scripts/coverage.mjs --ratchet <rev>  fail if coverage-floor.json is lower than it was at <rev>
+ *   node scripts/coverage.mjs                  run the tests, fail if more is uncovered than coverage-floor.json allows
+ *   node scripts/coverage.mjs --raise          run the tests, then lower coverage-floor.json's uncovered counts to what they measured
+ *   node scripts/coverage.mjs --ratchet <rev>  fail if coverage-floor.json allows more uncovered than it did at <rev>
  */
 
 import { execFileSync, spawnSync } from 'node:child_process'
@@ -54,7 +54,7 @@ const floorPath = join(ROOT, FLOOR_FILE)
 if (mode === undefined) {
   const failures = check(JSON.parse(readFileSync(floorPath, 'utf8')), measure(), sourceFiles())
   if (failures.length > 0) fail(failures)
-  console.log('coverage: at or above the floor')
+  console.log('coverage: no more uncovered than the floor allows')
 } else if (mode === '--raise') {
   const outcome = raise(JSON.parse(readFileSync(floorPath, 'utf8')), measure(), sourceFiles())
   if (outcome.failures.length > 0) fail(outcome.failures)
@@ -71,7 +71,7 @@ if (mode === undefined) {
   } else {
     const failures = ratchet(JSON.parse(git('show', `${rev}:${FLOOR_FILE}`)), JSON.parse(readFileSync(floorPath, 'utf8')), sourceFiles())
     if (failures.length > 0) fail(failures)
-    console.log(`coverage: ${FLOOR_FILE} is no lower than at ${rev}`)
+    console.log(`coverage: ${FLOOR_FILE} allows no more uncovered than at ${rev}`)
   }
 } else {
   console.error('usage: node scripts/coverage.mjs [--raise | --ratchet <rev>]')
