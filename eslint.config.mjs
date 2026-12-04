@@ -2,12 +2,16 @@ import js from '@eslint/js'
 import { defineConfig } from 'eslint/config'
 import tseslint from 'typescript-eslint'
 
-const deferral = (names, message) => ({
-  selector: `CallExpression[callee.name=/^(${names.join('|')})$/]`,
-  message,
+const timerMessage = 'Do not time or defer your way out of an ordering race: fix the ordering itself (await the thing, or hand it over explicitly). Bounded teardown goes through withTimeout in src/session.ts.'
+
+// Matches the identifier, not a call, so aliases (`globalThis.setTimeout`, `const s = setImmediate`,
+// `import { setTimeout as delay } from 'node:timers/promises'`) cannot slip past.
+const deferral = (names, outside = '') => ({
+  selector: `Identifier[name=/^(${names.join('|')})$/]${outside}`,
+  message: timerMessage,
 })
 
-const timerMessage = 'Do not time or defer your way out of an ordering race: fix the ordering itself (await the thing, or hand it over explicitly). Bounded teardown goes through withTimeout in src/session.ts.'
+const deferralNames = ['setTimeout', 'setInterval', 'setImmediate', 'queueMicrotask', 'nextTick']
 
 export default defineConfig(
   { ignores: ['lib/**'] },
@@ -23,8 +27,7 @@ export default defineConfig(
       'no-console': 'error',
       'no-restricted-syntax': [
         'error',
-        deferral(['setTimeout', 'setInterval', 'setImmediate', 'queueMicrotask'], timerMessage),
-        { selector: "CallExpression[callee.object.name='process'][callee.property.name='nextTick']", message: timerMessage },
+        deferral(deferralNames),
       ],
       '@typescript-eslint/switch-exhaustiveness-check': 'error',
       '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^_', caughtErrorsIgnorePattern: '^_' }],
@@ -44,8 +47,8 @@ export default defineConfig(
     rules: {
       'no-restricted-syntax': [
         'error',
-        deferral(['setInterval', 'setImmediate', 'queueMicrotask'], timerMessage),
-        { selector: "CallExpression[callee.object.name='process'][callee.property.name='nextTick']", message: timerMessage },
+        deferral(deferralNames.filter(name => name !== 'setTimeout')),
+        deferral(['setTimeout'], ":not(VariableDeclarator[id.name='withTimeout'] *)"),
       ],
     },
   },
