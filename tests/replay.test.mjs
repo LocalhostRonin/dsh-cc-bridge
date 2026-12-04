@@ -110,6 +110,7 @@ mock.module('@anthropic-ai/claude-agent-sdk', {
 })
 
 const { ClaudeBridgeAdapter } = await import('../src/adapter.ts')
+const { cliModelId } = await import('../src/models.ts')
 
 const LOOKUP = {
   name: 'lookup',
@@ -194,7 +195,11 @@ for (const name of Object.keys(SCENARIOS)) {
 
     const sent = lines.find(line => line.kind === 'query')
     const { extraArgs, effort } = started[0].options
-    assert.deepEqual([extraArgs.model, effort, extraArgs['thinking-display']], [sent.model, sent.effort, sent.thinkingDisplay])
+    assert.equal(sent.model.replace(/\[1m\]$/, ''), SCENARIOS[name].model, 'the recording was made for this scenario\'s model')
+    assert.deepEqual(
+      [extraArgs.model, effort, extraArgs['thinking-display']],
+      [cliModelId(SCENARIOS[name].model, false), sent.effort, sent.thinkingDisplay],
+    )
 
     const wire = lines.map((line, position) => ({ line, position })).filter(({ line }) => ['sdk', 'mcp', 'mcp-result'].includes(line.kind))
     assert.ok(started[0].replay.cursor > wire.at(-1).position, 'every recorded message was read')

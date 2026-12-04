@@ -1694,6 +1694,7 @@ test('each model reports the window it asks the CLI for, with and without longCo
     }
   }
   assert.equal(reported['claude-opus-5-5 false'], 1_000_000, 'Opus 5.5 is 1M with no setting')
+  assert.equal(reported['claude-haiku-5-5 false'], 1_000_000, 'Haiku 5.5 is 1M with no setting')
   assert.equal(reported['claude-opus-4-6 false'], 200_000, 'Opus 4.6 is plan-gated, so 200K until opted in')
   assert.equal(reported['claude-opus-4-6 true'], 1_000_000)
 })

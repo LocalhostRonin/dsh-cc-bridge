@@ -18,7 +18,7 @@ export declare const MODELS: readonly [{
     readonly id: "claude-haiku-5-5";
     readonly name: "Claude Haiku 5.5";
     readonly contextWindow: 200000;
-    readonly longContext: "opt-in";
+    readonly longContext: "default";
 }, {
     readonly id: "claude-opus-5";
     readonly name: "Claude Opus 5";

@@ -20,11 +20,11 @@ test('the current Claude models are listed', () => {
  * `[1m]` serves 1M with Extra Usage off on every plan measured:
  */
 const ONE_M_BY_DEFAULT = [
-  'claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-opus-5', 'claude-sonnet-5',
+  'claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5', 'claude-sonnet-5',
   'claude-opus-4-8', 'claude-opus-4-7',
 ]
-/** `[1m]` is rejected on a plan or credit state, or has never been measured, so it is asked for on opt-in only. */
-const ONE_M_ON_OPT_IN = ['claude-opus-4-6', 'claude-sonnet-4-6', 'claude-haiku-5-5']
+/** `[1m]` is rejected on a plan or credit state, so it is asked for on opt-in only. */
+const ONE_M_ON_OPT_IN = ['claude-opus-4-6', 'claude-sonnet-4-6']
 /** Never asked for: `[1m]` is not served, or only where nothing here can tell (fable-5 is credits-gated on Pro). */
 const TWO_HUNDRED_K = ['claude-fable-5', 'claude-haiku-4-5']
 
