@@ -1952,6 +1952,96 @@ test('a stream whose session dispose ended before it began reading fails with ST
   assert.deepEqual([calls[0].fake.interrupted, calls[0].aborted], [true, true], 'the query was stopped')
 })
 
+const OVERLAP_PROMPTS = ['first', 'second', 'third']
+
+/** Which of the overlapping calls each query that has not been aborted belongs to. */
+const liveOverlap = () => calls
+  .filter(call => !call.aborted)
+  .map(call => OVERLAP_PROMPTS.find(text => call.prompt.includes(`\n${text}\n`)))
+
+/** What the CLI does when it is aborted: its stream ends. The fake only records the abort. */
+const endAborted = () => { for (const call of calls) if (call.aborted) call.fake.end() }
+
+/** How a call ended: its finish reason, or the code of the error that ended it. */
+const endOf = async stream => {
+  const { chunks, error } = await collect(stream)
+  return error === undefined ? chunks.at(-1).reason.kind : error.code
+}
+
+/** Overlapping calls on one key: the first is generating when the rest arrive in the same tick. */
+const overlap = async adapter => {
+  const tools = [TOOL('alpha')]
+  const call = text => endOf(adapter.stream(baseOptions({ tools, messages: [ask(text)] })))
+  const first = call('first')
+  await new Promise(resolve => setImmediate(resolve))
+  return { first, second: call('second'), third: call('third') }
+}
+
+test('calls that overlap on one key: the last to arrive keeps the key, the older ones end typed, and only its query stays alive', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const arrivals = await overlap(adapter)
+
+  await eventually(() => liveOverlap().length <= 1, 'the displaced queries were never stopped')
+  assert.deepEqual(liveOverlap(), ['third'], 'the newest call keeps its query')
+  endAborted()
+  assert.equal(await within(arrivals.first), 'stop', 'the call that was generating ends with the child')
+  assert.equal(await within(arrivals.second), 'STREAM_CLOSED', 'the call a newer one displaced before it began reading')
+
+  const winner = calls.find(call => call.prompt.includes('\nthird\n'))
+  winner.fake.pushText('answer')
+  winner.fake.end()
+  assert.equal(await within(arrivals.third), 'stop', 'the newest call finishes')
+  await adapter.dispose()
+})
+
+test('calls that overlap on a key holding a parked round: its handler is answered, the last to arrive keeps the key, and only its query stays alive', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+  const dispatched = callTool(parked.client, 'alpha', 'toolu_A')
+  const after = text => endOf(adapter.stream(baseOptions({ tools: parked.tools, messages: [...parked.history, ask(text)] })))
+  const second = after('second')
+  const third = after('third')
+
+  assert.equal(await outcomeOf(dispatched), ENDED, 'the call the parked child was blocked on is answered')
+  await eventually(() => liveOverlap().length <= 1, 'the displaced queries were never stopped')
+  assert.deepEqual(liveOverlap(), ['third'], 'the newest call keeps its query')
+  endAborted()
+  assert.equal(await within(second), 'STREAM_CLOSED')
+
+  const winner = calls.find(call => call.prompt.includes('\nthird\n'))
+  winner.fake.pushText('answer')
+  winner.fake.end()
+  assert.equal(await within(third), 'stop')
+  await adapter.dispose()
+})
+
+test('dispose after calls overlapped on one key leaves no query running, and ends the call that kept the key', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const arrivals = await overlap(adapter)
+  await eventually(() => liveOverlap().length <= 1, 'the displaced queries were never stopped')
+
+  await within(adapter.dispose())
+  await eventually(() => liveOverlap().length === 0, 'a query outlived dispose')
+  endAborted()
+  assert.deepEqual(
+    await within(Promise.all([arrivals.first, arrivals.second, arrivals.third])),
+    ['stop', 'STREAM_CLOSED', 'stop'],
+  )
+})
+
+test('dispose while a call waits on the session it displaced starts no query for that call, which fails with STREAM_CLOSED', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const tools = [TOOL('alpha')]
+  const first = endOf(adapter.stream(baseOptions({ tools, messages: [ask('first')] })))
+  await new Promise(resolve => setImmediate(resolve))
+  const second = endOf(adapter.stream(baseOptions({ tools, messages: [ask('second')] })))
+
+  await within(adapter.dispose())
+  await eventually(() => liveOverlap().length === 0, 'a query outlived dispose')
+  endAborted()
+  assert.deepEqual(await within(Promise.all([first, second])), ['stop', 'STREAM_CLOSED'])
+})
+
 test('dispose ends a parked round once: the child is stopped, both handlers answered, the signal left clean', async () => {
   const adapter = new ClaudeBridgeAdapter({})
   const controller = new AbortController()

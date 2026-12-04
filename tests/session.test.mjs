@@ -212,6 +212,21 @@ test('closeAll ends every session once, parked or generating: children stopped, 
   assert.equal(parked.session.awaitingResults, false)
 })
 
+test('a claim is good only while it is the newest for its key and until it is redeemed, and closeAll voids every claim', async () => {
+  const store = new SessionStore()
+  const older = store.claim('S')
+  const newer = store.claim('S')
+  const elsewhere = store.claim('T')
+
+  assert.equal(store.redeem('S', older), false, 'a newer claim for the key replaced it')
+  assert.equal(store.redeem('S', newer), true)
+  assert.equal(store.redeem('S', newer), false, 'a claim is spent once redeemed')
+
+  await within(store.closeAll())
+  assert.equal(store.redeem('T', elsewhere), false, 'a claim made before closeAll is void after it')
+  assert.equal(store.redeem('T', store.claim('T')), true, 'the store takes claims again after closeAll')
+})
+
 test('closeAll answers every parked handler of a session, the dispatched call and the one the child has yet to ask for', async () => {
   const store = new SessionStore()
   const session = store.open('S')

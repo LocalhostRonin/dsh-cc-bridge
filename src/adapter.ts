@@ -108,6 +108,8 @@ const usageFrom = (raw: Record<string, unknown> | undefined): TokenUsage => {
   }
 }
 
+const closedStream = (): LlmError => new LlmError('the CLI query was already closed', 'STREAM_CLOSED')
+
 const needsFreshQuery = (message: RequestMessage): boolean =>
   message.role !== 'tool' && message.role !== 'developer'
 
@@ -197,11 +199,11 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         yield * this.consume(key, existing, options, store)
         return
       }
-      await this.sessions.drop(key, existing)
-    } else if (existing !== undefined) {
-      await this.sessions.drop(key, existing)
     }
 
+    const claim = this.sessions.claim(key)
+    if (existing !== undefined) await this.sessions.drop(key, existing)
+    if (!this.sessions.redeem(key, claim)) throw closedStream()
     yield * this.consume(key, await this.begin(key, options, tools), options, store)
   }
 
@@ -261,7 +263,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     key: string, session: BridgeSession, options: GenerateOptions, store: boolean,
   ): AsyncIterable<StreamChunk> {
     const iterator = session.iterator
-    if (iterator === undefined) throw new LlmError('the CLI query was already closed', 'STREAM_CLOSED')
+    if (iterator === undefined) throw closedStream()
 
     let usage: TokenUsage | undefined
     let index: number | undefined

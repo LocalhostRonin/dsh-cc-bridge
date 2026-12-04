@@ -109,9 +109,22 @@ export class BridgeSession {
 
 export class SessionStore {
   private readonly sessions = new Map<string, BridgeSession>()
+  private readonly newest = new Map<string, symbol>()
 
   get(key: string): BridgeSession | undefined {
     return this.sessions.get(key)
+  }
+
+  claim(key: string): symbol {
+    const claim = Symbol(key)
+    this.newest.set(key, claim)
+    return claim
+  }
+
+  redeem(key: string, claim: symbol): boolean {
+    if (this.newest.get(key) !== claim) return false
+    this.newest.delete(key)
+    return true
   }
 
   open(key: string): BridgeSession {
@@ -129,6 +142,7 @@ export class SessionStore {
   }
 
   async closeAll(): Promise<void> {
+    this.newest.clear()
     await Promise.all([...this.sessions.keys()].map(key => this.drop(key)))
   }
 }
