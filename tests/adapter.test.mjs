@@ -1913,3 +1913,410 @@ test('a leading instructions message does not stop a parked round from resuming'
   round.fake.end()
   await resumed
 })
+
+/** Count the interrupts a fake child is given, keeping what the fake does with them. */
+const countInterrupts = fake => {
+  const seen = { count: 0 }
+  const interrupt = fake.interrupt.bind(fake)
+  fake.interrupt = async () => { seen.count += 1; return interrupt() }
+  return seen
+}
+
+/** The chunks a turn produced between its first block and its usage report. */
+const blocksOf = chunks => chunks.filter(chunk => chunk.type !== 'usage' && chunk.type !== 'finish')
+
+test('dispose ends a parked round once: the child is stopped, both handlers answered, the signal left clean', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const controller = new AbortController()
+  const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'], { signal: controller.signal })
+  const interrupts = countInterrupts(parked.round.fake)
+  const dispatched = callTool(parked.client, 'alpha', 'toolu_A')
+  assert.equal(await settled(dispatched), false, 'the handler is parked before the plugin unloads')
+  assert.equal(abortListeners(controller.signal), 1)
+
+  await within(adapter.dispose())
+
+  assert.equal(parked.round.fake.interrupted, true, 'the child was interrupted')
+  assert.equal(parked.round.aborted, true, 'and aborted')
+  assert.equal(await outcomeOf(dispatched), ENDED, 'the call the child was blocked on is answered')
+  assert.equal(await outcomeOf(callTool(parked.client, 'alpha', 'toolu_B')), ENDED, 'the call it had yet to ask for is answered, not parked')
+  assert.equal(abortListeners(controller.signal), 0, 'the unloaded plugin leaves no listener on the host\'s signal')
+
+  controller.abort()
+  await within(adapter.dispose())
+  assert.equal(interrupts.count, 1, 'a later abort or dispose does not end the child again')
+})
+
+test('dispose ends a generating stream as well as a parked round, and neither is ended twice when the stream winds down', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const turn = new AbortController()
+  const parked = await parkRound(adapter, ['toolu_A'], { sessionId: 'parked', signal: turn.signal })
+  const parkedInterrupts = countInterrupts(parked.round.fake)
+  const dispatched = callTool(parked.client, 'alpha', 'toolu_A')
+
+  const generating = collect(adapter.stream(baseOptions({ sessionId: 'generating', tools: [TOOL('alpha')], signal: turn.signal })))
+  const live = calls.at(-1)
+  const liveInterrupts = countInterrupts(live.fake)
+  live.fake.push({ type: 'content_block_start', index: 0, content_block: { type: 'text' } })
+  live.fake.push({ type: 'content_block_delta', index: 0, delta: { text: 'partial' } })
+  await eventually(() => live.fake.queue.length === 0, 'the generating stream never read what the child said')
+  assert.equal(abortListeners(turn.signal), 2, 'one listener for the parked round, one for the stream in flight')
+
+  await within(adapter.dispose())
+
+  assert.deepEqual(
+    { parked: [parked.round.fake.interrupted, parked.round.aborted], live: [live.fake.interrupted, live.aborted] },
+    { parked: [true, true], live: [true, true] },
+    'both children were ended',
+  )
+  assert.equal(await outcomeOf(dispatched), ENDED)
+
+  // The child dies, so the stream that was reading it wakes up and winds down.
+  live.fake.end()
+  const wound = await within(generating)
+  assert.equal(wound.error, undefined)
+  assert.deepEqual(wound.chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['partial'])
+  assert.deepEqual([parkedInterrupts.count, liveInterrupts.count], [1, 1], 'each child was ended once')
+  assert.equal(abortListeners(turn.signal), 0, 'nothing is left on the signal')
+})
+
+test('a new stream call on a session id whose stream is still generating ends that stream\'s child before taking the key', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const tools = [TOOL('alpha')]
+  const first = collect(adapter.stream(baseOptions({ tools })))
+  const old = calls.at(-1)
+  old.fake.push({ type: 'content_block_start', index: 0, content_block: { type: 'text' } })
+  await eventually(() => old.fake.queue.length === 0, 'the first stream never read what the child said')
+
+  const next = collect(adapter.stream(baseOptions({ tools, messages: [ask('go'), ask('again')] })))
+  await queriesStarted(2)
+  assert.equal(calls.length, 2, 'the second call got its own query')
+  assert.equal(old.fake.interrupted, true, 'the stream in flight was ended, not orphaned')
+  assert.equal(old.aborted, true)
+
+  old.fake.end()
+  await within(first)
+  await finishFresh(next)
+})
+
+test('a result is delivered once per announced call: a repeat is ignored and an id nothing announced answers no handler', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+  const dispatched = callTool(parked.client, 'alpha', 'toolu_A')
+  const stray = callTool(parked.client, 'alpha', 'toolu_Z')
+
+  const resumed = drain(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [
+      ...parked.history,
+      answer('toolu_A', 'first'),
+      answer('toolu_A', 'second'),
+      answer('toolu_Z', 'stray'),
+    ],
+  })))
+
+  assert.equal((await within(dispatched)).content[0].text, 'first', 'the first answer to a call wins')
+  assert.equal(await outcomeOf(stray), 'still parked', 'a result for a call nothing announced is not handed to a handler that asks for it')
+  assert.equal(calls.length, 1, 'the parked query was resumed')
+
+  parked.round.fake.pushText('done')
+  parked.round.fake.end()
+  await within(resumed)
+  assert.equal(await outcomeOf(stray), ENDED, 'the finished turn releases the handler that was never answered')
+})
+
+test('results for ids the child never announced do not resume it: the parked round ends and a fresh query starts', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+  const dispatched = callTool(parked.client, 'alpha', 'toolu_A')
+  assert.equal(await settled(dispatched), false)
+
+  const next = drain(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [...parked.history, answer('toolu_Z', 'stray')],
+  })))
+  await queriesStarted(2)
+  assert.equal(calls.length, 2, 'the stray result got a query of its own')
+  assert.equal(parked.round.fake.interrupted, true, 'the round it could not answer was ended')
+  assert.equal(await outcomeOf(dispatched), ENDED)
+  await finishFresh(next)
+})
+
+test('a tool result with no output reaches the handler as "(no output)", not as an empty result', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+  const dispatched = callTool(parked.client, 'alpha', 'toolu_A')
+  const resumed = drain(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [...parked.history, answer('toolu_A', '')],
+  })))
+
+  assert.equal((await within(dispatched)).content[0].text, '(no output)')
+  parked.round.fake.pushText('done')
+  parked.round.fake.end()
+  await resumed
+})
+
+test('a call that names no session shares one session across a tool round', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const tools = [TOOL('alpha')]
+  const first = drain(adapter.stream(baseOptions({ tools, sessionId: undefined })))
+  const round = calls.at(-1)
+  round.fake.pushToolCalls([{ id: 'toolu_A', name: 'alpha' }])
+  await within(first)
+  const dispatched = callTool(await clientFor(round), 'alpha', 'toolu_A')
+
+  const resumed = drain(adapter.stream(baseOptions({
+    tools,
+    sessionId: undefined,
+    messages: [ask('go'), calledTools([{ id: 'toolu_A', name: 'alpha' }]), answer('toolu_A', 'answer-A')],
+  })))
+
+  assert.equal((await within(dispatched)).content[0].text, 'answer-A')
+  assert.equal(calls.length, 1, 'the parked query was resumed, not restarted')
+  round.fake.pushText('done')
+  round.fake.end()
+  await resumed
+})
+
+test('a content block that reports no index is block 0 in every chunk it produces, and one that names no type is text', async () => {
+  const { chunks } = await runTurn(new ClaudeBridgeAdapter({}), fake => {
+    fake.push({ type: 'content_block_start', content_block: { type: 'text' } })
+    fake.push({ type: 'content_block_delta', delta: { text: 'hi' } })
+    fake.push({ type: 'content_block_stop' })
+    fake.push({ type: 'content_block_start' })
+    fake.push({ type: 'content_block_delta', delta: { text: 'again' } })
+    fake.push({ type: 'content_block_stop' })
+  })
+  assert.deepEqual(blocksOf(chunks), [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: 'hi' },
+    { type: 'block-end', index: 0, block: { type: 'text', text: 'hi' } },
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: 'again' },
+    { type: 'block-end', index: 0, block: { type: 'text', text: 'again' } },
+  ])
+})
+
+test('a thinking block is reasoning from start to end, and a delta that carries no thinking text is not a chunk', async () => {
+  const { chunks } = await runTurn(new ClaudeBridgeAdapter({}), fake => {
+    fake.push({ type: 'content_block_start', index: 0, content_block: { type: 'thinking' } })
+    fake.push({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'step one' } })
+    fake.push({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: ' and two' } })
+    fake.push({ type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig' } })
+    fake.push({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: '' } })
+    fake.push({ type: 'content_block_stop', index: 0 })
+    fake.push({ type: 'content_block_start', index: 1, content_block: { type: 'text' } })
+    fake.push({ type: 'content_block_delta', index: 1, delta: { text: 'answer' } })
+    fake.push({ type: 'content_block_stop', index: 1 })
+  })
+  assert.deepEqual(blocksOf(chunks), [
+    { type: 'block-start', index: 0, blockType: 'reasoning' },
+    { type: 'reasoning-delta', index: 0, text: 'step one' },
+    { type: 'reasoning-delta', index: 0, text: ' and two' },
+    { type: 'block-end', index: 0, block: { type: 'reasoning', text: 'step one and two' } },
+    { type: 'block-start', index: 1, blockType: 'text' },
+    { type: 'text-delta', index: 1, text: 'answer' },
+    { type: 'block-end', index: 1, block: { type: 'text', text: 'answer' } },
+  ])
+})
+
+test('a text block whose deltas are empty or carry no text ends as an empty text block with no delta chunks', async () => {
+  const { chunks } = await runTurn(new ClaudeBridgeAdapter({}), fake => {
+    fake.push({ type: 'content_block_start', index: 0, content_block: { type: 'text' } })
+    fake.push({ type: 'content_block_delta', index: 0, delta: { text: '' } })
+    fake.push({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{}' } })
+    fake.push({ type: 'content_block_delta', index: 0 })
+    fake.push({ type: 'content_block_stop', index: 0 })
+  })
+  assert.deepEqual(blocksOf(chunks), [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'block-end', index: 0, block: { type: 'text', text: '' } },
+  ])
+})
+
+test('events that belong to no open block, and messages that are not stream events, are skipped without ending the turn', async () => {
+  const { chunks, error } = await runTurn(new ClaudeBridgeAdapter({}), fake => {
+    fake.push({ type: 'content_block_delta', index: 0, delta: { text: 'before any block' } })
+    fake.push({ type: 'content_block_stop', index: 0 })
+    fake.pushMessage({ type: 'stream_event' })
+    fake.pushMessage({ type: 'assistant', message: { content: [] } })
+    fake.push({ type: 'ping' })
+    fake.push({ type: 'content_block_start', index: 0, content_block: { type: 'text' } })
+    fake.push({ type: 'content_block_delta', index: 0, delta: { text: 'kept' } })
+    fake.push({ type: 'content_block_stop', index: 0 })
+    fake.push({ type: 'content_block_delta', index: 0, delta: { text: 'after the block' } })
+  })
+  assert.equal(error, undefined)
+  assert.deepEqual(blocksOf(chunks), [
+    { type: 'block-start', index: 0, blockType: 'text' },
+    { type: 'text-delta', index: 0, text: 'kept' },
+    { type: 'block-end', index: 0, block: { type: 'text', text: 'kept' } },
+  ])
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+})
+
+test('tool-call chunks carry the arguments the CLI streamed: empty fragments are dropped and a call with none gets "{}"', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const first = drain(adapter.stream(baseOptions({ tools: [TOOL('alpha')] })))
+  const { fake } = calls.at(-1)
+  fake.push({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_A', name: 'mcp__harness-tools__alpha' } })
+  fake.push({ type: 'content_block_delta', index: 0, delta: { partial_json: '{"path"' } })
+  fake.push({ type: 'content_block_delta', index: 0, delta: { partial_json: '' } })
+  fake.push({ type: 'content_block_delta', index: 0, delta: { text: 'not json' } })
+  fake.push({ type: 'content_block_delta', index: 0 })
+  fake.push({ type: 'content_block_delta', index: 0, delta: { partial_json: ':"a"}' } })
+  fake.push({ type: 'content_block_stop', index: 0 })
+  fake.push({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_B', name: 'mcp__harness-tools__alpha' } })
+  fake.push({ type: 'content_block_delta', index: 1, delta: { partial_json: '' } })
+  fake.push({ type: 'content_block_stop', index: 1 })
+  fake.push({ type: 'message_stop' })
+
+  const chunks = await within(first)
+  assert.deepEqual(blocksOf(chunks), [
+    { type: 'block-start', index: 0, blockType: 'tool-call' },
+    { type: 'tool-call-delta', index: 0, id: 'toolu_A', name: 'alpha', argumentsDelta: '{"path"' },
+    { type: 'tool-call-delta', index: 0, id: 'toolu_A', name: 'alpha', argumentsDelta: ':"a"}' },
+    { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'toolu_A', name: 'alpha', arguments: '{"path":"a"}' } },
+    { type: 'block-start', index: 1, blockType: 'tool-call' },
+    { type: 'block-end', index: 1, block: { type: 'tool-call', id: 'toolu_B', name: 'alpha', arguments: '{}' } },
+  ])
+  assert.equal(chunks.at(-1).reason.kind, 'tool-calls')
+  await adapter.dispose()
+})
+
+test('a tool name is the SDK name without the harness-tools prefix; a name that does not carry it is passed on as reported', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const first = drain(adapter.stream(baseOptions({ tools: [TOOL('alpha')] })))
+  const { fake } = calls.at(-1)
+  for (const [index, name] of ['mcp__harness-tools__alpha', 'alpha', 'mcp__other-server__beta'].entries()) {
+    fake.push({ type: 'content_block_start', index, content_block: { type: 'tool_use', id: `toolu_${index}`, name } })
+    fake.push({ type: 'content_block_stop', index })
+  }
+  fake.push({ type: 'message_stop' })
+
+  const chunks = await within(first)
+  assert.deepEqual(
+    chunks.filter(chunk => chunk.type === 'block-end').map(chunk => chunk.block.name),
+    ['alpha', 'alpha', 'mcp__other-server__beta'],
+  )
+  await adapter.dispose()
+})
+
+test('a turn that reports no usage reports zero, and a usage report that states some counts keeps what it was not told', async () => {
+  const usageOf = async say => (await runTurn(new ClaudeBridgeAdapter({}), say)).chunks.find(chunk => chunk.type === 'usage').usage
+
+  assert.deepEqual(await usageOf(fake => fake.pushText('ok')), { inputTokens: 0, outputTokens: 0 }, 'nothing reported')
+  assert.deepEqual(
+    await usageOf(fake => fake.push({ type: 'message_delta', delta: { stop_reason: 'end_turn' } })),
+    { inputTokens: 0, outputTokens: 0 },
+    'a message_delta with no usage and no message_start before it',
+  )
+  assert.deepEqual(
+    await usageOf(fake => fake.push({ type: 'message_start', message: {} })),
+    { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+    'a message_start that carries no usage',
+  )
+  assert.deepEqual(
+    await usageOf(fake => {
+      fake.push({ type: 'message_start', message: { usage: { input_tokens: 9, output_tokens: 1 } } })
+      fake.push({ type: 'message_delta', delta: { stop_reason: 'end_turn' } })
+    }),
+    { inputTokens: 9, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+    'a message_delta with no usage leaves the counts as they were',
+  )
+  assert.deepEqual(
+    await usageOf(fake => {
+      fake.push({ type: 'message_start', message: { usage: { input_tokens: 9, output_tokens: 3 } } })
+      fake.push({ type: 'message_delta', usage: { input_tokens: 11 } })
+    }),
+    { inputTokens: 11, outputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: 0 },
+    'a message_delta that states only the input side keeps the output side from message_start',
+  )
+  const inputOnly = await usageOf(fake => fake.push({ type: 'message_delta', usage: { input_tokens: 5 } }))
+  assert.deepEqual([inputOnly.inputTokens, inputOnly.outputTokens], [5, 0], 'a message_delta that states only the input side')
+  const outputOnly = await usageOf(fake => fake.push({ type: 'message_delta', usage: { output_tokens: 7 } }))
+  assert.deepEqual(
+    [outputOnly.inputTokens, outputOnly.outputTokens, outputOnly.cacheReadTokens, outputOnly.cacheWriteTokens],
+    [0, 7, undefined, undefined],
+    'a message_delta with no message_start before it',
+  )
+})
+
+test('a tool round that reports no usage parks with zero usage before it finishes', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const first = drain(adapter.stream(baseOptions({ tools: [TOOL('alpha')] })))
+  calls.at(-1).fake.pushToolCalls([{ id: 'toolu_A', name: 'alpha' }])
+
+  const chunks = await within(first)
+  assert.deepEqual(chunks.slice(-2), [
+    { type: 'usage', usage: { inputTokens: 0, outputTokens: 0 } },
+    { type: 'finish', reason: { kind: 'tool-calls' } },
+  ])
+  await adapter.dispose()
+})
+
+test('the child is started without a reasoning effort unless the call asks for one, and with the CLI\'s name for it when it does', async () => {
+  const plain = await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushText('ok'))
+  assert.ok(!('effort' in plain.round.options), 'no effort is asked of the CLI')
+  assert.deepEqual(Object.keys(plain.round.options.extraArgs).sort(), ['model', 'strict-mcp-config'], 'and no thinking display')
+
+  const asked = {}
+  for (const reasoningEffort of ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']) {
+    const { round } = await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushText('ok'), { reasoningEffort })
+    assert.equal(round.options.extraArgs['thinking-display'], 'summarized', `${reasoningEffort} asks for summarized thinking`)
+    asked[reasoningEffort] = round.options.effort
+  }
+  assert.deepEqual(asked, { minimal: 'low', low: 'low', medium: 'medium', high: 'high', xhigh: 'max', max: 'max' })
+})
+
+test('the tool server is offered to the CLI only on a call that can park: not toolless, not detached with tools', async () => {
+  const offered = async extra => 'mcpServers' in (await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushText('ok'), extra)).round.options
+
+  assert.equal(await offered({ tools: [TOOL('alpha')] }), true)
+  assert.equal(await offered({ tools: [] }), false, 'no tools, no server')
+  assert.equal(await offered({}), false, 'tools unset, no server')
+  assert.equal(await offered({ tools: [TOOL('alpha')], purpose: 'session-title' }), false, 'a detached call is not offered the tools it was handed')
+})
+
+test('the configured CLI executable and working directory are handed to the child, and unset ones are not invented', async () => {
+  const bare = (await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushText('ok'))).round.options
+  assert.ok(!('pathToClaudeCodeExecutable' in bare), 'the SDK\'s own executable is used when none is configured')
+  assert.equal(bare.cwd, process.cwd(), 'the child runs where the harness runs')
+
+  const configured = (await runTurn(
+    new ClaudeBridgeAdapter({ pathToClaudeCodeExecutable: '/opt/claude/bin/claude', cwd: '/srv/project' }),
+    fake => fake.pushText('ok'),
+  )).round.options
+  assert.equal(configured.pathToClaudeCodeExecutable, '/opt/claude/bin/claude')
+  assert.equal(configured.cwd, '/srv/project')
+})
+
+test('the adapter names its provider and lists the catalogue under the provider id it is asked about', async () => {
+  const { MODELS } = await import('../src/models.ts')
+  const adapter = new ClaudeBridgeAdapter({})
+
+  const info = adapter.providerInfo('some-provider')
+  assert.equal(info.id, 'some-provider')
+  assert.match(info.name, /Claude/)
+
+  const listed = await adapter.listModels('some-provider')
+  assert.deepEqual(listed, MODELS.map(({ id, name }) => ({ provider: 'some-provider', id, name })))
+  assert.ok(listed.length > 0)
+})
+
+test('a prepared call streams through the adapter: its model is the resolved one and its stream starts the CLI query', async () => {
+  const adapter = new ClaudeBridgeAdapter({ longContext: true })
+  const prepared = await adapter.prepareCall('claude-bridge', 'claude-haiku-4-5')
+  assert.deepEqual(prepared.model, await adapter.resolveModel('claude-bridge', 'claude-haiku-4-5'))
+
+  const turn = collect(prepared.stream(baseOptions({ messages: [ask('via prepareCall')] })))
+  calls.at(-1).fake.pushText('prepared')
+  calls.at(-1).fake.end()
+  const { chunks, error } = await within(turn)
+
+  assert.equal(error, undefined)
+  assert.match(calls.at(-1).prompt, /via prepareCall/)
+  assert.deepEqual(chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['prepared'])
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+})

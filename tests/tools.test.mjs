@@ -8,7 +8,7 @@ import assert from 'node:assert/strict'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { LlmError } from '@deepseek-ai/dsh-llm'
-import { createToolServer } from '../src/tools.ts'
+import { createToolServer, sdkToolName } from '../src/tools.ts'
 
 const TEST_TIMEOUT_MS = 3000
 const test = (name, body) => nodeTest(name, { timeout: TEST_TIMEOUT_MS }, body)
@@ -95,4 +95,30 @@ test('a tools/call without _meta["claudecode/toolUseId"] fails loudly instead of
     },
   )
   assert.equal(awaited, 0, 'a result was awaited for a call that carries no id')
+})
+
+test('a tools/call for a tool the harness did not offer is refused by name, and no result is awaited', async () => {
+  let awaited = 0
+  const client = await connect([{ name: 'alpha', description: 'a', parameters: NESTED_SCHEMA }], () => {
+    awaited += 1
+    return Promise.resolve({ content: [{ type: 'text', text: 'wrong tool' }] })
+  })
+  await assert.rejects(
+    client.callTool({ name: 'beta', arguments: {}, _meta: { 'claudecode/toolUseId': 'toolu_B' } }),
+    error => {
+      assert.match(error.message, /unknown tool: beta/)
+      return true
+    },
+  )
+  assert.equal(awaited, 0, 'a result was awaited for a tool that is not served')
+})
+
+test('the harness\'s tool name is the SDK name with its server prefix removed, and any other name is left alone', () => {
+  const { dshName } = createToolServer([], () => Promise.reject(new Error('unused')))
+  assert.equal(dshName(sdkToolName('read_file')), 'read_file', 'the SDK name round-trips')
+  assert.equal(dshName('mcp__harness-tools__edit'), 'edit')
+  assert.equal(dshName('read_file'), 'read_file', 'a name the CLI reports without the prefix passes through')
+  assert.equal(dshName('mcp__other-server__edit'), 'mcp__other-server__edit', 'another server\'s tool is not renamed')
+  assert.equal(dshName('prefix_mcp__harness-tools__edit'), 'prefix_mcp__harness-tools__edit', 'the prefix is only stripped at the start')
+  assert.equal(dshName(''), '')
 })

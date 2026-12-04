@@ -9,6 +9,7 @@
 
 import { test as nodeTest } from 'node:test'
 import assert from 'node:assert/strict'
+import { getEventListeners } from 'node:events'
 import { BridgeSession, SessionStore } from '../src/session.ts'
 
 const TEST_TIMEOUT_MS = 3000
@@ -151,4 +152,122 @@ test('close ends the session before it waits on the child', async () => {
 
   acknowledge()
   await within(closing)
+})
+
+/** A child as the session sees it: counts the interrupts and aborts it is given. */
+const fakeChild = session => {
+  const child = { interrupts: 0, aborts: 0 }
+  session.interrupt = async () => { child.interrupts += 1 }
+  session.abort = () => { child.aborts += 1 }
+  return child
+}
+
+const abortListeners = signal => getEventListeners(signal, 'abort').length
+
+/** A session as the adapter leaves it between two stream() calls: parked on one call, watching the turn's signal. */
+const parkedSession = (store, key, toolUseId, signal) => {
+  const session = store.open(key)
+  const child = fakeChild(session)
+  session.expect([toolUseId])
+  const handler = session.awaitResult(toolUseId)
+  session.watchCancel(signal, () => {})
+  return { session, child, handler }
+}
+
+test('closeAll ends every session once, parked or generating: children stopped, handlers answered, keys freed, listeners released', async () => {
+  const store = new SessionStore()
+  const turn = new AbortController()
+  const parked = parkedSession(store, 'parked', 'toolu_P', turn.signal)
+  const generating = store.open('generating')
+  const generatingChild = fakeChild(generating)
+  assert.equal(abortListeners(turn.signal), 1, 'the parked session watches the turn')
+
+  await within(store.closeAll())
+
+  assert.deepEqual(
+    { parked: [parked.child.interrupts, parked.child.aborts], generating: [generatingChild.interrupts, generatingChild.aborts] },
+    { parked: [1, 1], generating: [1, 1] },
+    'each child is interrupted and aborted exactly once',
+  )
+  const answer = await within(parked.handler)
+  assert.equal(answer.isError, true, 'the call the parked child was blocked on is answered, not stranded')
+  assert.equal(abortListeners(turn.signal), 0, 'no abort listener outlives the plugin')
+  assert.equal(store.get('parked'), undefined)
+  assert.equal(store.get('generating'), undefined)
+  assert.equal(parked.session.awaitingResults, false)
+})
+
+test('closeAll answers every parked handler of a session, the dispatched call and the one the child has yet to ask for', async () => {
+  const store = new SessionStore()
+  const session = store.open('S')
+  fakeChild(session)
+  session.expect(['toolu_1', 'toolu_2'])
+  const dispatched = session.awaitResult('toolu_1')
+
+  await within(store.closeAll())
+
+  assert.equal((await within(dispatched)).isError, true)
+  const late = await within(session.awaitResult('toolu_2'))
+  assert.equal(late.isError, true, 'the call that arrives after teardown is answered at once, not parked')
+  assert.equal(session.awaitingResults, false)
+})
+
+test('closeAll is safe to repeat and to run on an empty store: no child is ended twice', async () => {
+  const store = new SessionStore()
+  await within(store.closeAll())
+
+  const session = store.open('S')
+  const child = fakeChild(session)
+  await within(store.closeAll())
+  await within(store.closeAll())
+  assert.deepEqual([child.interrupts, child.aborts], [1, 1])
+})
+
+test('a session closed by closeAll and then dropped by its own finishing stream is not ended a second time', async () => {
+  const store = new SessionStore()
+  const session = store.open('S')
+  const child = fakeChild(session)
+
+  await within(store.closeAll())
+  // The stream that was reading this child wakes up when the child dies and drops the session it holds.
+  await within(store.drop('S', session))
+
+  assert.deepEqual([child.interrupts, child.aborts], [1, 1])
+})
+
+test('a child that refuses the interrupt does not keep closeAll from ending the others', async () => {
+  const store = new SessionStore()
+  const refusing = store.open('refusing')
+  let refusingAborted = false
+  refusing.interrupt = () => Promise.reject(new Error('the control request failed'))
+  refusing.abort = () => { refusingAborted = true }
+  const healthy = store.open('healthy')
+  const child = fakeChild(healthy)
+
+  await within(store.closeAll())
+
+  assert.equal(refusingAborted, true, 'the abort route runs when the interrupt fails')
+  assert.deepEqual([child.interrupts, child.aborts], [1, 1])
+})
+
+test('closing a parked session releases its abort listener, so a later abort of the turn ends nothing twice', async () => {
+  const store = new SessionStore()
+  const turn = new AbortController()
+  const { child } = parkedSession(store, 'S', 'toolu_P', turn.signal)
+
+  await within(store.closeAll())
+  assert.equal(abortListeners(turn.signal), 0)
+  turn.abort()
+  assert.deepEqual([child.interrupts, child.aborts], [1, 1])
+})
+
+test('dropping a key nobody holds does nothing, and leaves the sessions that are held alone', async () => {
+  const store = new SessionStore()
+  const held = store.open('held')
+  const child = fakeChild(held)
+
+  await within(store.drop('nobody'))
+
+  assert.equal(store.get('held'), held)
+  assert.deepEqual([child.interrupts, child.aborts], [0, 0])
 })
