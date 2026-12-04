@@ -85,7 +85,8 @@ export class Round {
 
 export class BridgeSession {
   private state: State = { kind: 'open' }
-  private killed = false
+  private gone = false
+  private watched: Promise<IteratorResult<unknown>> | undefined
   private reading: Reading | undefined
   private pull: Promise<IteratorResult<unknown>> | undefined
   private readonly waiting = new Map<string, Waiter>()
@@ -130,6 +131,7 @@ export class BridgeSession {
 
   startReading(): Reading | undefined {
     if (this.iterator === undefined) return undefined
+    this.watched = undefined
     this.reading?.supersede()
     this.reading = new Reading(this.iterator)
     return this.reading
@@ -156,11 +158,20 @@ export class BridgeSession {
   }
 
   get resumable(): boolean {
-    return !this.killed && this.awaitingResults
+    return !this.gone && this.awaitingResults
+  }
+
+  watchParked(): void {
+    if (this.iterator === undefined) return
+    const watch = this.iterator.next()
+    this.pull = watch
+    this.watched = watch
+    const exited = (): void => { if (this.watched === watch) this.gone = true }
+    watch.then(step => { if (step.done === true) exited() }, exited)
   }
 
   kill(): void {
-    this.killed = true
+    this.gone = true
     this.abort?.()
   }
 

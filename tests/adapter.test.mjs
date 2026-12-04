@@ -2665,6 +2665,130 @@ test('a resume that takes the child after an earlier call read its crash ends th
   assert.ok(seen.some(({ resumed }) => resumed), `no delay took the child from the earlier call: ${JSON.stringify(seen)}`)
 })
 
+const CHILD_ENDINGS = [
+  ['exited', fake => fake.end()],
+  ['was killed', fake => fake.crash(new Error('Claude Code process terminated by signal SIGKILL'))],
+]
+
+for (const [way, end] of CHILD_ENDINGS) {
+  test(`a resume of a round whose child ${way} while it was parked starts a fresh query`, async () => {
+    const adapter = new ClaudeBridgeAdapter({})
+    const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
+    // The SDK holds the end of a stream nobody reads until the next read, so the adapter has to go and look for it.
+    end(parked.round.fake)
+    await new Promise(resolve => setImmediate(resolve))
+
+    const resumed = collect(adapter.stream(baseOptions({
+      tools: parked.tools,
+      messages: [...parked.history, answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')],
+    })))
+    await queriesStarted(2)
+    assert.equal(calls.length, 2, 'the resume started no query')
+    assert.equal(parked.round.fake.interrupted, true, 'the dead session was closed')
+    assert.match(calls[1].prompt, /<tool_result id="toolu_A" status="ok">\nanswer-A\n<\/tool_result>/)
+    assert.match(calls[1].prompt, /<tool_result id="toolu_B" status="ok">\nanswer-B\n<\/tool_result>/)
+    calls[1].fake.pushText('fresh')
+    calls[1].fake.end()
+    const { chunks, error } = await within(resumed)
+    assert.equal(error, undefined, error?.message)
+    assert.deepEqual(textOf(chunks), ['fresh'])
+    assert.equal(chunks.at(-1).reason.kind, 'stop')
+    await adapter.dispose()
+  })
+}
+
+test('a round is watched from the moment its last message is accepted, not from when the host finishes reading its chunks', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const tools = [TOOL('alpha')]
+  const first = adapter.stream(baseOptions({ tools }))[Symbol.asyncIterator]()
+  const started = first.next()
+  const round = calls[0]
+  round.fake.pushToolCalls([{ id: 'toolu_A', name: 'alpha' }])
+  let chunk = await within(started)
+  while (chunk.value.type !== 'finish') chunk = await within(first.next())
+
+  // The host has the round's end and has not asked for another chunk, so the first call has not yet wound down.
+  round.fake.end()
+  await new Promise(resolve => setImmediate(resolve))
+  const resumed = collect(adapter.stream(baseOptions({
+    tools, messages: [ask('go'), calledTools([{ id: 'toolu_A', name: 'alpha' }]), answer('toolu_A', 'answer-A')],
+  })))
+  await queriesStarted(2)
+  assert.equal(calls.length, 2, 'the resume found a dead child and started no query')
+  calls[1].fake.pushText('fresh')
+  calls[1].fake.end()
+  assert.deepEqual(textOf((await within(resumed)).chunks), ['fresh'])
+  await within(first.return())
+  await adapter.dispose()
+})
+
+test('a child that ends once a resume reads it ends that call, and no query is started in its place', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
+  const resumed = collect(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [...parked.history, answer('toolu_A', 'answer-A')],
+  })))
+  await new Promise(resolve => setImmediate(resolve))
+  parked.round.fake.pushText('done')
+  parked.round.fake.end()
+  const { chunks, error } = await within(resumed)
+  assert.equal(error, undefined)
+  assert.deepEqual(textOf(chunks), ['done'])
+  assert.equal(calls.length, 1)
+  await adapter.dispose()
+})
+
+test('a message the child sends while its round is parked reaches the resume whole, once, and starts no query', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+  // The watch pulls the first of these events; the resume must still get all four, in order.
+  parked.round.fake.pushText('early')
+  await new Promise(resolve => setImmediate(resolve))
+
+  const resumed = collect(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [...parked.history, answer('toolu_A', 'answer-A')],
+  })))
+  await new Promise(resolve => setImmediate(resolve))
+  parked.round.fake.pushText('late')
+  parked.round.fake.end()
+  const { chunks, error } = await within(resumed)
+  assert.equal(error, undefined, error?.message)
+  assert.deepEqual(textOf(chunks), ['early', 'late'])
+  assert.equal(calls.length, 1, 'a child that spoke is still resumed, not replaced')
+  await adapter.dispose()
+})
+
+/** What the SDK's iterator rejects with when its abort controller fires; the class is the SDK's `AbortError`, which the module mock hides. */
+class SdkAbortError extends Error {}
+
+for (const shape of ['with tools', 'without tools', 'resuming a parked round']) {
+  test(`a host abort ends a call ${shape} with the signal's reason when the child's read rejects with the SDK's AbortError`, async () => {
+    const adapter = new ClaudeBridgeAdapter({})
+    const controller = new AbortController()
+    let turn
+    let round
+    if (shape === 'resuming a parked round') {
+      const parked = await parkRound(adapter, ['toolu_A'])
+      round = parked.round
+      turn = collect(adapter.stream(baseOptions({
+        tools: parked.tools, signal: controller.signal, messages: [...parked.history, answer('toolu_A', 'answer-A')],
+      })))
+    } else {
+      ({ turn, round } = startTurn(adapter, { tools: shape === 'with tools' ? [TOOL('alpha')] : undefined, signal: controller.signal }))
+    }
+    round.options.abortController.signal.addEventListener('abort', () => round.fake.crash(new SdkAbortError('Claude Code process aborted by user')))
+    await new Promise(resolve => setImmediate(resolve))
+
+    controller.abort(new Error('user stop'))
+    const { error } = await within(turn)
+    assert.equal(error, controller.signal.reason, `${error?.name}: ${error?.message}`)
+    assert.equal(abortListeners(controller.signal), 0, 'nothing is left on the signal')
+    await adapter.dispose()
+  })
+}
+
 /** Make the child answer its interrupt only when the returned function is called. */
 const holdInterrupt = fake => {
   let release

@@ -52,6 +52,14 @@
  * resumes in the tick after the signal of the call reading a parked child fired:
  * the abort has killed the child, the call has not yet dropped it, and the resume
  * starts a fresh query instead of ending a stop with no query started.
+ *
+ * A parked child can also end with nothing reading it: it exits, or crashes, and the SDK holds that end until the
+ * next read. When the child has handed over nothing since its round's last message, the adapter finds the end at once,
+ * so the host's next request starts a query of its own instead of ending a stop (or the crash) on a dead child. The
+ * lapse move ends a parked child that way and resumes some turns later; the guard counts the resumes that started a
+ * query after each kind of end. A child that spoke after its round ended is the reader's to report, as before.
+ * A scenario's `abortEnds` is how an aborted child shows it: its read ends done, or rejects with the SDK's AbortError
+ * as sdk.mjs does. A call whose signal fired ends with the signal's reason either way.
  */
 
 import { test, mock } from 'node:test'
@@ -84,6 +92,11 @@ const HOUR_MS = 3_600_000
 const SETTLE_TURNS = 6
 const RELEASE_ROUNDS = 8
 const CRASH = new Error('the child crashed')
+
+/** What the SDK's iterator rejects with once its abort controller fires; the SDK's own class is hidden by the module mock. */
+class SdkAbortError extends Error {}
+
+const ABORTED = new SdkAbortError('Claude Code process aborted by user')
 
 /** The child a run speaks for: a stream the steps push into, with the counts the invariants read. */
 class ScriptedChild {
@@ -171,9 +184,10 @@ const stops = ({ spec: { stopAfter }, chunks }) => (stopAfter === 'usage' ? chun
 const finishedWith = (call, kind) => call.chunks.some(chunk => chunk.type === 'finish' && chunk.reason.kind === kind)
 
 class World {
-  constructor(hold) {
+  constructor(hold, abortEnds) {
     this.adapter = new ClaudeBridgeAdapter({})
     this.hold = hold
+    this.abortEnds = abortEnds
     this.queries = []
     this.calls = []
     this.handlers = []
@@ -218,11 +232,15 @@ class World {
     const query = {
       number: this.queries.length + 1, prompt, options, child, tag: options.systemPrompt.append, aborted: false,
       stored: options.mcpServers !== undefined, announced: [], rounds: [], dispatched: new Set(), expected: new Set(), cutOff: undefined,
-      script: undefined, handed: { start: false, block: false },
+      script: undefined, handed: { start: false, block: false }, quiet: false,
     }
     child.onInterrupt = () => this.noteInterrupt(query)
     child.onHandOut = message => this.noteHandOut(query, message)
-    options.abortController.signal.addEventListener('abort', () => { query.aborted = true; child.end() })
+    options.abortController.signal.addEventListener('abort', () => {
+      query.aborted = true
+      if (this.abortEnds === 'reject') child.crash(ABORTED)
+      else child.end()
+    })
     this.queries.push(query)
     const owner = this.calls.find(call => call.tag === query.tag)
     query.spawnedAborted = this.signals[owner.spec.signal].signal.aborted
@@ -243,6 +261,16 @@ class World {
     else if (type === 'message_stop') query.handed = { start: false, block: false }
     const round = query.rounds.find(entry => entry.end === message.event)
     if (round !== undefined) round.handedOut = true
+    query.quiet = round !== undefined
+  }
+
+  /**
+   * A parked child that ended while nothing read it, having handed over nothing since its round's last message:
+   * the adapter's read of that silence came back done or rejected, so the session is not resumable.
+   */
+  endedWhileParked(query) {
+    const { child } = query
+    return query.quiet && !this.reads(query.holder) && child.queue.length === 0 && (child.finished || child.failure !== undefined)
   }
 
   /** The first interrupt of a stored query whose child has not ended cuts off the call still reading it. */
@@ -293,12 +321,25 @@ class World {
   takeable() {
     return KEYS.flatMap(key => {
       const query = this.queries.find(entry => entry.stored && this.keyOf(entry) === key && this.isLive(entry))
-      if (query === undefined || query.child.finished || query.child.queue.length > 0) return []
+      if (query === undefined || query.child.finished || query.child.queue.length > 0 || this.endedWhileParked(query)) return []
       const history = this.historyOf(key)
       const tail = history.slice(history.findLastIndex(message => message.role === 'assistant') + 1)
       if (tail.some(message => message.role !== 'tool' && message.role !== 'developer')) return []
       const ids = this.unanswered(key).filter(id => query.expected.has(id))
       return ids.length >= (this.reads(query.holder) ? 1 : 2) ? [{ key, query, ids }] : []
+    })
+  }
+
+  /** The keys whose parked round has a result the host holds and whose child is silent and alive. */
+  lapsable() {
+    return KEYS.flatMap(key => {
+      const query = this.queries.find(entry => entry.stored && this.keyOf(entry) === key && this.isLive(entry))
+      if (query === undefined || !query.quiet || this.reads(query.holder) || query.child.finished || query.child.failure !== undefined || query.child.queue.length > 0) return []
+      const history = this.historyOf(key)
+      const tail = history.slice(history.findLastIndex(message => message.role === 'assistant') + 1)
+      if (tail.some(message => message.role !== 'tool' && message.role !== 'developer')) return []
+      const ids = this.unanswered(key).filter(id => query.expected.has(id))
+      return ids.length > 0 ? [{ key, query, ids }] : []
     })
   }
 
@@ -322,11 +363,12 @@ class World {
     ]
     const open = KEYS.filter(candidate => this.unanswered(candidate).length > 0)
     const resumable = KEYS.filter(candidate => this.resumable(candidate))
-    const listening = this.queries.filter(query => !query.child.finished)
+    const listening = this.queries.filter(query => !query.child.finished && query.child.failure === undefined)
     const asking = this.queries.filter(query => query.stored && query.announced.some(id => !query.dispatched.has(id)))
     const hangable = this.queries.filter(query => !query.child.hangs && this.isLive(query))
     const releasable = this.queries.filter(query => query.child.held.length > 0)
     const takeable = this.takeable()
+    const lapsable = this.lapsable()
     const speaking = listening.filter(query => query.script !== undefined)
     const silent = listening.filter(query => query.script === undefined)
     const heard = listening.length === 0 ? undefined : back(listening, step.which)
@@ -358,6 +400,10 @@ class World {
       retake: takeable.length === 0 ? undefined : (() => {
         const retaking = takeable[step.which % takeable.length]
         return [`retake on ${retaking.key}`, () => this.retake(retaking, step)]
+      })(),
+      lapse: lapsable.length === 0 ? undefined : (() => {
+        const lapsing = lapsable[step.which % lapsable.length]
+        return [`lapse on ${lapsing.key}: the child ${step.which % 2 === 0 ? 'exits' : 'crashes'}, the host resumes`, () => this.lapse(lapsing, step)]
       })(),
       text: quiet === undefined ? undefined : [`child text -> query#${quiet.number}`, () => this.text(quiet)],
       exit: heard === undefined ? undefined : [`child exits -> query#${heard.number}`, () => heard.child.end()],
@@ -416,10 +462,17 @@ class World {
     for (const query of this.queries) {
       const call = query.holder
       const { child } = query
-      if (call.spec.signal === index && this.reads(call) && this.isLive(query) && child.queue.length === 0 && child.waiting.length > 0) {
+      if (call.spec.signal === index && this.reads(call) && this.isLive(query) && child.queue.length === 0 && child.waiting.length > 0
+        && !this.holdsUnreportedRound(query)) {
         call.abortedWhileWaiting = true
       }
     }
+  }
+
+  /** The child's last round has been handed over, and no call has told the host: the pending read after it is the adapter's watch, not a call waiting. */
+  holdsUnreportedRound(query) {
+    return query.rounds.some(round => round.handedOut
+      && !this.calls.some(call => finishedWith(call, 'tool-calls') && round.ids.every(id => call.toolCalls.includes(id))))
   }
 
   abortAll() {
@@ -482,6 +535,11 @@ class World {
     const answered = tail.filter(message => message.role === 'tool').map(message => String(message.toolCallId))
     const [query] = parked
     if (query === undefined || !answered.some(id => query.expected.has(id))) return
+    if (this.endedWhileParked(query)) {
+      call.afterEnd = query.child.failure === undefined ? 'exit' : 'crash'
+      this.log(`${call.tag} finds query#${query.number} ended while parked`)
+      return
+    }
     for (const id of answered) query.expected.delete(id)
     const reading = query.holder
     if (this.reads(reading)) {
@@ -645,6 +703,20 @@ class World {
     this.call(spec(signal))
   }
 
+  /**
+   * The child of a parked round ends on its own, or crashes, while nothing reads it; the host's next request
+   * answers the round some turns later. The adapter's read of the silent child has come back done or rejected, so
+   * the request starts a query instead of resuming the dead one.
+   */
+  async lapse({ key, query, ids }, step) {
+    if (step.which % 2 === 0) query.child.end()
+    else query.child.crash(CRASH)
+    await turns(step.which >> 1)
+    this.answer(key, step.failed, ids[0])
+    const signal = this.signals.map((_, index) => (step.signal + index) % SIGNAL_COUNT).find(index => !this.signals[index].signal.aborted) ?? step.signal
+    this.call({ key, mode: 'tools', model: MODEL_NAMES[step.model], signal, stopAfter: stopAfterOf(step) })
+  }
+
   limit(query) {
     query.child.push({
       type: 'rate_limit_event', uuid: 'u', session_id: 's',
@@ -801,6 +873,16 @@ class World {
   }
 
   /** A call its signal aborted while it waited on its child ends with that signal's reason, or STREAM_CLOSED if it was cut off first. */
+  /** A call that found its parked child ended starts a query of its own or fails; it never finishes a turn the child did not speak. */
+  checkNoStopOnEndedChild() {
+    for (const call of this.calls) {
+      if (call.afterEnd === undefined || call.abandoned || !call.settled) continue
+      if (finishedWith(call, 'stop') && !this.queries.some(query => query.tag === call.tag)) {
+        throw this.violation(`${call.tag} finished stop after finding its parked child ${call.afterEnd === 'exit' ? 'exited' : 'crashed'}, with no query started`)
+      }
+    }
+  }
+
   checkAbortedWhileWaiting() {
     for (const call of this.calls) {
       if (!call.abortedWhileWaiting || call.abandoned || !call.settled) continue
@@ -848,6 +930,7 @@ class World {
   checkCalls() {
     this.checkSupersededResumes()
     this.checkCutOff()
+    this.checkNoStopOnEndedChild()
     this.checkAbortedWhileWaiting()
     for (const call of this.calls) {
       const started = this.queries.filter(query => query.tag === call.tag)
@@ -988,6 +1071,8 @@ class World {
         finishedWith(call.supersededBy, 'tool-calls') && call.supersededBy.toolCalls.some(id => call.endedBeforeTakeover.has(id)))),
       'a takeover of a child that had crashed, while an earlier call still read it': takenOver.some(call => call.supersededOnCrash),
       'a resume in the tick after the signal of the call reading the parked child fired': this.resumedAfterAbort,
+      'a resume of a parked round whose child had exited, that started a query': this.calls.some(call => call.afterEnd === 'exit' && started(call)),
+      'a resume of a parked round whose child had crashed, that started a query': this.calls.some(call => call.afterEnd === 'crash' && started(call)),
     }
   }
 
@@ -1004,8 +1089,8 @@ class World {
 const PAUSES = fc.constantFrom('settle', 0, 1, 2, 4)
 
 const MOVE_WEIGHTS = {
-  call: 30, resume: 14, toolUse: 18, advance: 5, takeover: 60, retake: 12, dispatch: 11, answer: 10, text: 4, say: 14, toolless: 3, detached: 3,
-  exit: 3, hang: 4, release: 5, abort: 6, limit: 2, develop: 1, dispose: 1, crash: 1, failure: 1,
+  call: 32, resume: 14, toolUse: 22, advance: 5, takeover: 60, retake: 12, lapse: 22, dispatch: 11, answer: 10, text: 4, say: 22, toolless: 3,
+  detached: 3, exit: 3, hang: 4, release: 5, abort: 6, limit: 2, develop: 1, dispose: 1, crash: 1, failure: 1,
 }
 
 const STEP = fc.record({
@@ -1022,6 +1107,7 @@ const STEP = fc.record({
 const SCENARIO = fc.record({
   hold: fc.constantFrom('opus', 'sonnet', 'all'),
   ending: fc.constantFrom('abort', 'dispose'),
+  abortEnds: fc.constantFrom('end', 'reject'),
   steps: fc.array(STEP, { minLength: 1, maxLength: 40, size: 'max' }),
 })
 
@@ -1033,7 +1119,7 @@ const CRASH_PLACE = 4
 test('no interleaving of child events, harness calls and teardown breaks the bridge', { timeout: Math.max(120_000, RUNS * 10) }, async () => {
   const reachedRuns = {}
   await fc.assert(fc.asyncProperty(SCENARIO, async scenario => {
-    world = new World(scenario.hold)
+    world = new World(scenario.hold, scenario.abortEnds)
     try {
       for (const step of scenario.steps) {
         const moving = world.apply(step)

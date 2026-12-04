@@ -398,14 +398,16 @@ const scriptedChild = () => {
       next: () => {
         child.nexts += 1
         if (spoken.length > 0) return Promise.resolve({ done: false, value: spoken.shift() })
-        return new Promise(resolve => pending.push(resolve))
+        return new Promise((resolve, reject) => pending.push({ resolve, reject }))
       },
     },
     say: value => {
-      const resolve = pending.shift()
-      if (resolve === undefined) spoken.push(value)
-      else resolve({ done: false, value })
+      const waiter = pending.shift()
+      if (waiter === undefined) spoken.push(value)
+      else waiter.resolve({ done: false, value })
     },
+    end: () => { for (const waiter of pending.splice(0)) waiter.resolve({ done: true, value: undefined }) },
+    fail: error => { for (const waiter of pending.splice(0)) waiter.reject(error) },
   }
   return child
 }
@@ -505,4 +507,67 @@ test('a reader between reads when its session closes gets nothing more from the 
 
   assert.equal(await within(session.read(reading)), undefined, 'a closed session hands out nothing')
   assert.equal(child.nexts, 1, 'the closed child was not pulled again')
+})
+
+test('a parked session whose child ends or dies while nothing reads it stops being resumable, though its round is still open', async () => {
+  const endings = [['ends', child => child.end()], ['dies', child => child.fail(new Error('Claude Code process terminated by signal SIGKILL'))]]
+  for (const [way, end] of endings) {
+    const child = scriptedChild()
+    const session = sessionOver(child)
+    session.expect(['toolu_1'])
+    session.watchParked()
+    assert.equal(session.resumable, true, 'a silent child is waiting for the results')
+
+    end(child)
+    await Promise.resolve()
+
+    assert.equal(session.awaitingResults, true, `the round is still open when the child ${way}`)
+    assert.equal(session.resumable, false, `results for a child that ${way} start a fresh query`)
+    assert.equal(child.nexts, 1, 'one look at the silence')
+  }
+})
+
+test('a message the child sends while parked is kept for the reader from the same pull, and the session stays resumable', async () => {
+  const child = scriptedChild()
+  const session = sessionOver(child)
+  session.expect(['toolu_1'])
+  session.watchParked()
+
+  child.say('early')
+  await Promise.resolve()
+  assert.equal(session.resumable, true, 'a child that speaks is not one that ended')
+
+  const reading = session.startReading()
+  assert.deepEqual(await within(session.read(reading)), { done: false, value: 'early' })
+  assert.equal(child.nexts, 1, 'the reader took the watch\'s message instead of pulling again')
+  assert.equal(session.accept(reading), true)
+
+  child.say('late')
+  assert.deepEqual(await within(session.read(reading)), { done: false, value: 'late' })
+  assert.equal(child.nexts, 2, 'the message was handed over once: the next read is a new pull')
+})
+
+test('a child that ends after a reader took over is that reader\'s to report, not the session\'s', async () => {
+  const child = scriptedChild()
+  const session = sessionOver(child)
+  session.expect(['toolu_1'])
+  session.watchParked()
+
+  const reading = session.startReading()
+  const pending = session.read(reading)
+  child.end()
+
+  assert.deepEqual(await within(pending), { done: true, value: undefined })
+  assert.equal(session.resumable, true, 'the reader, not the watch, answers for what the child did')
+  assert.equal(child.nexts, 1)
+})
+
+test('a session with no child, or one that was closed, watches nothing', async () => {
+  new BridgeSession().watchParked()
+
+  const child = scriptedChild()
+  const session = sessionOver(child)
+  await within(session.close())
+  session.watchParked()
+  assert.equal(child.nexts, 0)
 })

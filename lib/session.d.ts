@@ -26,7 +26,8 @@ export declare class Round {
 }
 export declare class BridgeSession {
     private state;
-    private killed;
+    private gone;
+    private watched;
     private reading;
     private pull;
     private readonly waiting;
@@ -47,6 +48,7 @@ export declare class BridgeSession {
     accept(reading: Reading): boolean;
     get awaitingResults(): boolean;
     get resumable(): boolean;
+    watchParked(): void;
     kill(): void;
     watchCancel(signal: AbortSignal | undefined, onCancel: () => void): void;
     unwatchCancel(): void;

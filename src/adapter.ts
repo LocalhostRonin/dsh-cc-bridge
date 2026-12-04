@@ -407,11 +407,15 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
           session.expect(round.announced)
           round.clear()
           parked = true
+          session.watchParked()
           yield { type: 'usage', usage }
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
           return
         }
       }
+    } catch (error) {
+      if (session.holds(reading)) options.signal?.throwIfAborted()
+      throw error
     } finally {
       options.signal?.removeEventListener('abort', onAbort)
       if (session.holds(reading)) {
