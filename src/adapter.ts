@@ -86,13 +86,14 @@ const PROMPT_ELEMENTS = [
  * with whitespace around the slash or name. A longer name (`<users>`,
  * `<user_id>`) is somebody else's markup and does not match.
  */
-const PROMPT_TAG_OPENER = new RegExp(`<(?=\\s*/?\\s*(?:${PROMPT_ELEMENTS.join('|')})(?![\\w-]))`, 'gi')
+const PROMPT_TAG_OPENER = new RegExp(`<(?=\\s*(?:/\\s*)?(?:${PROMPT_ELEMENTS.join('|')})(?![\\w-]))`, 'gi')
 
 /**
  * Text written into the prompt. Only a `<` that would form one of the prompt's
  * own tags is changed, to `&lt;`, so no text can end its own element and pose as
  * the next turn or as instructions, while code, HTML and generics that the model
- * has to copy back byte for byte stay as written.
+ * has to copy back byte for byte stay as written, unless they name one of the
+ * prompt's own elements, as `Promise<User>` does.
  */
 const inText = (text: string): string => text.replace(PROMPT_TAG_OPENER, '&lt;')
 
@@ -102,14 +103,16 @@ const ATTRIBUTE_ESCAPES: Readonly<Record<string, string>> = { '&': '&amp;', '"':
 const inAttribute = (value: string): string => value.replace(/[&"<>]/g, char => ATTRIBUTE_ESCAPES[char] ?? char)
 
 /**
- * The model answers this prompt as one user message, so the closing note names
- * the entry to answer and stops it from imitating the tool entries, which
- * record tools already run and are not a way to run one.
+ * The model answers this prompt as one user message, so the closing note points
+ * it at the user's latest request, since dsh's own context entries can follow
+ * that request, and stops it from imitating the tool entries, which record tools
+ * already run and are not a way to run one.
  */
 const PROMPT_NOTE = [
   '<dsh_note>',
-  'Answer the last entry of the conversation as the assistant. tool_call and tool_result entries record '
-    + 'tools already run; to use a tool, call it through the tool interface instead of writing them.',
+  'Respond as the assistant to the user\'s latest request; entries that only add context, such as the time or '
+    + 'runtime details, are not requests. tool_call and tool_result entries record tools already run; '
+    + 'to use a tool, call it through the tool interface instead of writing them.',
   '</dsh_note>',
 ].join('\n')
 
@@ -119,7 +122,8 @@ const PROMPT_NOTE = [
  * words, its own past turns, and the tool calls and results apart. The latest
  * entry is always the last one inside `<conversation>`.
  *
- * Text carries no indentation, so nothing the user or a tool wrote is altered.
+ * Text carries no indentation. The only change to what the user or a tool wrote
+ * is the `&lt;` that `inText` puts in place of a `<` that would form a tag.
  * The prompt is a pure function of the messages: no timestamps, no generated ids.
  *
  * A NAMED LIMITATION, not an oversight. The CLI owns its own session history

@@ -1599,8 +1599,9 @@ test('each model reports the window it asks the CLI for, with and without longCo
  * as its whole conversation, so a change to one character of it is a change to
  * what the model is told, and should show up as a diff here.
  */
-const NOTE = '<dsh_note>\nAnswer the last entry of the conversation as the assistant. tool_call and tool_result '
-  + 'entries record tools already run; to use a tool, call it through the tool interface instead of writing them.\n'
+const NOTE = '<dsh_note>\nRespond as the assistant to the user\'s latest request; entries that only add context, such as '
+  + 'the time or runtime details, are not requests. tool_call and tool_result entries record tools already run; '
+  + 'to use a tool, call it through the tool interface instead of writing them.\n'
   + '</dsh_note>'
 
 const instructions = text => ({ role: 'system', content: text === '' ? [] : [{ type: 'text', text }] })
@@ -1708,6 +1709,37 @@ test('text that would open or close the prompt\'s own elements is written with &
 test('markup that is not the prompt\'s own is left exactly as written', async () => {
   const code = 'const a: Array<string> = []; if (a < b) {} <div class="x">&lt;user></div> <users> <user_id> <tool_calls>'
   assert.equal(await promptOf([ask(code)]), conversation(`<user>\n${code}\n</user>`))
+})
+
+/** A whitespace run as long as dsh-bash-local's default output cap. */
+const RUN = 64_000
+
+test('a long whitespace run after a "<" renders in linear time, byte for byte', async () => {
+  const shapes = {
+    spaces: `<${' '.repeat(RUN)}end`,
+    newlines: `<${'\n'.repeat(RUN)}end`,
+    'a run on each side of a slash': `<${' '.repeat(RUN)}/${' '.repeat(RUN)}end`,
+  }
+  for (const [shape, output] of Object.entries(shapes)) {
+    const messages = [ask('go'), said(calling('toolu_A', 'run', '{}')), answer('toolu_A', output)]
+    const started = performance.now()
+    const prompt = await promptOf(messages)
+    const elapsed = performance.now() - started
+    assert.ok(elapsed < 200, `${shape}: rendering took ${Math.round(elapsed)} ms`)
+    assert.equal(prompt, conversation(
+      '<user>\ngo\n</user>',
+      '<assistant>\n<tool_call id="toolu_A" name="run">{}</tool_call>\n</assistant>',
+      `<tool_result id="toolu_A" status="ok">\n${output}\n</tool_result>`,
+    ), shape)
+  }
+})
+
+test('whitespace around the slash or the name does not hide a closer, however long the run', async () => {
+  const gap = ' '.repeat(RUN)
+  const prompt = await promptOf([ask(`a </${gap}user> b <${gap}/user> c <${gap}/${gap}user${gap}> d`)])
+  assert.equal(prompt, conversation(
+    `<user>\na &lt;/${gap}user> b &lt;${gap}/user> c &lt;${gap}/${gap}user${gap}> d\n</user>`,
+  ))
 })
 
 test('an id, a tool name or a block type cannot break out of its attribute', async () => {
