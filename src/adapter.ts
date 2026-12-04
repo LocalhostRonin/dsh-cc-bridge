@@ -383,8 +383,8 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
             usage = {
               inputTokens: measured.inputTokens || (usage?.inputTokens ?? 0),
               outputTokens: measured.outputTokens || (usage?.outputTokens ?? 0),
-              cacheReadTokens: measured.cacheReadTokens || (usage?.cacheReadTokens ?? 0),
-              cacheWriteTokens: measured.cacheWriteTokens || (usage?.cacheWriteTokens ?? 0),
+              cacheReadTokens: measured.cacheReadTokens || usage?.cacheReadTokens,
+              cacheWriteTokens: measured.cacheWriteTokens || usage?.cacheWriteTokens,
             }
           }
           continue

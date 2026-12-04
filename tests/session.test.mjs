@@ -162,9 +162,8 @@ test('close answers a parked handler before it waits on the child, so a child th
   const parked = session.awaitResult('toolu_1')
 
   const closing = session.close()
-  // The interrupt is still unanswered, and a handler parked before close began must not wait on it.
   const answer = await within(parked)
-  assert.equal(answer.isError, true)
+  assert.equal(answer.isError, true, 'a handler parked before close began is answered while the interrupt is still unacknowledged')
 
   acknowledge()
   await within(closing)

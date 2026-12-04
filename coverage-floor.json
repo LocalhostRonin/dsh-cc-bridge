@@ -1,13 +1,13 @@
 {
   "overall": {
     "lines": { "covered": 875, "total": 875 },
-    "branches": { "covered": 432, "total": 435 },
+    "branches": { "covered": 430, "total": 433 },
     "functions": { "covered": 84, "total": 84 }
   },
   "files": {
     "src/adapter.ts": {
       "lines": { "covered": 420, "total": 420 },
-      "branches": { "covered": 221, "total": 224 },
+      "branches": { "covered": 219, "total": 222 },
       "functions": { "covered": 33, "total": 33 }
     },
     "src/billing.ts": {

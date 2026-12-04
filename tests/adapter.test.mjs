@@ -2265,8 +2265,8 @@ test('a turn that reports no usage reports zero, and a usage report that states 
   const outputOnly = await usageOf(fake => fake.push({ type: 'message_delta', usage: { output_tokens: 7 } }))
   assert.deepEqual(
     [outputOnly.inputTokens, outputOnly.outputTokens, outputOnly.cacheReadTokens, outputOnly.cacheWriteTokens],
-    [0, 7, 0, 0],
-    'a message_delta with no message_start before it',
+    [0, 7, undefined, undefined],
+    'a message_delta with no message_start before it leaves the cache counts absent: dsh treats a missing cache count as unknown, so 0 would claim an exact total with no prompt in it',
   )
 })
 
