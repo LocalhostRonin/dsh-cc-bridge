@@ -1,12 +1,14 @@
 /**
- * The comment rule, run through ESLint's Linter against source text.
+ * The comment rule, run through ESLint's Linter against source text, and the shipped config's reach.
  */
 
 import { test as nodeTest } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync, existsSync } from 'node:fs'
-import { join, resolve } from 'node:path'
-import { Linter } from 'eslint'
+import { readFileSync, existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, join, resolve } from 'node:path'
+import { ESLint, Linter } from 'eslint'
+import ts from 'typescript'
 import tseslint from 'typescript-eslint'
 import noUnlistedComments from '../lint/no-unlisted-comments.mjs'
 
@@ -24,6 +26,24 @@ const lint = (code, allowlist = [], filename = 'src/sample.ts') => new Linter({ 
 }], { filename }).filter(message => message.ruleId === 'local/no-unlisted-comments')
 
 const entry = (text, file = 'src/sample.ts') => ({ file, text, reason: 'exported API doc' })
+
+// The shipped config with type information switched off, so source text can be linted under a file name that does not exist.
+const shipped = new ESLint({ cwd: ROOT, overrideConfig: [{ files: ['src/**/*'], ...tseslint.configs.disableTypeChecked }] })
+const lintShipped = async (code, filePath) => (await shipped.lintText(code, { filePath }))[0].messages
+
+const compiledFromSrc = () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-bridge-tsc-'))
+  try {
+    mkdirSync(join(dir, 'src'))
+    for (const extension of ['ts', 'tsx', 'd.ts', 'mts', 'd.mts', 'cts', 'd.cts', 'js', 'mjs', 'cjs', 'jsx']) {
+      writeFileSync(join(dir, 'src', `probe-${extension.replace('.', '-')}.${extension}`), '')
+    }
+    const { config } = ts.readConfigFile(join(ROOT, 'tsconfig.json'), ts.sys.readFile)
+    return ts.parseJsonConfigFileContent(config, ts.sys, dir).fileNames.map(name => basename(name))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
 
 test('a comment that is not on the allowlist is an error, whatever its form', () => {
   const code = [
@@ -113,5 +133,60 @@ test('the shipped allowlist names existing files, each with a reason, and stays 
   for (const { file, reason } of shipped) {
     assert.ok(existsSync(join(ROOT, file)), `${file} is on the allowlist but does not exist`)
     assert.ok(reason.trim() !== '', `${file} has an entry with no reason`)
+  }
+})
+
+test('every file tsc compiles from src/ gets the comment rule, the timer ban and type-aware parsing', async () => {
+  const compiled = compiledFromSrc()
+  assert.ok(compiled.length > 0)
+  const eslint = new ESLint({ cwd: ROOT })
+  for (const name of compiled) {
+    const config = await eslint.calculateConfigForFile(join(ROOT, 'src', name))
+    assert.ok(config, `src/${name} is compiled by tsc but ESLint has no config for it`)
+    for (const rule of ['local/no-unlisted-comments', 'no-restricted-syntax', 'no-restricted-imports']) {
+      assert.equal(config.rules[rule]?.[0], 2, `${rule} is not an error on src/${name}`)
+    }
+    assert.equal(config.languageOptions.parserOptions.projectService, true, `src/${name} is not parsed with type information`)
+    assert.equal(config.linterOptions.noInlineConfig, true, `src/${name} may switch rules off inline`)
+  }
+})
+
+test('a comment and a setTimeout in src .ts, .tsx, .mts and .cts files are both errors', async () => {
+  const code = '// hidden note\nexport const defer = (): void => { setTimeout(() => {}, 1) }\n'
+  for (const extension of ['ts', 'tsx', 'mts', 'cts']) {
+    const found = await lintShipped(code, `src/probe.${extension}`)
+    assert.deepEqual(
+      found.map(message => [message.ruleId, message.line, message.severity]),
+      [['local/no-unlisted-comments', 1, 2], ['no-restricted-syntax', 2, 2]],
+      `.${extension}`,
+    )
+  }
+})
+
+test('the timers modules are banned however they are imported with a literal specifier', async () => {
+  const banned = [
+    ["import { scheduler } from 'node:timers/promises'\nexport const wait = scheduler\n", 'no-restricted-imports'],
+    ["import * as timers from 'timers'\nexport const wait = timers\n", 'no-restricted-imports'],
+    ["export * from 'node:timers/promises'\n", 'no-restricted-imports'],
+    ...[
+      "import('node:timers')",
+      "import('timers')",
+      'import("node:timers/promises")',
+      "import('timers/promises')",
+      'import(`node:timers/promises`)',
+      "import(('timers'))",
+    ].map(call => [`export const load = async (): Promise<unknown> => await ${call}\n`, 'no-restricted-syntax']),
+  ]
+  for (const file of ['src/probe.ts', 'src/session.ts']) {
+    for (const [code, ruleId] of banned) {
+      assert.deepEqual((await lintShipped(code, file)).map(message => message.ruleId), [ruleId], `${file}: ${code.trim()}`)
+    }
+  }
+})
+
+test('importing a module that is not a timers module is allowed', async () => {
+  for (const call of ["import('node:fs')", "import('./timers.js')", "import('node:timers-extra')"]) {
+    const code = `export const load = async (): Promise<unknown> => await ${call}\n`
+    assert.deepEqual(await lintShipped(code, 'src/probe.ts'), [], call)
   }
 })

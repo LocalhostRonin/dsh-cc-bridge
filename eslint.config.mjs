@@ -6,8 +6,13 @@ import noUnlistedComments from './lint/no-unlisted-comments.mjs'
 
 const timerMessage = 'Do not time or defer your way out of an ordering race: fix the ordering itself (await the thing, or hand it over explicitly). Bounded teardown goes through withTimeout in src/session.ts.'
 
+const timersModules = ['node:timers', 'timers', 'node:timers/promises', 'timers/promises']
+const timersModule = `/^(${timersModules.join('|').replaceAll('/', '\\/')})$/`
+
 // Matches the name wherever it appears, not only calls, so aliases (`const s = setImmediate`,
-// `globalThis['setTimeout']`) are caught; the timers modules are banned outright below.
+// `globalThis['setTimeout']`) are caught. The timers modules are caught by static import and re-export
+// (no-restricted-imports below) and by import() with a literal specifier (dynamicTimersImport); a
+// specifier assembled at run time, or process.getBuiltinModule, is not.
 const deferral = (names, outside = '') => {
   const name = `/^(${names.join('|')})$/`
   return {
@@ -16,12 +21,17 @@ const deferral = (names, outside = '') => {
   }
 }
 
+const dynamicTimersImport = {
+  selector: `ImportExpression > Literal.source[value=${timersModule}], ImportExpression > TemplateLiteral.source > TemplateElement[value.raw=${timersModule}]`,
+  message: timerMessage,
+}
+
 const deferralNames = ['setTimeout', 'setInterval', 'setImmediate', 'queueMicrotask', 'nextTick']
 
 export default defineConfig(
   { ignores: ['lib/**'] },
   {
-    files: ['src/**/*.ts'],
+    files: ['src/**/*.{ts,tsx,mts,cts}'],
     extends: [js.configs.recommended, tseslint.configs.strictTypeChecked],
     languageOptions: {
       parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname },
@@ -35,9 +45,10 @@ export default defineConfig(
       'no-restricted-syntax': [
         'error',
         deferral(deferralNames),
+        dynamicTimersImport,
       ],
       'no-restricted-imports': ['error', {
-        paths: ['node:timers', 'timers', 'node:timers/promises', 'timers/promises'].map(name => ({ name, message: timerMessage })),
+        paths: timersModules.map(name => ({ name, message: timerMessage })),
       }],
       '@typescript-eslint/switch-exhaustiveness-check': 'error',
       '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^_', caughtErrorsIgnorePattern: '^_' }],
@@ -59,6 +70,7 @@ export default defineConfig(
         'error',
         deferral(deferralNames.filter(name => name !== 'setTimeout')),
         deferral(['setTimeout'], ":not(VariableDeclarator[id.name='withTimeout'] *)"),
+        dynamicTimersImport,
       ],
     },
   },
