@@ -5,26 +5,30 @@
  *
  * Each run draws a list of steps, applies them to the real adapter and session
  * store with the SDK's query() replaced by a scripted child, and then checks
- * invariants that must hold however the steps interleave. A step names a move
- * by weight among those legal at that moment (a tool result needs a round to
- * answer, a dispatch needs an announced call), so runs spend their length on
- * real flows instead of skipped moves. A step is followed by a pause of 0 to 4
+ * invariants that must hold however the steps interleave. A step names a kind
+ * of move from a fixed weighted list. A kind with nothing to act on at that
+ * moment (a tool result needs a round to answer, a dispatch needs an announced
+ * call) is skipped, which keeps a shrunk list meaningful: dropping a step never
+ * leaves a later one invalid. A step is followed by a pause of 0 to 4
  * microtask turns or a full settle, so adjacent steps land inside each other's
  * awaits as well as between them. No timer is involved: the child says only
  * what a step makes it say, and a pause counts turns, so a seed replays exactly.
  * A child can also hold its interrupt open until a later step releases it, which
  * keeps a close in flight while the other sources go on.
  *
- * Calls on one key may overlap: the newest wins, and a call a newer one
- * superseded while it waited starts no query and ends STREAM_CLOSED.
+ * Calls on one key may overlap: the newest wins. A call a newer one superseded
+ * while it waited starts no query and ends STREAM_CLOSED. A resume that takes a
+ * child an earlier call still reads supersedes that call too: it ends
+ * STREAM_CLOSED, and its signal no longer ends the child.
  *
  *   npm test                                       FC_RUNS_DEFAULT runs on FC_SEED_DEFAULT
  *   FC_RUNS=60000 node --experimental-test-module-mocks --test tests/interleavings.test.mjs
  *   FC_SEED=<seed from the report> FC_RUNS=<tests run> node ...   replays a failure
  *
- * A failure is reported shrunk, with the legal moves its steps resolved to. The
- * test also fails when the generator stops reaching the flows the invariants
- * guard: a property that never meets a parked round or a held close proves nothing.
+ * A failure is reported shrunk, with the moves its steps resolved to (a skipped
+ * step leaves no line). The test also fails when the generator stops reaching
+ * the flows the invariants guard: a property that never meets a parked round or
+ * a held close proves nothing.
  */
 
 import { test, mock } from 'node:test'
@@ -34,7 +38,7 @@ import fc from 'fast-check'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import {
-  LlmError, ToolCallId, createAssistantMessage, createToolResultMessage,
+  LlmError, QUOTA_EXCEEDED_CODE, ToolCallId, createAssistantMessage, createToolResultMessage,
 } from '@deepseek-ai/dsh-llm'
 
 const FC_SEED_DEFAULT = 20261204
@@ -49,6 +53,7 @@ const SIGNAL_COUNT = 3
 const MODELS = { haiku: 'claude-haiku-4-5', opus: 'claude-opus-4-8', sonnet: 'claude-sonnet-4-6' }
 const MODEL_NAMES = Object.keys(MODELS)
 const HOLD_WINDOWS = { opus: 'seven_day_opus', sonnet: 'seven_day_sonnet', all: 'five_hour' }
+const HOLD_FAMILIES = { opus: 'opus', sonnet: 'sonnet', all: undefined }
 const ENDED = 'the harness ended this call'
 const STREAM_CLOSED = 'STREAM_CLOSED'
 const HOUR_MS = 3_600_000
@@ -282,6 +287,7 @@ class World {
     this.log(`step ${text}`)
     run()
     this.checkAlive()
+    this.checkHold()
     this.check()
   }
 
@@ -295,7 +301,9 @@ class World {
     this.signals[index].abort()
     const taken = before.find(query => !this.isLive(query) && query.holder.spec.signal !== index)
     if (taken !== undefined) {
-      throw this.violation(`aborting sig${index} ended query#${taken.number}, which ${taken.holder.tag} on sig${taken.holder.spec.signal} holds`)
+      const left = this.calls.find(call => call.supersededBy === taken.holder && call.spec.signal === index)
+      const cause = left === undefined ? '' : `, the signal of ${left.tag}, which ${taken.holder.tag} superseded by resuming it,`
+      throw this.violation(`aborting sig${index}${cause} ended query#${taken.number}, which ${taken.holder.tag} on sig${taken.holder.spec.signal} holds`)
     }
     const ended = before.filter(query => query.holder.spec.signal === index)
     if (ended.some(query => query.expected.size > 0)) this.abortedParked = true
@@ -320,10 +328,12 @@ class World {
     const serial = this.next()
     const tag = `call#${serial}`
     const history = this.historyOf(spec.key)
-    const held = this.adapter.hold
+    const held = this.adapter.hold !== undefined
     const call = {
       tag, serial, spec, chunks: [], error: undefined, settled: false, abandoned: false, toolCalls: [], expectResume: false,
-      refusable: held !== undefined && (held.family === undefined || MODELS[spec.model].includes(held.family)),
+      resumed: undefined, supersededBy: undefined, blockedOnChild: false,
+      refusable: held && this.covers(spec.model),
+      uncovered: held && !this.covers(spec.model),
       waitingAtEnding: false,
       parkedBefore: this.queries.some(query => query.stored && this.keyOf(query) === spec.key && this.isLive(query) && query.expected.size > 0),
       closingBefore: this.queries.some(query => query.stored && this.keyOf(query) === spec.key && !this.isLive(query) && this.alive(query)),
@@ -357,8 +367,20 @@ class World {
     const [query] = parked
     if (query === undefined || !answered.some(id => query.expected.has(id))) return
     for (const id of answered) query.expected.delete(id)
+    const reading = query.holder
+    if (this.reads(reading)) {
+      reading.supersededBy = call
+      reading.blockedOnChild = query.child.waiting.length > 0
+    }
+    this.log(`${call.tag} resumes query#${query.number}${reading.supersededBy === call ? `, superseding ${reading.tag}, which still reads it` : ''}`)
     query.holder = call
     call.expectResume = true
+    call.resumed = query
+  }
+
+  /** A call reads its child until it has finished its turn, ended, or been abandoned by the host. */
+  reads(call) {
+    return !call.settled && !call.abandoned && !call.chunks.some(chunk => chunk.type === 'finish')
   }
 
   async consume(call, options, history) {
@@ -388,9 +410,12 @@ class World {
       call.error = error
     }
     call.settled = true
-    const outcome = call.error !== undefined ? `threw ${typeof call.error.code === 'string' ? call.error.code : call.error.name}`
-      : call.abandoned ? 'abandoned' : `finished ${call.chunks.at(-1)?.reason?.kind}`
-    this.log(`${call.tag} ${outcome}`)
+    this.log(`${call.tag} ${this.outcomeOf(call)}`)
+  }
+
+  outcomeOf(call) {
+    if (call.error !== undefined) return `threw ${typeof call.error.code === 'string' ? call.error.code : call.error.name}`
+    return call.abandoned ? 'abandoned' : `finished ${call.chunks.at(-1)?.reason?.kind}`
   }
 
   text(query) {
@@ -462,9 +487,44 @@ class World {
     }
   }
 
+  /** Whether the hold the scenario's limit event sets covers a call on this model; the family comes from the scenario, never from the adapter. */
+  covers(model) {
+    const family = HOLD_FAMILIES[this.hold]
+    return family === undefined || MODELS[model].includes(family)
+  }
+
+  /** Once the adapter has recorded a hold, it is the family the scenario's limit event names. */
+  checkHold() {
+    const { hold } = this.adapter
+    if (hold !== undefined && hold.family !== HOLD_FAMILIES[this.hold]) {
+      this.flag(`the adapter holds ${hold.family ?? 'every family'} after a limit event for ${HOLD_FAMILIES[this.hold] ?? 'every family'}`)
+    }
+  }
+
+  /**
+   * A resume that took a child an earlier call still read has superseded that call. Once the world settles the
+   * earlier call has ended with STREAM_CLOSED (or its own signal's reason if that fired first): not still
+   * reading, and never a stop that reads as a finished turn. A call that was not waiting on the child, but
+   * already holding the messages that end its round, may finish that round with its tool calls.
+   */
+  checkSupersededResumes() {
+    for (const call of this.calls) {
+      const newer = call.supersededBy
+      if (newer === undefined || call.abandoned) continue
+      const where = `query#${newer.resumed.number}`
+      if (!call.settled) throw this.violation(`${call.tag} still reads ${where} after ${newer.tag} resumed it and superseded ${call.tag}`)
+      const { signal } = this.signals[call.spec.signal]
+      const closed = call.error?.code === STREAM_CLOSED || (signal.aborted && call.error === signal.reason)
+        || (!call.blockedOnChild && call.error === undefined && finishedWith(call, 'tool-calls'))
+      if (!closed) throw this.violation(`${call.tag} ${this.outcomeOf(call)} after ${newer.tag} resumed ${where} and superseded it, not ${STREAM_CLOSED}`)
+    }
+  }
+
   checkQuiescent() {
     this.checkAlive()
+    this.checkHold()
     this.check()
+    this.checkSupersededResumes()
     for (const query of this.reaping.splice(0)) {
       if (this.isLive(query)) throw this.violation(`query#${query.number} is still running after the signal of ${query.holder.tag} was aborted`)
     }
@@ -492,12 +552,16 @@ class World {
   }
 
   checkCalls() {
+    this.checkSupersededResumes()
     for (const call of this.calls) {
       const started = this.queries.filter(query => query.tag === call.tag)
       const closed = call.error?.code === STREAM_CLOSED
       if (started.length > 1) throw this.violation(`${call.tag} started ${started.length} queries`)
       if (call.refusable && started.length > 0) throw this.violation(`${call.tag} started a query while ${this.hold} was held`)
       if (started.some(query => query.spawnedAborted)) throw this.violation(`${call.tag} started a query after its signal was aborted`)
+      if (started.length === 0 && !call.expectResume && call.error?.code === QUOTA_EXCEEDED_CODE && !this.covers(call.spec.model)) {
+        throw this.violation(`${call.tag} on ${call.spec.model} was refused as over quota, but the hold covers ${HOLD_FAMILIES[this.hold]} only`)
+      }
       if (call.expectResume && started.length > 0) throw this.violation(`${call.tag} had results for the parked round and started a new query instead of resuming it`)
       if (closed && started.length === 0 && !call.expectResume && !this.superseded(call)) {
         throw this.violation(`${call.tag} ended ${STREAM_CLOSED} with no query, but no newer call or dispose took its key`)
@@ -609,6 +673,7 @@ class World {
       'a resume of a parked round': this.calls.some(call => call.expectResume),
       'a handler answered with its result': this.handlers.some(handler => handler.text?.startsWith('answer-')),
       'a call refused during a hold': this.calls.some(call => call.refusable),
+      'a call a hold did not cover, started during it': this.calls.some(call => call.uncovered && started(call)),
       'a new prompt after a parked round': this.calls.some(call => call.parkedBefore && call.fresh && call.spec.mode === 'tools'),
       'an abort that ended a parked child': this.abortedParked,
       'a call that arrived while the old child was closing': this.calls.some(call => call.claimed && call.closingBefore),
