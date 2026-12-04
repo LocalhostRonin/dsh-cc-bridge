@@ -188,6 +188,8 @@ const MALFORMED_COUNTS = {
   'a missing count': { covered: 90 },
   'sign-flipped counts': { covered: -90, total: -100 },
   'a negative count': { covered: 0, total: -1 },
+  'negative counts with covered below total': { covered: -100, total: -90 },
+  'equal negative counts': { covered: -1, total: -1 },
   'covered above total': { covered: 101, total: 100 },
   'a fraction': { covered: 90.5, total: 100 },
   'string counts': { covered: '90', total: '100' },
