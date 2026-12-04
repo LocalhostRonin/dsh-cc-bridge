@@ -2047,6 +2047,112 @@ test('dispose while a call waits on the session it displaced starts no query for
   assert.deepEqual(await within(Promise.all([first, second])), ['stop', 'STREAM_CLOSED'])
 })
 
+/**
+ * A parked two-call round resumed twice: by a call on `earlier` that delivers the first answer and stays open,
+ * then by a call on `newest` that delivers the second, while the child has said nothing since.
+ */
+const resumeTwice = async (adapter, earlier, newest) => {
+  const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'], { signal: newest.signal })
+  const handlerA = callTool(parked.client, 'alpha', 'toolu_A')
+  const handlerB = callTool(parked.client, 'alpha', 'toolu_B')
+  const resume = (signal, ...results) => adapter.stream(baseOptions({
+    tools: parked.tools, signal, messages: [...parked.history, ...results],
+  }))
+  const first = collect(resume(earlier.signal, answer('toolu_A', 'answer-A')))
+  assert.equal(await outcomeOf(handlerA), 'answer-A', 'the earlier resume delivered the first answer')
+  const second = collect(resume(newest.signal, answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')))
+  assert.equal(await outcomeOf(handlerB), 'answer-B', 'the newest resume delivered the second answer')
+  return { round: parked.round, first, second }
+}
+
+const textOf = chunks => chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text)
+
+test('a resume that arrives while an earlier resume still reads the child supersedes it: the earlier call ends STREAM_CLOSED at once', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const { round, first, second } = await resumeTwice(adapter, new AbortController(), new AbortController())
+
+  assert.equal(await settled(first), true, 'the superseded call is still reading the child')
+  assert.equal((await first).error?.code, 'STREAM_CLOSED')
+  assert.equal(calls.length, 1, 'neither resume started a query')
+
+  round.fake.pushText('done')
+  round.fake.end()
+  assert.deepEqual(textOf((await within(second)).chunks), ['done'], 'the newest call reads what the child says next')
+  await adapter.dispose()
+})
+
+test('Stop on a superseded resume leaves the child to the newest resume, which finishes its turn', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const earlier = new AbortController()
+  const newest = new AbortController()
+  const { round, first, second } = await resumeTwice(adapter, earlier, newest)
+
+  earlier.abort()
+  assert.deepEqual([round.fake.interrupted, round.aborted], [false, false], 'the superseded call ended the newest call\'s child')
+  round.fake.pushText('done')
+  round.fake.end()
+  const { chunks, error } = await within(second)
+  assert.equal(error, undefined)
+  assert.deepEqual(textOf(chunks), ['done'], 'the newest call was cut short')
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+  assert.equal((await within(first)).error?.code, 'STREAM_CLOSED')
+  assert.equal(abortListeners(earlier.signal), 0, 'the superseded call left nothing on its signal')
+  assert.equal(abortListeners(newest.signal), 0, 'the newest call left nothing on its signal')
+  assert.equal(calls.length, 1)
+})
+
+test('Stop on a resume in the very tick the next resume supersedes it leaves the child to the newest resume', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
+  const handlerA = callTool(parked.client, 'alpha', 'toolu_A')
+  const handlerB = callTool(parked.client, 'alpha', 'toolu_B')
+  const resume = (signal, ...results) => adapter.stream(baseOptions({
+    tools: parked.tools, signal, messages: [...parked.history, ...results],
+  }))
+  const earlier = new AbortController()
+  const first = collect(resume(earlier.signal, answer('toolu_A', 'answer-A')))
+  assert.equal(await outcomeOf(handlerA), 'answer-A')
+
+  const second = collect(resume(new AbortController().signal, answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')))
+  earlier.abort()
+  assert.deepEqual([parked.round.fake.interrupted, parked.round.aborted], [false, false], 'the superseded call ended the newest call\'s child')
+  assert.equal(await outcomeOf(handlerB), 'answer-B')
+
+  parked.round.fake.pushText('done')
+  parked.round.fake.end()
+  const { chunks, error } = await within(second)
+  assert.equal(error, undefined)
+  assert.deepEqual(textOf(chunks), ['done'])
+  assert.equal((await within(first)).error?.code, 'STREAM_CLOSED')
+})
+
+test('a superseded resume that the host abandons leaves the child to the newest resume', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
+  const handlerA = callTool(parked.client, 'alpha', 'toolu_A')
+  const handlerB = callTool(parked.client, 'alpha', 'toolu_B')
+  const resume = (...results) => adapter.stream(baseOptions({
+    tools: parked.tools, messages: [...parked.history, ...results],
+  }))
+  const earlier = resume(answer('toolu_A', 'answer-A'))[Symbol.asyncIterator]()
+  const heard = earlier.next()
+  parked.round.fake.push({ type: 'content_block_start', index: 0, content_block: { type: 'text' } })
+  await within(heard)
+  assert.equal(await outcomeOf(handlerA), 'answer-A')
+
+  const newest = collect(resume(answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')))
+  assert.equal(await outcomeOf(handlerB), 'answer-B')
+  await within(earlier.return())
+  assert.deepEqual([parked.round.fake.interrupted, parked.round.aborted], [false, false], 'abandoning the superseded call ended the newest call\'s child')
+
+  parked.round.fake.pushText('done')
+  parked.round.fake.end()
+  const { chunks, error } = await within(newest)
+  assert.equal(error, undefined)
+  assert.deepEqual(textOf(chunks), ['done'])
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+})
+
 /** Make the child answer its interrupt only when the returned function is called. */
 const holdInterrupt = fake => {
   let release

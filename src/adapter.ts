@@ -264,8 +264,8 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
   private async * consume(
     key: string, session: BridgeSession, options: GenerateOptions, store: boolean,
   ): AsyncIterable<StreamChunk> {
-    const iterator = session.iterator
-    if (iterator === undefined) throw closedStream()
+    const reading = session.startReading()
+    if (reading === undefined) throw closedStream()
 
     let usage: TokenUsage | undefined
     let index: number | undefined
@@ -275,13 +275,16 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     let sawToolCall = false
     let parked = false
     const announced: string[] = []
-    const onAbort = (): void => session.abort?.()
+    const onAbort = (): void => {
+      if (session.holds(reading)) session.abort?.()
+    }
     options.signal?.addEventListener('abort', onAbort, { once: true })
 
     try {
       while (true) {
         options.signal?.throwIfAborted()
-        const step = await iterator.next()
+        const step = await session.read(reading)
+        if (step === undefined || !session.accept(reading)) throw closedStream()
         if (step.done === true) break
         const message = step.value as Record<string, unknown>
 
@@ -405,10 +408,12 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
       }
     } finally {
       options.signal?.removeEventListener('abort', onAbort)
-      if (parked) {
-        session.watchCancel(options.signal, () => { void this.sessions.drop(key, session) })
-      } else {
-        await this.sessions.drop(key, session)
+      if (session.holds(reading)) {
+        if (parked) {
+          session.watchCancel(options.signal, () => { void this.sessions.drop(key, session) })
+        } else {
+          await this.sessions.drop(key, session)
+        }
       }
     }
 

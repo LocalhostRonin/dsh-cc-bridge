@@ -333,3 +333,97 @@ test('dropping a key nobody holds does nothing, and leaves the sessions that are
   assert.equal(store.get('held'), held)
   assert.deepEqual([child.interrupts, child.aborts], [0, 0])
 })
+
+/**
+ * A child that speaks when told to. Like the SDK's generator, a second `next()` made while the first is
+ * unanswered queues behind it, so every extra pull is a message somebody would not receive.
+ */
+const scriptedChild = () => {
+  const spoken = []
+  const pending = []
+  const child = {
+    nexts: 0,
+    iterator: {
+      next: () => {
+        child.nexts += 1
+        if (spoken.length > 0) return Promise.resolve({ done: false, value: spoken.shift() })
+        return new Promise(resolve => pending.push(resolve))
+      },
+    },
+    say: value => {
+      const resolve = pending.shift()
+      if (resolve === undefined) spoken.push(value)
+      else resolve({ done: false, value })
+    },
+  }
+  return child
+}
+
+const sessionOver = child => {
+  const session = new BridgeSession()
+  session.iterator = child.iterator
+  return session
+}
+
+test('a session with no child hands out no reading, and one whose child was closed under a reader still lets it hold', async () => {
+  assert.equal(new BridgeSession().startReading(), undefined)
+
+  const child = scriptedChild()
+  const session = sessionOver(child)
+  const reading = session.startReading()
+  await within(session.close())
+
+  assert.equal(session.holds(reading), true, 'a reader winds down on its own, as it did before readings')
+  assert.equal(session.startReading(), undefined, 'nobody new may start reading a closed session')
+})
+
+test('a new reading supersedes the old one at once: its pending read ends, and it reads nothing more', async () => {
+  const child = scriptedChild()
+  const session = sessionOver(child)
+  const older = session.startReading()
+  const pending = session.read(older)
+
+  const newest = session.startReading()
+
+  assert.equal(await within(pending), undefined, 'the superseded read has to end, not wait on the child')
+  assert.deepEqual([session.holds(older), session.holds(newest)], [false, true])
+  assert.equal(await within(session.read(older)), undefined, 'a superseded reader cannot pull again')
+  assert.equal(child.nexts, 1)
+})
+
+test('the message a superseded reader was waiting for goes to the newest reader, from the same pull', async () => {
+  const child = scriptedChild()
+  const session = sessionOver(child)
+  const older = session.startReading()
+  const pendingOlder = session.read(older)
+  const newest = session.startReading()
+  const pendingNewest = session.read(newest)
+
+  child.say('first')
+
+  assert.deepEqual(await within(pendingNewest), { done: false, value: 'first' })
+  assert.equal(await within(pendingOlder), undefined)
+  assert.equal(child.nexts, 1, 'a second pull would have queued behind the first and lost a message')
+  assert.equal(session.accept(newest), true)
+
+  const following = session.read(newest)
+  child.say('second')
+  assert.deepEqual(await within(following), { done: false, value: 'second' })
+  assert.equal(child.nexts, 2)
+})
+
+test('a reader superseded after its read resolved cannot accept the message, and it stays for the newest reader', async () => {
+  const child = scriptedChild()
+  const session = sessionOver(child)
+  const older = session.startReading()
+  const pending = session.read(older)
+  child.say('late')
+  assert.deepEqual(await within(pending), { done: false, value: 'late' })
+
+  const newest = session.startReading()
+
+  assert.equal(session.accept(older), false, 'the older reader may not take what the newest is owed')
+  assert.deepEqual(await within(session.read(newest)), { done: false, value: 'late' })
+  assert.equal(session.accept(newest), true)
+  assert.equal(child.nexts, 1)
+})

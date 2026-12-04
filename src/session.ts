@@ -27,8 +27,30 @@ const withTimeout = async (work: Promise<void>, ms: number): Promise<void> => {
   }
 }
 
+export class Reading {
+  readonly iterator: AsyncIterator<unknown>
+  private wake: (() => void) | undefined
+
+  constructor(iterator: AsyncIterator<unknown>) {
+    this.iterator = iterator
+  }
+
+  wait(pull: Promise<IteratorResult<unknown>>): Promise<IteratorResult<unknown> | undefined> {
+    return new Promise((resolve, reject) => {
+      this.wake = () => resolve(undefined)
+      void pull.then(resolve, reject)
+    })
+  }
+
+  supersede(): void {
+    this.wake?.()
+  }
+}
+
 export class BridgeSession {
   private state: State = { kind: 'open' }
+  private reading: Reading | undefined
+  private pull: Promise<IteratorResult<unknown>> | undefined
   private readonly waiting = new Map<string, Waiter>()
   private readonly delivered = new Map<string, McpResult>()
   readonly outstanding = new Set<string>()
@@ -65,6 +87,29 @@ export class BridgeSession {
     }
     this.waiting.delete(toolUseId)
     waiter(result)
+    return true
+  }
+
+  startReading(): Reading | undefined {
+    if (this.iterator === undefined) return undefined
+    this.reading?.supersede()
+    this.reading = new Reading(this.iterator)
+    return this.reading
+  }
+
+  holds(reading: Reading): boolean {
+    return this.reading === reading
+  }
+
+  async read(reading: Reading): Promise<IteratorResult<unknown> | undefined> {
+    if (!this.holds(reading)) return undefined
+    this.pull ??= reading.iterator.next()
+    return reading.wait(this.pull)
+  }
+
+  accept(reading: Reading): boolean {
+    if (!this.holds(reading)) return false
+    this.pull = undefined
     return true
   }
 

@@ -1,6 +1,15 @@
 import type { McpResult } from './tools.ts';
+export declare class Reading {
+    readonly iterator: AsyncIterator<unknown>;
+    private wake;
+    constructor(iterator: AsyncIterator<unknown>);
+    wait(pull: Promise<IteratorResult<unknown>>): Promise<IteratorResult<unknown> | undefined>;
+    supersede(): void;
+}
 export declare class BridgeSession {
     private state;
+    private reading;
+    private pull;
     private readonly waiting;
     private readonly delivered;
     readonly outstanding: Set<string>;
@@ -12,6 +21,10 @@ export declare class BridgeSession {
     expect(ids: Iterable<string>): void;
     awaitResult(toolUseId: string): Promise<McpResult>;
     deliver(toolUseId: string, result: McpResult): boolean;
+    startReading(): Reading | undefined;
+    holds(reading: Reading): boolean;
+    read(reading: Reading): Promise<IteratorResult<unknown> | undefined>;
+    accept(reading: Reading): boolean;
     get awaitingResults(): boolean;
     watchCancel(signal: AbortSignal | undefined, onCancel: () => void): void;
     unwatchCancel(): void;
