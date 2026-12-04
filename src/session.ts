@@ -161,7 +161,7 @@ export class BridgeSession {
     return !this.gone && this.awaitingResults
   }
 
-  watchParked(isHeartbeat: (message: unknown) => boolean): void {
+  watchParked(readerSkips: (message: unknown) => boolean): void {
     if (this.iterator === undefined) return
     const watch = this.iterator.next()
     this.pull = watch
@@ -169,7 +169,7 @@ export class BridgeSession {
     const exited = (): void => { if (this.watched === watch) this.gone = true }
     watch.then(step => {
       if (step.done === true) exited()
-      else if (this.watched === watch && isHeartbeat(step.value)) this.watchParked(isHeartbeat)
+      else if (this.watched === watch && readerSkips(step.value)) this.watchParked(readerSkips)
     }, exited)
   }
 

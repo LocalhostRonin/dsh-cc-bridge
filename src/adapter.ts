@@ -132,8 +132,39 @@ const usageFrom = (raw: Record<string, unknown> | undefined): TokenUsage => {
   }
 }
 
-const isHeartbeat = (message: unknown): boolean =>
-  typeof message === 'object' && message !== null && (message as Record<string, unknown>)['type'] === 'tool_progress'
+interface Refusal {
+  readonly error: LlmError
+  readonly hold?: { readonly refusal: string; readonly resetMs: number | undefined; readonly family: string | undefined }
+}
+
+type Verdict = { readonly kind: 'refuse'; readonly refusal: Refusal } | { readonly kind: 'ignore' } | { readonly kind: 'read' }
+
+const IGNORE: Verdict = { kind: 'ignore' }
+const READ: Verdict = { kind: 'read' }
+
+const refusalOf = (message: Record<string, unknown>, allowExtraUsage: boolean): Refusal | undefined => {
+  if (message['type'] === 'rate_limit_event') {
+    const info = message['rate_limit_info']
+    const resetMs = resetOf(info)
+    const verdict = decide(classifyRateLimit(info), allowExtraUsage, resetMs)
+    return verdict.stop
+      ? { error: new LlmError(verdict.message, verdict.code), hold: { refusal: verdict.refusal, resetMs, family: windowModelOf(info) } }
+      : undefined
+  }
+  if (isOutOfExtraUsage(message)) return { error: new LlmError(OUT_OF_EXTRA_USAGE_MESSAGE, QUOTA_EXCEEDED_CODE) }
+  const failure = errorResultOf(message)
+  return failure === undefined
+    ? undefined
+    : { error: new LlmError(failure.message, failure.code, failure.status === undefined ? undefined : { status: failure.status }) }
+}
+
+const judge = (message: unknown, allowExtraUsage: boolean): Verdict => {
+  if (typeof message !== 'object' || message === null) return READ
+  const record = message as Record<string, unknown>
+  const refusal = refusalOf(record, allowExtraUsage)
+  if (refusal !== undefined) return { kind: 'refuse', refusal }
+  return record['type'] === 'stream_event' ? READ : IGNORE
+}
 
 const closedStream = (): LlmError => new LlmError('the CLI query was already closed', 'STREAM_CLOSED')
 
@@ -330,23 +361,13 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         if (step.done === true) break
         const message = step.value as Record<string, unknown>
 
-        if (message['type'] === 'rate_limit_event') {
-          const info = message['rate_limit_info']
-          const resetMs = resetOf(info)
-          const verdict = decide(classifyRateLimit(info), this.config.allowExtraUsage === true, resetMs)
-          if (verdict.stop) {
-            this.holdUntil(verdict.refusal, resetMs, windowModelOf(info))
-            throw new LlmError(verdict.message, verdict.code)
-          }
-          continue
+        const verdict = judge(message, this.config.allowExtraUsage === true)
+        if (verdict.kind === 'refuse') {
+          const { error, hold } = verdict.refusal
+          if (hold !== undefined) this.holdUntil(hold.refusal, hold.resetMs, hold.family)
+          throw error
         }
-        if (isOutOfExtraUsage(message)) throw new LlmError(OUT_OF_EXTRA_USAGE_MESSAGE, QUOTA_EXCEEDED_CODE)
-        const failure = errorResultOf(message)
-        if (failure !== undefined) {
-          options.signal?.throwIfAborted()
-          throw new LlmError(failure.message, failure.code, failure.status === undefined ? undefined : { status: failure.status })
-        }
-        if (message['type'] !== 'stream_event') continue
+        if (verdict.kind === 'ignore') continue
         const event = message['event'] as Record<string, unknown> | undefined
         if (event === undefined) continue
 
@@ -447,7 +468,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
           session.expect(round.announced)
           round.clear()
           parked = true
-          session.watchParked(isHeartbeat)
+          session.watchParked(message => judge(message, this.config.allowExtraUsage === true).kind === 'ignore')
           yield { type: 'usage', usage }
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
           return

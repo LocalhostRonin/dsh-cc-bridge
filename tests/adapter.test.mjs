@@ -21,6 +21,7 @@ import {
 import {
   FakeQuery, HEARTBEAT, failedResult, messageDelta, messageStart, rateLimit, stoppedResult, textBlock, toolBlock,
 } from './support/fake-query.mjs'
+import { load } from './support/wire-contract.mjs'
 
 /**
  * Every test runs under a bound. node:test has none by default, and most awaits
@@ -1534,6 +1535,17 @@ test('a failed result that arrives after the host aborted surfaces as the abort,
   assert.equal(error?.name, 'AbortError', `${error?.name}: ${error?.message}`)
 })
 
+test('a failed result that arrives after the host aborted with its own reason ends the call with that reason', async () => {
+  const controller = new AbortController()
+  const { turn, round } = startTurn(new ClaudeBridgeAdapter({}), { signal: controller.signal })
+  await new Promise(resolve => setImmediate(resolve))
+  controller.abort(new Error('user stop'))
+  round.fake.pushMessage(failedResult('API Error: Request was aborted.', null))
+  round.fake.end()
+  const { error } = await within(turn)
+  assert.equal(error, controller.signal.reason, `${error?.name}: ${error?.message}`)
+})
+
 test('a host abort while the child generates ends the call with the signal\'s reason after the chunks it delivered, never a stop', async () => {
   for (const [shape, tools] of [['with tools', [TOOL('alpha')]], ['without tools', undefined]]) {
     calls.length = 0
@@ -2824,6 +2836,191 @@ test('a rate-limit stop the child sends among its heartbeats while parked is sti
     messages: [...parked.history, answer('toolu_A', 'answer-A')],
   }))))
   assert.equal(error?.code, QUOTA_EXCEEDED_CODE, 'the watch looked past the heartbeat and kept the stop for the reader')
+  assert.equal(calls.length, 1)
+  await adapter.dispose()
+})
+
+const recordedMessage = (type, subtype) => {
+  const found = load('tool').find(line => line.kind === 'sdk' && line.message.type === type && line.message.subtype === subtype)
+  assert.ok(found, `no recorded ${type}/${subtype ?? '-'} message`)
+  return found.message
+}
+
+/** What the recorded CLI sent, as it sent it: each is a message the reader skips, so the watch looks past it. */
+const QUIET_MESSAGES = {
+  'a rate-limit report that allows the request': recordedMessage('rate_limit_event'),
+  'a status message': recordedMessage('system', 'status'),
+  'an assistant message': recordedMessage('assistant'),
+  'a user message': recordedMessage('user'),
+  'a result that reports success': recordedMessage('result', 'success'),
+}
+
+for (const [what, message] of Object.entries(QUIET_MESSAGES)) {
+  for (const [way, end] of CHILD_ENDINGS) {
+    test(`a resume of a round whose child sent ${what} and then ${way} while it was parked starts a fresh query`, async () => {
+      const adapter = new ClaudeBridgeAdapter({})
+      const parked = await parkRound(adapter, ['toolu_A'])
+      parked.round.fake.pushMessage(message)
+      await letPass()
+      end(parked.round.fake)
+      await letPass()
+
+      const resumed = collect(adapter.stream(baseOptions({
+        tools: parked.tools,
+        messages: [...parked.history, answer('toolu_A', 'answer-A')],
+      })))
+      await queriesStarted(2)
+      assert.equal(calls.length, 2, 'the resume started no query')
+      assert.match(calls[1].prompt, /<tool_result id="toolu_A" status="ok">\nanswer-A\n<\/tool_result>/)
+      calls[1].fake.pushText('fresh')
+      calls[1].fake.end()
+      const { chunks, error } = await within(resumed)
+      assert.equal(error, undefined, error?.message)
+      assert.deepEqual(textOf(chunks), ['fresh'])
+      assert.equal(chunks.at(-1).reason.kind, 'stop')
+      await adapter.dispose()
+    })
+  }
+
+  test(`${what} that the child sends while a round is parked never reaches the host, and its child is still resumed`, async () => {
+    const adapter = new ClaudeBridgeAdapter({})
+    const parked = await parkRound(adapter, ['toolu_A'])
+    parked.round.fake.pushMessage(message)
+    await letPass()
+
+    const resumed = collect(adapter.stream(baseOptions({
+      tools: parked.tools,
+      messages: [...parked.history, answer('toolu_A', 'answer-A')],
+    })))
+    await letPass()
+    parked.round.fake.pushMessage(message)
+    parked.round.fake.pushText('done')
+    parked.round.fake.end()
+    const { chunks, error } = await within(resumed)
+    assert.equal(error, undefined, error?.message)
+    assert.deepEqual(chunks.map(chunk => chunk.type), ['block-start', 'text-delta', 'block-end', 'usage', 'finish'])
+    assert.deepEqual(textOf(chunks), ['done'])
+    assert.equal(calls.length, 1)
+    await adapter.dispose()
+  })
+}
+
+test('a rate-limit report that stops the request is the resume\'s to report when the child exits behind it, and no query starts', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+  parked.round.fake.pushMessage(rateLimit(STOPPING_REPORTS(nowSeconds() + HOUR).exhausted))
+  await letPass()
+  parked.round.fake.end()
+  await letPass()
+
+  const { error } = await within(collect(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [...parked.history, answer('toolu_A', 'answer-A')],
+  }))))
+  assert.equal(error?.code, QUOTA_EXCEEDED_CODE)
+  assert.equal(calls.length, 1, 'the stop was not read past, and no query was started to hide it')
+  await adapter.dispose()
+})
+
+test('a failed result the child sends while a round is parked is the resume\'s to report when the child exits behind it', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+  parked.round.fake.pushMessage(failedResult('the API failed', 500))
+  await letPass()
+  parked.round.fake.end()
+  await letPass()
+
+  const { error } = await within(collect(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [...parked.history, answer('toolu_A', 'answer-A')],
+  }))))
+  assert.match(error?.message ?? '', /the API failed/)
+  assert.equal(calls.length, 1)
+  await adapter.dispose()
+})
+
+test('an out-of-extra-usage result the child sends while a round is parked is the resume\'s to report when the child exits behind it', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+  parked.round.fake.pushMessage(failedResult(OUT_OF_EXTRA_USAGE))
+  await letPass()
+  parked.round.fake.end()
+  await letPass()
+
+  const { error } = await within(collect(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [...parked.history, answer('toolu_A', 'answer-A')],
+  }))))
+  assert.equal(error?.message, OUT_OF_EXTRA_USAGE_MESSAGE)
+  assert.equal(calls.length, 1)
+  await adapter.dispose()
+})
+
+for (const allowExtraUsage of [false, true]) {
+  test(`a rate-limit report that bills Extra Usage is ${allowExtraUsage ? 'read past' : 'kept for the reader'} while a round is parked when the config ${allowExtraUsage ? 'allows' : 'does not allow'} Extra Usage`, async () => {
+    const adapter = new ClaudeBridgeAdapter({ allowExtraUsage })
+    const parked = await parkRound(adapter, ['toolu_A'])
+    parked.round.fake.pushMessage(rateLimit(STOPPING_REPORTS(nowSeconds() + HOUR).billed))
+    await letPass()
+    parked.round.fake.end()
+    await letPass()
+
+    const resumed = collect(adapter.stream(baseOptions({
+      tools: parked.tools,
+      messages: [...parked.history, answer('toolu_A', 'answer-A')],
+    })))
+    if (allowExtraUsage) {
+      await queriesStarted(2)
+      assert.equal(calls.length, 2, 'the report allows the request, so the watch found the exit behind it')
+      calls[1].fake.pushText('fresh')
+      calls[1].fake.end()
+      const { error } = await within(resumed)
+      assert.equal(error, undefined, error?.message)
+    } else {
+      const { error } = await within(resumed)
+      assert.equal(error?.code, QUOTA_EXCEEDED_CODE)
+      assert.equal(calls.length, 1, 'the report stops the request, so the reader reports it')
+    }
+    await adapter.dispose()
+  })
+}
+
+test('text the child sends behind a quiet message while a round is parked reaches the resume once, though the child exits after it', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+  parked.round.fake.pushMessage(QUIET_MESSAGES['a status message'])
+  await letPass()
+  parked.round.fake.pushText('early')
+  parked.round.fake.pushMessage(QUIET_MESSAGES['a status message'])
+  parked.round.fake.end()
+  await letPass()
+
+  const { chunks, error } = await within(collect(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [...parked.history, answer('toolu_A', 'answer-A')],
+  }))))
+  assert.equal(error, undefined, error?.message)
+  assert.deepEqual(textOf(chunks), ['early'])
+  assert.equal(calls.length, 1, 'a child that spoke is resumed, not replaced')
+  await adapter.dispose()
+})
+
+test('a value that is no message at all, sent while a round is parked, is left for the resume\'s reader', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+  parked.round.fake.pushMessage('stray')
+  await letPass()
+
+  const resumed = collect(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [...parked.history, answer('toolu_A', 'answer-A')],
+  })))
+  await letPass()
+  parked.round.fake.pushText('done')
+  parked.round.fake.end()
+  const { chunks, error } = await within(resumed)
+  assert.equal(error, undefined, error?.message)
+  assert.deepEqual(textOf(chunks), ['done'])
   assert.equal(calls.length, 1)
   await adapter.dispose()
 })

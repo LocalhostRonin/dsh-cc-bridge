@@ -48,7 +48,7 @@ export declare class BridgeSession {
     accept(reading: Reading): boolean;
     get awaitingResults(): boolean;
     get resumable(): boolean;
-    watchParked(isHeartbeat: (message: unknown) => boolean): void;
+    watchParked(readerSkips: (message: unknown) => boolean): void;
     kill(): void;
     watchCancel(signal: AbortSignal | undefined, onCancel: () => void): void;
     unwatchCancel(): void;
