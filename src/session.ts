@@ -98,7 +98,7 @@ export class BridgeSession {
   iterator: AsyncIterator<unknown> | undefined
   interrupt: (() => Promise<void>) | undefined
   abort: (() => void) | undefined
-  toolNames: ((sdkName: string) => string) | undefined
+  toolNames: (sdkName: string) => string = sdkName => sdkName
 
   expect(ids: Iterable<string>): void {
     for (const id of ids) this.expected.add(id)

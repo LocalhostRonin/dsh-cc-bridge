@@ -3255,6 +3255,50 @@ test('a tool name is the SDK name without the harness-tools prefix; a name that 
   await adapter.dispose()
 })
 
+const GOOD_NAME = 'mcp__harness-tools__alpha'
+
+/** One row per way a tool_use block can arrive without a usable id or name: the block, the field it lacks, and whether a good call came before it. */
+const MALFORMED_TOOL_USES = [
+  ['an id that is missing', { name: GOOD_NAME }, 'id', false],
+  ['an id that is empty', { id: '', name: GOOD_NAME }, 'id', false],
+  ['an id that is a number', { id: 42, name: GOOD_NAME }, 'id', false],
+  ['a name that is missing', { id: 'toolu_B' }, 'name', false],
+  ['a name that is empty', { id: 'toolu_B', name: '' }, 'name', false],
+  ['a name that is null', { id: 'toolu_B', name: null }, 'name', false],
+  ['an id that is missing after a well-formed call', { name: GOOD_NAME }, 'id', true],
+]
+
+for (const [name, block, field, afterGoodCall] of MALFORMED_TOOL_USES) {
+  test(`a tool_use block with ${name} fails the turn as INVALID_TOOL_USE, parks nothing and starts no call`, async () => {
+    const adapter = new ClaudeBridgeAdapter({})
+    const failed = await runTurn(adapter, fake => {
+      if (afterGoodCall) fake.pushToolBlocks([{ id: 'toolu_A', name: 'alpha' }])
+      fake.push({ type: 'content_block_start', index: afterGoodCall ? 1 : 0, content_block: { type: 'tool_use', ...block } })
+      fake.push({ type: 'content_block_stop', index: afterGoodCall ? 1 : 0 })
+      fake.push({ type: 'message_stop' })
+    }, { tools: [TOOL('alpha')] })
+
+    assertFailed(failed, 'INVALID_TOOL_USE', new RegExp(`without a usable ${field},`))
+    assert.ok(!RETRYABLE.includes('INVALID_TOOL_USE'), 'a malformed tool_use is retried by default')
+    assert.equal(
+      failed.chunks.filter(chunk => chunk.type === 'block-start').length, afterGoodCall ? 1 : 0,
+      'only the well-formed call was announced',
+    )
+    assert.deepEqual(
+      failed.chunks.filter(chunk => chunk.type === 'block-end').map(chunk => chunk.block.id),
+      afterGoodCall ? ['toolu_A'] : [],
+      'the malformed block produced no call',
+    )
+
+    assertFinished(
+      await runTurn(adapter, fake => fake.pushText('back again'), { tools: [TOOL('alpha')] }),
+      'back again',
+    )
+    assert.equal(calls.length, 2, 'the next turn started its own query: nothing was left parked')
+    await adapter.dispose()
+  })
+}
+
 test('a turn that reports no usage reports zero, and a usage report that states some counts keeps what it was not told', async () => {
   const usageOf = async say => (await runTurn(new ClaudeBridgeAdapter({}), say)).chunks.find(chunk => chunk.type === 'usage').usage
 

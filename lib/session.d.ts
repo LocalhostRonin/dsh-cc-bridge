@@ -38,7 +38,7 @@ export declare class BridgeSession {
     iterator: AsyncIterator<unknown> | undefined;
     interrupt: (() => Promise<void>) | undefined;
     abort: (() => void) | undefined;
-    toolNames: ((sdkName: string) => string) | undefined;
+    toolNames: (sdkName: string) => string;
     expect(ids: Iterable<string>): void;
     awaitResult(toolUseId: string): Promise<McpResult>;
     deliver(toolUseId: string, result: McpResult): boolean;

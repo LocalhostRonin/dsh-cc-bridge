@@ -53,6 +53,10 @@ test('a handler that parks before its result is resolved by delivery', async () 
   assert.deepEqual(await within(parked), RESULT('late'))
 })
 
+test('a session with no tool server names a tool as the CLI reported it', () => {
+  assert.equal(new BridgeSession().toolNames('mcp__harness-tools__alpha'), 'mcp__harness-tools__alpha')
+})
+
 test('awaitingResults is true from the announcement alone', () => {
   const session = new BridgeSession()
   assert.equal(session.awaitingResults, false)

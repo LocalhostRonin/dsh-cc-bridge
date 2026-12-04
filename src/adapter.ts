@@ -113,6 +113,15 @@ const isHeartbeat = (message: unknown): boolean =>
 
 const closedStream = (): LlmError => new LlmError('the CLI query was already closed', 'STREAM_CLOSED')
 
+const toolUseField = (block: Record<string, unknown>, field: 'id' | 'name'): string => {
+  const value = block[field]
+  if (typeof value === 'string' && value !== '') return value
+  throw new LlmError(
+    `Claude Code streamed a tool_use block without a usable ${field}, so its call cannot be paired with a result.`,
+    'INVALID_TOOL_USE',
+  )
+}
+
 const needsFreshQuery = (message: RequestMessage): boolean =>
   message.role !== 'tool' && message.role !== 'developer'
 
@@ -226,7 +235,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     const server = tools.length === 0
       ? undefined
       : createToolServer(tools, toolUseId => session.awaitResult(toolUseId))
-    session.toolNames = server?.dshName
+    if (server !== undefined) session.toolNames = server.dshName
 
     const longContext = this.config.longContext === true
     const effort = options.reasoningEffort === undefined ? undefined : EFFORT[options.reasoningEffort]
@@ -320,8 +329,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
           if (block?.['type'] === 'tool_use') {
             round.sawToolCall = true
             if (!store) { round.index = undefined; continue }
-            const reported = String(block['name'] ?? '')
-            const call = { id: String(block['id'] ?? ''), name: session.toolNames?.(reported) ?? reported }
+            const call = { id: toolUseField(block, 'id'), name: session.toolNames(toolUseField(block, 'name')) }
             round.kind = 'tool-call'
             round.call = call
             round.announced.push(call.id)

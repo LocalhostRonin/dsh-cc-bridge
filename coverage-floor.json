@@ -1,13 +1,13 @@
 {
   "overall": {
     "lines": { "uncovered": 0 },
-    "branches": { "uncovered": 3 },
+    "branches": { "uncovered": 0 },
     "functions": { "uncovered": 0 }
   },
   "files": {
     "src/adapter.ts": {
       "lines": { "uncovered": 0 },
-      "branches": { "uncovered": 3 },
+      "branches": { "uncovered": 0 },
       "functions": { "uncovered": 0 }
     },
     "src/billing.ts": {
