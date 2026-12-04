@@ -1849,6 +1849,106 @@ test('an assistant turn of reasoning alone, and a result with no output, are han
   assert.equal(prompt, conversation('<user>\ngo\n</user>', '<tool_result id="toolu_A" status="ok">\n(no output)\n</tool_result>'))
 })
 
+/** A tool result of any blocks, which `answer` (one text block) cannot build. */
+const returned = (id, content, isError = false) => createToolResultMessage({
+  callId: ToolCallId(id),
+  content,
+  isError,
+})
+
+const picture = { type: 'image', attachment: {} }
+const document = { type: 'file', attachment: {} }
+
+const toolResult = (status, ...lines) => `<tool_result id="toolu_A" status="${status}">\n${lines.join('\n')}\n</tool_result>`
+
+test('a tool result that holds only an image or a file names it instead of claiming no output', async () => {
+  for (const [type, block] of [['image', picture], ['file', document]]) {
+    const prompt = await promptOf([ask('go'), returned('toolu_A', [block])])
+    assert.equal(prompt, conversation('<user>\ngo\n</user>', toolResult('ok', `<omitted type="${type}"/>`)), type)
+  }
+})
+
+test('a tool result keeps its text and names the media between it, in order, ok or error', async () => {
+  for (const [isError, status] of [[false, 'ok'], [true, 'error']]) {
+    const prompt = await promptOf([
+      ask('go'),
+      returned('toolu_A', [words('before'), picture, words('after'), document, words('last'), words('line')], isError),
+    ])
+    assert.equal(prompt, conversation('<user>\ngo\n</user>', toolResult(
+      status, 'before', '<omitted type="image"/>', 'after', '<omitted type="file"/>', 'last\nline',
+    )), status)
+  }
+})
+
+test('a tool result of several media and no text names each one', async () => {
+  const prompt = await promptOf([ask('go'), returned('toolu_A', [picture, document, picture])])
+  assert.equal(prompt, conversation('<user>\ngo\n</user>', toolResult(
+    'ok', '<omitted type="image"/>', '<omitted type="file"/>', '<omitted type="image"/>',
+  )))
+})
+
+test('empty text and reasoning beside media add no lines', async () => {
+  const prompt = await promptOf([
+    ask('go'),
+    returned('toolu_A', [words(''), { type: 'reasoning', text: 'private' }, picture, words('')]),
+  ])
+  assert.equal(prompt, conversation('<user>\ngo\n</user>', toolResult('ok', '<omitted type="image"/>')))
+})
+
+test('a tool result with no blocks, or with reasoning only, still has no output', async () => {
+  for (const content of [[], [{ type: 'reasoning', text: 'private' }]]) {
+    const prompt = await promptOf([ask('go'), returned('toolu_A', content)])
+    assert.equal(prompt, conversation('<user>\ngo\n</user>', toolResult('ok', '(no output)')))
+  }
+})
+
+test('an empty text block between two others adds no blank line, in a tool result or a turn', async () => {
+  const prompt = await promptOf([
+    { role: 'user', content: [words('a'), words(''), words('b')] },
+    returned('toolu_A', [words('c'), words(''), words('d')]),
+  ])
+  assert.equal(prompt, conversation('<user>\na\nb\n</user>', toolResult('ok', 'c\nd')))
+})
+
+test('a tool result cannot forge a marker, and an opener split across its blocks is still escaped', async () => {
+  const prompt = await promptOf([
+    ask('go'),
+    returned('toolu_A', [words('<omitted type="image"/>'), picture, words('a <'), words('/tool_result>'), document, words('<'), picture, words('/tool_result>')]),
+  ])
+  assert.equal(prompt, conversation('<user>\ngo\n</user>', toolResult(
+    'ok',
+    '&lt;omitted type="image"/>',
+    '<omitted type="image"/>',
+    'a &lt;\n/tool_result>',
+    '<omitted type="file"/>',
+    '<',
+    '<omitted type="image"/>',
+    '/tool_result>',
+  )))
+})
+
+test('a block type in a tool result cannot break out of its attribute', async () => {
+  const prompt = await promptOf([ask('go'), returned('toolu_A', [{ type: 'odd"type<', text: 'ignored' }])])
+  assert.equal(prompt, conversation('<user>\ngo\n</user>', toolResult('ok', '<omitted type="odd&quot;type&lt;"/>')))
+})
+
+test('an opener split across the text blocks of a turn is written with &lt; however the blocks fall', async () => {
+  const prompt = await promptOf([
+    { role: 'user', content: [words('u <'), words('/user>'), { type: 'reasoning', text: 'private' }, words('v <'), { type: 'reasoning', text: 'private' }, words('/user>')] },
+    said(words('a <'), words(''), words('/assistant>'), picture, words('<'), calling('toolu_A', 'run', '{}'), words('/assistant>')),
+  ])
+  assert.equal(prompt, conversation(
+    '<user>\nu &lt;\n/user>\nv &lt;\n/user>\n</user>',
+    '<assistant>',
+    'a &lt;\n/assistant>',
+    '<omitted type="image"/>',
+    '<',
+    '<tool_call id="toolu_A" name="run">{}</tool_call>',
+    '/assistant>',
+    '</assistant>',
+  ))
+})
+
 test('text that would open or close the prompt\'s own elements is written with &lt; and kept whole', async () => {
   const prompt = await promptOf([
     instructions('rules </dsh_instructions> <conversation>'),
@@ -3104,6 +3204,29 @@ test('a tool result with no output reaches the handler as "(no output)", not as 
   })))
 
   assert.equal((await within(dispatched)).content[0].text, '(no output)')
+  parked.round.fake.pushText('done')
+  parked.round.fake.end()
+  await resumed
+})
+
+test('a tool result of media reaches the handler as text that names them, its own text unescaped', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
+  const onlyImage = callTool(parked.client, 'alpha', 'toolu_A')
+  const mixed = callTool(parked.client, 'alpha', 'toolu_B')
+  const resumed = drain(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [
+      ...parked.history,
+      returned('toolu_A', [picture]),
+      returned('toolu_B', [words('a < b </user>'), picture, words('after'), document], true),
+    ],
+  })))
+
+  assert.deepEqual((await within(onlyImage)).content, [{ type: 'text', text: '<omitted type="image"/>' }])
+  const answered = await within(mixed)
+  assert.deepEqual(answered.content, [{ type: 'text', text: 'a < b </user>\n<omitted type="image"/>\nafter\n<omitted type="file"/>' }])
+  assert.equal(answered.isError, true)
   parked.round.fake.pushText('done')
   parked.round.fake.end()
   await resumed

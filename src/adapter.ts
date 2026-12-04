@@ -50,6 +50,37 @@ const ATTRIBUTE_ESCAPES: Readonly<Record<string, string>> = { '&': '&amp;', '"':
 
 const inAttribute = (value: string): string => value.replace(/[&"<>]/g, char => ATTRIBUTE_ESCAPES[char])
 
+const omittedMarker = (block: ContentBlock): string => `<omitted type="${inAttribute(block.type)}"/>`
+
+const linesOf = (
+  content: readonly ContentBlock[],
+  escape: (text: string) => string,
+  other: (block: ContentBlock) => string,
+): string[] => {
+  const lines: string[] = []
+  let run: string[] = []
+  const endRun = (): void => {
+    if (run.length > 0) lines.push(escape(run.join('\n')))
+    run = []
+  }
+  for (const block of content) {
+    if (block.type === 'text') {
+      if (block.text !== '') run.push(block.text)
+      continue
+    }
+    if (block.type === 'reasoning') continue
+    endRun()
+    lines.push(other(block))
+  }
+  endRun()
+  return lines
+}
+
+const asWritten = (text: string): string => text
+
+const toolOutputOf = (content: readonly ContentBlock[], escape: (text: string) => string): string =>
+  linesOf(content, escape, omittedMarker).join('\n') || '(no output)'
+
 const PROMPT_NOTE = [
   '<dsh_note>',
   'Respond as the assistant to the user\'s latest request; entries that only add context, such as the time or '
@@ -70,20 +101,13 @@ const promptFrom = (messages: readonly RequestMessage[]): string => {
     }
     if (message.role === 'tool') {
       const status = message.isError === true ? 'error' : 'ok'
-      const output = inText(textOf(message.content) || '(no output)')
+      const output = toolOutputOf(message.content, inText)
       entries.push(`<tool_result id="${inAttribute(String(message.toolCallId))}" status="${status}">\n${output}\n</tool_result>`)
       continue
     }
-    const lines: string[] = []
-    for (const block of message.content) {
-      if (block.type === 'text') { lines.push(inText(block.text)); continue }
-      if (block.type === 'tool-call') {
-        lines.push(`<tool_call id="${inAttribute(String(block.id))}" name="${inAttribute(block.name)}">${inText(block.arguments)}</tool_call>`)
-        continue
-      }
-      if (block.type !== 'reasoning') lines.push(`<omitted type="${inAttribute(block.type)}"/>`)
-    }
-    const body = lines.filter(line => line.length > 0).join('\n')
+    const body = linesOf(message.content, inText, block => block.type === 'tool-call'
+      ? `<tool_call id="${inAttribute(String(block.id))}" name="${inAttribute(block.name)}">${inText(block.arguments)}</tool_call>`
+      : omittedMarker(block)).join('\n')
     if (!body) continue
     const element = message.role === 'assistant' ? 'assistant' : 'user'
     entries.push(`<${element}>\n${body}\n</${element}>`)
@@ -142,7 +166,7 @@ const resultsFor = (
     const id = String(message.toolCallId)
     if (!wanted.has(id) || found.has(id)) continue
     found.set(id, {
-      content: [{ type: 'text', text: textOf(message.content) || '(no output)' }],
+      content: [{ type: 'text', text: toolOutputOf(message.content, asWritten) }],
       ...(message.isError === true ? { isError: true } : {}),
     })
   }
