@@ -7,7 +7,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { LlmError, QUOTA_EXCEEDED_CODE, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
-import { errorResultOf } from '../lib/failure.js'
+import { errorResultOf } from '../src/failure.ts'
 
 const RETRYABLE = resolveRetryPolicy(undefined, 'test').retryableCodes
 

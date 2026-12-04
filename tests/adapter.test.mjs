@@ -101,8 +101,8 @@ mock.module('@anthropic-ai/claude-agent-sdk', {
   },
 })
 
-const { ClaudeBridgeAdapter } = await import('../lib/adapter.js')
-const { OUT_OF_EXTRA_USAGE_MESSAGE } = await import('../lib/billing.js')
+const { ClaudeBridgeAdapter } = await import('../src/adapter.ts')
+const { OUT_OF_EXTRA_USAGE_MESSAGE } = await import('../src/billing.ts')
 
 const TOOL = name => ({
   name,
@@ -1610,7 +1610,7 @@ test('a failed result that arrives after the host aborted surfaces as the abort,
 })
 
 test('the model info the adapter resolves advertises every effort the CLI map accepts, for a known id and an unknown one', async () => {
-  const { EFFORT } = await import('../lib/models.js')
+  const { EFFORT } = await import('../src/models.ts')
   const adapter = new ClaudeBridgeAdapter({})
   for (const id of ['claude-haiku-4-5', 'claude-not-in-the-catalogue']) {
     const resolved = await adapter.resolveModel('claude-bridge', id)
@@ -1625,7 +1625,7 @@ test('the model info the adapter resolves advertises every effort the CLI map ac
 })
 
 test('each model reports the window it asks the CLI for, with and without longContext', async () => {
-  const { MODELS } = await import('../lib/models.js')
+  const { MODELS } = await import('../src/models.ts')
   const reported = {}
   for (const longContext of [false, true]) {
     const adapter = new ClaudeBridgeAdapter({ longContext })

@@ -13,7 +13,6 @@ import { LlmAdapter } from '@deepseek-ai/dsh-llm';
 import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm';
 import type { BridgeConfig } from './config.ts';
 export declare class ClaudeBridgeAdapter extends LlmAdapter {
-    private readonly config;
     private readonly sessions;
     /**
      * The stop that new requests are refused under until the plan resets. Held per
@@ -24,6 +23,7 @@ export declare class ClaudeBridgeAdapter extends LlmAdapter {
      * family is refused; undefined refuses every model.
      */
     private hold;
+    private readonly config;
     constructor(config: BridgeConfig);
     /** Drop every parked CLI child. Called when the plugin is disposed. */
     dispose(): Promise<void>;

@@ -8,7 +8,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { QUOTA_EXCEEDED_CODE, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
-import * as billing from '../lib/billing.js'
+import * as billing from '../src/billing.ts'
 
 const { classifyRateLimit, decide, formatReset, isOutOfExtraUsage, resetOf } = billing
 

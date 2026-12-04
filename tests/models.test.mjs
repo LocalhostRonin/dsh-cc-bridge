@@ -4,7 +4,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { MODELS, cliModelId, contextWindowFor } from '../lib/models.js'
+import { MODELS, cliModelId, contextWindowFor } from '../src/models.ts'
 
 test('the current Claude models are listed', () => {
   const ids = MODELS.map(entry => entry.id)
@@ -52,7 +52,7 @@ test('a model the catalogue does not know keeps its bare id and 200K', () => {
 })
 
 test('every effort the CLI map accepts is advertised, so the harness lets it through', async () => {
-  const { EFFORT, REASONING } = await import('../lib/models.js')
+  const { EFFORT, REASONING } = await import('../src/models.ts')
   assert.deepEqual(REASONING.efforts.map(effort => effort.id), Object.keys(EFFORT))
   assert.ok(REASONING.efforts.some(effort => effort.id === 'high'))
   assert.equal(REASONING.defaultEffort, undefined, 'a default would change callers that name no effort')

@@ -9,7 +9,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { BridgeSession, SessionStore } from '../lib/session.js'
+import { BridgeSession, SessionStore } from '../src/session.ts'
 
 const RESULT = text => ({ content: [{ type: 'text', text }] })
 

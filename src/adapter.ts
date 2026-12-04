@@ -246,7 +246,12 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
    */
   private hold: { readonly until: number; readonly refusal: string; readonly family: string | undefined } | undefined
 
-  constructor(private readonly config: BridgeConfig) { super() }
+  private readonly config: BridgeConfig
+
+  constructor(config: BridgeConfig) {
+    super()
+    this.config = config
+  }
 
   /** Drop every parked CLI child. Called when the plugin is disposed. */
   async dispose(): Promise<void> {
