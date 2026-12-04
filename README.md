@@ -89,7 +89,10 @@ npm run coverage:ratchet -- <rev>   # fail if coverage-floor.json allows more un
 node --experimental-test-module-mocks --test tests/interleavings.test.mjs                  # the interleaving property alone: 5000 runs, fixed seed
 FC_RUNS=60000 node --experimental-test-module-mocks --test tests/interleavings.test.mjs    # a long local run (about 90 s); FC_SEED picks another seed
 FC_SEED=<seed> FC_RUNS=<runs> node --experimental-test-module-mocks --test tests/interleavings.test.mjs   # replay the seed and run count a failure printed
+BRIDGE_LIVE_SMOKE=1 npm run smoke:live   # opt-in: one real tool round on your Claude login, up to three haiku requests
 ```
+
+`npm run smoke:live` is the one check that runs the real adapter against the bundled CLI and your own Claude login. It is outside `npm test` and CI and refuses to run unless `BRIDGE_LIVE_SMOKE=1` is set. It makes up to three `claude-haiku-5-5` requests in a temporary working directory: a toolless turn, then a turn that is offered an `echo` tool, calls it, is handed a random token back through the parked round, and must answer with it. It prints a PASS/FAIL table (the SDK matches the pin, the CLI is the version the SDK bundles, one query for the tool round, no CLI child left, no billing stop) and exits 0 when all pass, 1 on a failure and 2 when it refuses. The CLI keeps its own session transcript for the temporary directory under your Claude config dir; the script prints the path and leaves it.
 
 The suite covers the orderings the two sides can arrive in, which is where every real defect here has been. The adapter tests replace the CLI but not its tool calls: a genuine MCP client drives the server the adapter builds, through the same handler and the same tool-use id pairing the CLI uses.
 

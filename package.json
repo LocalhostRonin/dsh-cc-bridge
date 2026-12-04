@@ -65,7 +65,8 @@
     "test": "node --experimental-test-module-mocks --test tests/*.test.mjs",
     "coverage": "node scripts/coverage.mjs",
     "coverage:raise": "node scripts/coverage.mjs --raise",
-    "coverage:ratchet": "node scripts/coverage.mjs --ratchet"
+    "coverage:ratchet": "node scripts/coverage.mjs --ratchet",
+    "smoke:live": "node --experimental-test-module-mocks scripts/live-smoke.mjs"
   },
   "repository": {
     "type": "git",
