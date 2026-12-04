@@ -39,11 +39,13 @@ export type BillingVerdict = {
  * The CLI bundled with SDK 0.2.141 reports a request Extra Usage pays for as an
  * `allowed` window whose `rateLimitType` claims `overage`, with `isUsingOverage`
  * false; a request the plan serves claims the window it used (`five_hour`). So
- * the claim is what shows the bill there. `overageInUse` is read although the
- * SDK's declared type has no such field: pi-claude-bridge logs it, and a newer
- * binary may send it. A flag counts only as a literal `true`, so a stringly one
- * is not evidence of a charge. A plain `allowed` report with Extra Usage merely
- * switched on is `plan`: users who only have it enabled are not blocked.
+ * the claim is what shows the bill there. SDK 0.3.336 declares `overageInUse`,
+ * which its CLI sets from the server's `overage-in-use` header; it is read too.
+ * A flag counts only as a literal `true`, so a stringly one is not evidence of
+ * a charge. A plain `allowed` report with Extra Usage merely switched on is
+ * `plan`: users who only have it enabled are not blocked. The claim
+ * `seven_day_overage_included` names an allowance the plan includes, not the
+ * Extra Usage pool, so it classifies like the other plan windows.
  */
 export declare const classifyRateLimit: (info: unknown) => BillingState;
 /**
@@ -57,9 +59,11 @@ export declare const classifyRateLimit: (info: unknown) => BillingState;
 export declare const resetOf: (info: unknown) => number | undefined;
 /**
  * The model family a rate-limit window belongs to, when it belongs to one: the
- * SDK names the weekly windows per model. Every other window is account-wide.
+ * SDK names the weekly windows per model, and the CLI labels the included
+ * `seven_day_overage_included` allowance "Fable limit". Every other window is
+ * account-wide.
  */
-export declare const windowModelOf: (info: unknown) => "opus" | "sonnet" | undefined;
+export declare const windowModelOf: (info: unknown) => "opus" | "sonnet" | "fable" | undefined;
 /** A moment as the user's local time, to the minute. */
 export declare const formatReset: (resetMs: number) => string;
 /**

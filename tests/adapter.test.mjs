@@ -1320,6 +1320,33 @@ test('a Sonnet weekly limit does not refuse an Opus call', async () => {
   assertFinished(await runTurn(adapter, fake => fake.pushText('opus served'), { model: 'claude-opus-4-5' }), 'opus served')
 })
 
+test('a Fable allowance used up with Extra Usage off refuses Fable calls, and does not refuse an Opus call', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  assertStopped(await runTurn(adapter, fake => {
+    fake.pushMessage(rateLimit(MODEL_WEEKLY('seven_day_overage_included', nowSeconds() + 5 * DAY)))
+  }, { model: 'claude-fable-5-2' }))
+
+  assertFinished(await runTurn(adapter, fake => fake.pushText('opus served'), { model: 'claude-opus-5-5' }), 'opus served')
+  assert.equal(calls.length, 2, 'the Opus call started its own query')
+
+  for (const model of ['claude-fable-5-2', 'claude-fable-5']) {
+    const refused = await refusal(adapter, { model })
+    assert.equal(refused.error?.code, QUOTA_EXCEEDED_CODE, `${model} was not refused: ${JSON.stringify(refused.error ?? refused)}`)
+  }
+  assert.equal(calls.length, 2, 'the Fable refusals started no query')
+})
+
+test('a request served inside the Fable allowance is a plan request, and the turn goes on', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  assertFinished(await runTurn(adapter, fake => {
+    fake.pushMessage(rateLimit({
+      status: 'allowed', rateLimitType: 'seven_day_overage_included', overageStatus: 'rejected',
+      overageDisabledReason: 'org_level_disabled', isUsingOverage: false, resetsAt: nowSeconds() + 5 * DAY,
+    }))
+    fake.pushText('fable served')
+  }, { model: 'claude-fable-5-2' }), 'fable served')
+})
+
 test('an account-wide weekly limit refuses every model', async () => {
   const adapter = new ClaudeBridgeAdapter({})
   assertStopped(await runTurn(adapter, fake => {

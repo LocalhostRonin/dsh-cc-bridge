@@ -19,12 +19,36 @@ const OVERAGE_RESET = 1_800_500_000
 const SHAPE_RESET = 1_796_342_267
 
 /**
+ * The rows CLI 2.1.336 (SDK 0.3.336) adds. Its `rateLimitType` is the response's
+ * representative claim passed through, and it labels `seven_day_overage_included`
+ * "Fable limit" beside the 5-hour, weekly, Opus and Sonnet windows: an allowance
+ * the plan includes, whose exhaustion is the `model_requires_usage_credits`
+ * refusal. Extra Usage pays only when the CLI says so (`overageInUse` from the
+ * `overage-in-use` header, `isUsingOverage` for a rejected window with overage
+ * allowed, an `overage` claim), never because of this claim alone. Shapes are
+ * built from the CLI's field set, not captured live.
+ */
+const ALLOWANCE = 'seven_day_overage_included'
+const ALLOWANCE_CLASSIFICATIONS = [
+  ['2.1.336, a request served inside the included allowance', { status: 'allowed', resetsAt: SHAPE_RESET, rateLimitType: ALLOWANCE, overageStatus: 'rejected', overageDisabledReason: 'org_level_disabled', isUsingOverage: false, unifiedRateLimitFallbackAvailable: false }, 'plan'],
+  ['2.1.336, inside the included allowance with Extra Usage switched on', { status: 'allowed', resetsAt: SHAPE_RESET, rateLimitType: ALLOWANCE, overageStatus: 'allowed', isUsingOverage: false }, 'plan'],
+  ['2.1.336, a warning on the included allowance', { status: 'allowed_warning', resetsAt: SHAPE_RESET, rateLimitType: ALLOWANCE, utilization: 0.85, surpassedThreshold: 0.75, isUsingOverage: false }, 'warn'],
+  ['2.1.336, the server says overage is in use beside the allowance claim', { status: 'allowed', resetsAt: SHAPE_RESET, rateLimitType: ALLOWANCE, overageInUse: true, isUsingOverage: false }, 'billed'],
+  ['2.1.336, allowance used up, overage allowed, so it is served from Extra Usage', { status: 'rejected', resetsAt: SHAPE_RESET, rateLimitType: ALLOWANCE, overageStatus: 'allowed', isUsingOverage: true }, 'billed'],
+  ['2.1.336, allowance used up, overage allowed, flag not set', { status: 'rejected', resetsAt: SHAPE_RESET, rateLimitType: ALLOWANCE, overageStatus: 'allowed', isUsingOverage: false }, 'would-bill'],
+  ['2.1.336, allowance used up, Extra Usage disabled by the org', { status: 'rejected', resetsAt: SHAPE_RESET, rateLimitType: ALLOWANCE, overageStatus: 'rejected', overageDisabledReason: 'org_level_disabled', isUsingOverage: false }, 'exhausted'],
+  ['2.1.336, the model_requires_usage_credits refusal record: allowance claim, no overage status', { status: 'rejected', resetsAt: SHAPE_RESET, rateLimitType: ALLOWANCE, isUsingOverage: false, overageDisabledReason: 'out_of_credits', unifiedRateLimitFallbackAvailable: false }, 'exhausted'],
+  ['2.1.336, the per-window readings it adds change nothing', { status: 'allowed', resetsAt: SHAPE_RESET, rateLimitType: 'five_hour', unifiedWindows: { five_hour: { utilization: 0.2, resetsAt: SHAPE_RESET }, seven_day_overage_included: { utilization: 0.4, resetsAt: SHAPE_RESET } }, overageEnabled: true, isUsingOverage: false }, 'plan'],
+]
+
+/**
  * Each row is a rate-limit report as the SDK delivers it. `overageInUse` is not
- * in the SDK's declared type, and the CLI bundled with SDK 0.2.141 never emits
- * it. What that CLI does send for a request Extra Usage pays for is an allowed
- * window that claims `rateLimitType: 'overage'` with `isUsingOverage` false, and
- * a free request claims the window it used (`five_hour`), so the claim is what
- * tells them apart. The rows named for the CLI are its objects verbatim.
+ * in the type SDK 0.2.141 declares, and the CLI bundled with it never emits it
+ * (SDK 0.3.336 declares and sends it). What the 2.1.141 CLI does send for a
+ * request Extra Usage pays for is an allowed window that claims
+ * `rateLimitType: 'overage'` with `isUsingOverage` false, and a free request
+ * claims the window it used (`five_hour`), so the claim is what tells them
+ * apart. The rows named for the CLI are its objects verbatim.
  */
 const CLASSIFICATIONS = [
   ['a plain allowed window', { status: 'allowed' }, 'plan'],
@@ -52,6 +76,7 @@ const CLASSIFICATIONS = [
   ['the CLI, rejected weekly window and overage disabled by the org', { status: 'rejected', resetsAt: SHAPE_RESET, unifiedRateLimitFallbackAvailable: false, rateLimitType: 'seven_day', overageStatus: 'rejected', overageDisabledReason: 'org_level_disabled', isUsingOverage: false }, 'exhausted'],
   ['the CLI, five-hour warning', { status: 'allowed_warning', resetsAt: SHAPE_RESET, rateLimitType: 'five_hour', utilization: 0.92, unifiedRateLimitFallbackAvailable: false, isUsingOverage: false, surpassedThreshold: 0.9 }, 'warn'],
   ['the CLI, overage warning', { status: 'allowed_warning', resetsAt: SHAPE_RESET, rateLimitType: 'overage', utilization: 0.8, unifiedRateLimitFallbackAvailable: false, isUsingOverage: false, surpassedThreshold: 0.75 }, 'warn'],
+  ...ALLOWANCE_CLASSIFICATIONS,
 ]
 
 for (const [name, info, expected] of CLASSIFICATIONS) {
@@ -90,6 +115,7 @@ test('resetOf: with Extra Usage rejected both pools are out, so the earlier rese
 test('windowModelOf: a weekly window for one model names its family, every other window is account-wide', () => {
   assert.equal(billing.windowModelOf({ rateLimitType: 'seven_day_opus' }), 'opus')
   assert.equal(billing.windowModelOf({ rateLimitType: 'seven_day_sonnet' }), 'sonnet')
+  assert.equal(billing.windowModelOf({ rateLimitType: 'seven_day_overage_included' }), 'fable', 'CLI 2.1.336 labels this window "Fable limit"')
   for (const info of [{ rateLimitType: 'seven_day' }, { rateLimitType: 'five_hour' }, { rateLimitType: 'overage' }, { rateLimitType: 'seven_day_other' }, { rateLimitType: 7 }, {}, undefined, null, 'seven_day_opus']) {
     assert.equal(billing.windowModelOf(info), undefined, `scoped ${JSON.stringify(info)} to a model`)
   }

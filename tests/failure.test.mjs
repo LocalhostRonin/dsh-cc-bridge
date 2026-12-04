@@ -50,6 +50,10 @@ const CLASSES = [
   ['a credit balance too low under an auth status', failedResult('Credit balance is too low', 401), QUOTA_EXCEEDED_CODE, 401],
   ['a usage limit reached', failedResult('Claude AI usage limit reached|1796342267', 429), QUOTA_EXCEEDED_CODE, 429],
   ['a credit balance too low', failedResult('Credit balance is too low', 402), QUOTA_EXCEEDED_CODE, 402],
+  // CLI 2.1.336 words a usage-credit refusal its own way. These are the strings it builds for a model that runs on usage credits, so a repeat cannot help.
+  ['a model that requires usage credits (2.1.336 only)', failedResult('Fable 5 requires usage credits. Run /usage-credits to continue or switch models with /model.', 429), QUOTA_EXCEEDED_CODE, 429],
+  ['out of usage credits (2.1.336 only)', failedResult("You're out of usage credits. /model to switch models.", 429), QUOTA_EXCEEDED_CODE, 429],
+  ['an org out of usage credits (2.1.336 only)', failedResult('Your org is out of usage · add funds to continue', 429), QUOTA_EXCEEDED_CODE, 429],
   ['out of extra usage inside an error subtype, off the billing path', stoppedResult('error_during_execution', ["You're out of extra usage · resets 3pm"]), QUOTA_EXCEEDED_CODE, undefined],
   ['out of extra usage under a retryable status', failedResult("API Error: 429 You're out of extra usage. Add more at claude.ai/settings/usage", 429), QUOTA_EXCEEDED_CODE, 429],
   ['a prompt that is too long', failedResult('Prompt is too long', 400, { terminal_reason: 'prompt_too_long' }), 'CONTEXT_WINDOW_EXCEEDED', 400],
