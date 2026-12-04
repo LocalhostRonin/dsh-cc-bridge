@@ -16,7 +16,7 @@ import type {
   ContentBlock, GenerateOptions, LlmModelInfo, LlmProviderInfo,
   LlmResolvedModelInfo, RequestMessage, StreamChunk, TokenUsage,
 } from '@deepseek-ai/dsh-llm'
-import { MODELS, EFFORT, cliModelId, contextWindowFor } from './models.ts'
+import { MODELS, EFFORT, REASONING, cliModelId, contextWindowFor } from './models.ts'
 import { createToolServer } from './tools.ts'
 import type { McpResult } from './tools.ts'
 import { BridgeSession, SessionStore } from './session.ts'
@@ -213,6 +213,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
       id: model,
       name: known?.name ?? model,
       context: { contextWindow: contextWindowFor(model, this.config.longContext === true) },
+      reasoning: REASONING,
     })
   }
 

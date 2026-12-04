@@ -9,6 +9,8 @@
  * @module dsh-claude-bridge/models
  */
 
+import type { LlmModelReasoningInfo, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+
 /** What the harness offers, newest first. Mirrors what the CLI itself accepts. */
 export const MODELS = [
   { id: 'claude-fable-5-2', name: 'Claude Fable 5.2', contextWindow: 200_000, longContext: true },
@@ -49,7 +51,7 @@ export function contextWindowFor(model: string, longContext: boolean): number {
   return longContext && known.longContext ? LONG_CONTEXT_WINDOW : known.contextWindow
 }
 
-/** Harness reasoning effort to the CLI's own vocabulary. */
+/** Harness reasoning effort to the CLI's own vocabulary, least to greatest. */
 export const EFFORT: Record<string, string> = {
   minimal: 'low',
   low: 'low',
@@ -57,4 +59,23 @@ export const EFFORT: Record<string, string> = {
   high: 'high',
   xhigh: 'max',
   max: 'max',
+}
+
+/**
+ * The efforts every model advertises, derived from {@link EFFORT} so the list
+ * the harness validates against and the map the CLI is given cannot drift.
+ *
+ * ADVERTISING IS NOT OPTIONAL. The harness checks a requested effort against
+ * the exact model's `reasoning` metadata before any provider I/O, and a model
+ * that advertises none rejects every effort with UNSUPPORTED_REASONING_EFFORT.
+ * Without this the EFFORT map above was unreachable.
+ *
+ * No `defaultEffort`: its absence keeps the CLI's own default for callers that
+ * name no effort, which is how this route has behaved so far.
+ */
+export const REASONING: LlmModelReasoningInfo = {
+  efforts: Object.entries(EFFORT).map(([id, cli]) => ({
+    id: id as ReasoningEffortId,
+    name: id === cli ? id : `${id} (CLI ${cli})`,
+  })),
 }

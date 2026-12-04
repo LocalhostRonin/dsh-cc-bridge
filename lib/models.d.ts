@@ -8,6 +8,7 @@
  *
  * @module dsh-claude-bridge/models
  */
+import type { LlmModelReasoningInfo } from '@deepseek-ai/dsh-llm';
 /** What the harness offers, newest first. Mirrors what the CLI itself accepts. */
 export declare const MODELS: readonly [{
     readonly id: "claude-fable-5-2";
@@ -81,6 +82,19 @@ export type ModelId = (typeof MODELS)[number]['id'];
 export declare function cliModelId(model: string, longContext: boolean): string;
 /** The window to report, which widens with the same opt-in that widens the request. */
 export declare function contextWindowFor(model: string, longContext: boolean): number;
-/** Harness reasoning effort to the CLI's own vocabulary. */
+/** Harness reasoning effort to the CLI's own vocabulary, least to greatest. */
 export declare const EFFORT: Record<string, string>;
+/**
+ * The efforts every model advertises, derived from {@link EFFORT} so the list
+ * the harness validates against and the map the CLI is given cannot drift.
+ *
+ * ADVERTISING IS NOT OPTIONAL. The harness checks a requested effort against
+ * the exact model's `reasoning` metadata before any provider I/O, and a model
+ * that advertises none rejects every effort with UNSUPPORTED_REASONING_EFFORT.
+ * Without this the EFFORT map above was unreachable.
+ *
+ * No `defaultEffort`: its absence keeps the CLI's own default for callers that
+ * name no effort, which is how this route has behaved so far.
+ */
+export declare const REASONING: LlmModelReasoningInfo;
 //# sourceMappingURL=models.d.ts.map

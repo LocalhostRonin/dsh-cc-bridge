@@ -26,3 +26,10 @@ test('the reported window widens with the same opt-in', () => {
 test('a model without long context keeps its bare id', () => {
   assert.equal(cliModelId('claude-haiku-4-5', true), 'claude-haiku-4-5')
 })
+
+test('every effort the CLI map accepts is advertised, so the harness lets it through', async () => {
+  const { EFFORT, REASONING } = await import('../lib/models.js')
+  assert.deepEqual(REASONING.efforts.map(effort => effort.id), Object.keys(EFFORT))
+  assert.ok(REASONING.efforts.some(effort => effort.id === 'high'))
+  assert.equal(REASONING.defaultEffort, undefined, 'a default would change callers that name no effort')
+})
