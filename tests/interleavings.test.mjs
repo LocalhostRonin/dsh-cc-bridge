@@ -92,7 +92,6 @@ const HOLD_FAMILIES = { opus: 'opus', sonnet: 'sonnet', all: undefined }
 const ENDED = 'the harness ended this call'
 const STREAM_CLOSED = 'STREAM_CLOSED'
 const HOUR_MS = 3_600_000
-const SETTLE_TURNS = 6
 const RELEASE_ROUNDS = 8
 const CRASH = new Error('the child crashed')
 
@@ -177,8 +176,8 @@ const TOOL = name => ({
   parameters: { type: 'object', properties: {}, additionalProperties: false },
 })
 
-const immediate = () => new Promise(resolve => setImmediate(resolve))
-const settle = async () => { for (let turn = 0; turn < SETTLE_TURNS; turn += 1) await immediate() }
+/** One macrotask turn drains every microtask chain; no timer runs in the world, so a second turn finds nothing left to do. */
+const settle = () => new Promise(resolve => setImmediate(resolve))
 const turns = async count => { for (let turn = 0; turn < count; turn += 1) await Promise.resolve() }
 
 /** A step's `stop` of 9 or more makes the host stop reading after 1 or 2 chunks, or once it has read a round's usage chunk. */
