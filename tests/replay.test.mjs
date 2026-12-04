@@ -9,20 +9,25 @@
  *
  * A recording only proves the wire shape of the SDK and CLI it was made with, so tests also hold the
  * recordings to the versions package.json pins, and to the fields the adapter reads: a re-record after an
- * SDK upgrade that renamed or retyped one fails there instead of quietly becoming the new baseline.
+ * SDK upgrade that renamed or retyped one fails there instead of quietly becoming the new baseline. The
+ * recordings are also scanned for anything that names the account or the machine, with the patterns of the
+ * sanitizer that makes them.
  *
  * Run with: node --experimental-test-module-mocks --test tests/replay.test.mjs
  */
 
 import { test as nodeTest, mock } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync, readdirSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { ToolCallId, createAssistantMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm'
 
 const ROOT = join(import.meta.dirname, '..')
+const SANITIZER = join(ROOT, 'scripts', 'sanitize-sdk-stream.mjs')
 const FIXTURES = join(import.meta.dirname, 'fixtures', 'sdk-stream')
 const TEST_TIMEOUT_MS = 3000
 const test = (name, body) => nodeTest(name, { timeout: TEST_TIMEOUT_MS }, body)
@@ -248,9 +253,22 @@ const FIELDS_READ = [
   { read: 'isError of a failed tool result', source: 'mcp-result', carries: line => line.result.isError !== undefined, path: ['result', 'isError'], kind: 'boolean' },
 ]
 
-test('every field the adapter reads is in the recordings with the type it expects', () => {
-  const lines = readdirSync(FIXTURES).filter(file => file.endsWith('.jsonl')).sort()
-    .flatMap(file => load(file.replace(/\.jsonl$/, '')).map(line => ({ file, line })))
+/** Wire fields src/ reads that no recording carries yet. A recording that gains one must move it into FIELDS_READ. */
+const UNRECORDED = [
+  { read: 'errors of a result', source: 'sdk', carries: message => message.type === 'result', path: ['errors'] },
+  { read: 'overageInUse of the rate limit report', source: 'sdk', carries: message => message.type === 'rate_limit_event', path: ['rate_limit_info', 'overageInUse'] },
+  { read: 'overageResetsAt of the rate limit report', source: 'sdk', carries: message => message.type === 'rate_limit_event', path: ['rate_limit_info', 'overageResetsAt'] },
+]
+
+const recordedLines = () => readdirSync(FIXTURES).filter(file => file.endsWith('.jsonl')).sort()
+  .flatMap(file => load(file.replace(/\.jsonl$/, '')).map(line => ({ file, line })))
+
+test('every field the adapter reads is in the recordings with the type it expects, bar the ones listed as unrecorded', () => {
+  const lines = recordedLines()
+  for (const { read, source, carries, path } of UNRECORDED) {
+    const carried = lines.filter(({ line }) => line.kind === source && carries(line.message) && valueAt(line.message, path) !== undefined)
+    assert.deepEqual(carried.map(({ file }) => file), [], `a recording now carries the ${read}: move it from UNRECORDED to FIELDS_READ`)
+  }
   for (const { read, source, carries, path, kind } of FIELDS_READ) {
     const found = lines
       .filter(({ line }) => line.kind === source)
@@ -261,5 +279,42 @@ test('every field the adapter reads is in the recordings with the type it expect
     for (const { file, value } of found) {
       assert.equal(kindOf(value), kind, `${file}: the ${read} has type ${kindOf(value)}, the adapter expects ${kind}`)
     }
+  }
+})
+
+test('no recording holds anything the sanitizer treats as a leak', async () => {
+  const { leakPatterns } = await import('../scripts/sanitize-sdk-stream.mjs')
+  const patterns = leakPatterns(homedir())
+  assert.ok(patterns.length > 0)
+  for (const file of readdirSync(FIXTURES).filter(name => name.endsWith('.jsonl'))) {
+    const body = readFileSync(join(FIXTURES, file), 'utf8')
+    for (const [what, pattern] of patterns) assert.ok(!pattern.test(body), `${file} holds ${what}`)
+  }
+})
+
+test('the sanitizer writes nothing and exits 1 when any scenario leaks, and names it without echoing it', () => {
+  const scratch = join(ROOT, 'node_modules', '.sanitizer-test')
+  mkdirSync(scratch, { recursive: true })
+  const dir = mkdtempSync(join(scratch, 'run-'))
+  const cli = JSON.parse(readFileSync(join(ROOT, 'node_modules/@anthropic-ai/claude-agent-sdk/package.json'), 'utf8')).claudeCodeVersion
+  const recording = text => `${JSON.stringify({ kind: 'sdk', at: 0, message: { type: 'system', subtype: 'init', claude_code_version: cli, note: text } })}\n`
+  const sanitize = (raw, out) => spawnSync(process.execPath, [SANITIZER, raw, out, ROOT], { encoding: 'utf8' })
+  try {
+    const raw = join(dir, 'raw')
+    mkdirSync(raw)
+    writeFileSync(join(raw, 'a-clean.raw.jsonl'), recording('nothing to see'))
+
+    const clean = sanitize(raw, join(dir, 'clean-out'))
+    assert.equal(clean.status, 0, clean.stderr)
+    assert.ok(existsSync(join(dir, 'clean-out', 'a-clean.jsonl')))
+
+    writeFileSync(join(raw, 'b-leak.raw.jsonl'), recording('write to someone@example.org'))
+    const leaky = sanitize(raw, join(dir, 'leaky-out'))
+    assert.equal(leaky.status, 1)
+    assert.ok(!existsSync(join(dir, 'leaky-out')), 'not even the clean scenario was written')
+    assert.match(leaky.stderr, /b-leak: output still holds an email address/)
+    assert.ok(!leaky.stderr.includes('someone@example.org'), 'the matched text is not printed')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })

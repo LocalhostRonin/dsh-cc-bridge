@@ -7,7 +7,9 @@
  * directory. Identifiers become numbered placeholders, one number per distinct value, so two messages that
  * shared an id still share one. Token counts and costs stay.
  *
- * It then scans its own output and exits non-zero if anything that looks like a leak survived.
+ * It scans every output for anything that looks like a leak before it writes any: on a hit it writes nothing,
+ * names the pattern and the scenario (never the matched text) and exits 1. tests/replay.test.mjs runs the same
+ * patterns over the committed fixtures.
  *
  * Run: node scripts/sanitize-sdk-stream.mjs <rawDir> <outDir> <cwd the recorder used>
  */
@@ -15,14 +17,8 @@
 import { readdirSync, readFileSync, realpathSync, writeFileSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const [rawDir, outDir, recordedCwd] = process.argv.slice(2)
-if (rawDir === undefined || outDir === undefined || recordedCwd === undefined) {
-  throw new Error('usage: sanitize-sdk-stream.mjs <rawDir> <outDir> <cwd the recorder used>')
-}
-
-const home = homedir()
-const realCwd = realpathSync(recordedCwd)
 const FIXTURE_HOME = '/home/fixture'
 const FIXTURE_CWD = '/tmp/fixture-cwd'
 const FIXTURE_TIME = '2000-01-01T00:00:00.000Z'
@@ -30,12 +26,6 @@ const FIXTURE_EPOCH_SECONDS = 4_102_444_800
 
 const SDK_PACKAGE = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'node_modules/@anthropic-ai/claude-agent-sdk/package.json'), 'utf8'))
 
-const PATHS = [
-  [realCwd, FIXTURE_CWD],
-  [recordedCwd, FIXTURE_CWD],
-  [realCwd.replaceAll('/', '-'), FIXTURE_CWD.replaceAll('/', '-')],
-  [home, FIXTURE_HOME],
-]
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
 const PREFIXED_IDS = [/\btoolu_[A-Za-z0-9]{16,}\b/g, /\bmsg_[A-Za-z0-9]{16,}\b/g, /\breq_[A-Za-z0-9]{16,}\b/g]
 const ISO_TIME = /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\b/g
@@ -48,7 +38,7 @@ const replaced = {
   utilization: 0.25,
 }
 
-const sanitizerFor = () => {
+const sanitizerFor = paths => {
   const seen = new Map()
   const counts = new Map()
   const placeholder = (kind, value, make) => {
@@ -62,7 +52,7 @@ const sanitizerFor = () => {
   }
   const text = value => {
     let out = value
-    for (const [from, to] of PATHS) out = out.replaceAll(from, to)
+    for (const [from, to] of paths) out = out.replaceAll(from, to)
     out = out.replace(UUID, uuid => placeholder('uuid', uuid.toLowerCase(), n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`))
     for (const pattern of PREFIXED_IDS) {
       out = out.replace(pattern, id => placeholder(id.split('_')[0], id, n => `${id.split('_')[0]}_fixture_${n}`))
@@ -97,9 +87,12 @@ const fixtureLine = (entry, sanitize) => {
   }
 }
 
-const LEAKS = [
-  ['the home directory', new RegExp(home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')],
-  ['the account name', new RegExp(`\\b${basename(home).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i')],
+const escaped = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/** What must not survive in a fixture, as [what it is, pattern] pairs; `home` is the home directory of the machine that recorded. */
+export const leakPatterns = home => [
+  ['the home directory', new RegExp(escaped(home), 'i')],
+  ['the account name', new RegExp(`\\b${escaped(basename(home))}\\b`, 'i')],
   ['a path under /Users or /home that is not the fixture home', /\/(?:Users|home)\/(?!fixture\b)[^\s"/]+/],
   ['the recording directory', /sdkfx|\/private\/tmp/],
   ['an email address', /[\w.+-]+@[\w-]+\.[\w.-]+/],
@@ -110,28 +103,52 @@ const LEAKS = [
   ['a timestamp that is not the fixture time', /\b(?!2000-01-01T00:00:00\.000Z)\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/],
 ]
 
-mkdirSync(outDir, { recursive: true })
-let leaks = 0
-for (const file of readdirSync(rawDir).filter(name => name.endsWith('.raw.jsonl')).sort()) {
-  const scenario = file.replace(/\.raw\.jsonl$/, '')
-  const sanitize = sanitizerFor()
-  const entries = readFileSync(join(rawDir, file), 'utf8').trim().split('\n').map(line => JSON.parse(line))
-  const init = entries.find(entry => entry.kind === 'sdk' && entry.message.subtype === 'init')
-  if (init === undefined) throw new Error(`${scenario}: no system init message was recorded`)
-  if (init.message.claude_code_version !== SDK_PACKAGE.claudeCodeVersion) {
-    throw new Error(`${scenario}: recorded with CLI ${String(init.message.claude_code_version)}, but SDK ${SDK_PACKAGE.version} bundles ${SDK_PACKAGE.claudeCodeVersion}`)
+const main = (rawDir, outDir, recordedCwd) => {
+  if (rawDir === undefined || outDir === undefined || recordedCwd === undefined) {
+    throw new Error('usage: sanitize-sdk-stream.mjs <rawDir> <outDir> <cwd the recorder used>')
   }
-  const header = { kind: 'recording', scenario, sdk: SDK_PACKAGE.version, cli: SDK_PACKAGE.claudeCodeVersion }
-  const lines = [header, ...entries.map(entry => fixtureLine(entry, sanitize)).filter(line => line !== undefined)]
-  const body = `${lines.map(line => JSON.stringify(line)).join('\n')}\n`
-  for (const [what, pattern] of LEAKS) {
-    const hit = pattern.exec(body)
-    if (hit !== null) {
-      leaks += 1
-      process.stderr.write(`${scenario}: output still holds ${what}: ${hit[0]}\n`)
+  const home = homedir()
+  const realCwd = realpathSync(recordedCwd)
+  const paths = [
+    [realCwd, FIXTURE_CWD],
+    [recordedCwd, FIXTURE_CWD],
+    [realCwd.replaceAll('/', '-'), FIXTURE_CWD.replaceAll('/', '-')],
+    [home, FIXTURE_HOME],
+  ]
+  const patterns = leakPatterns(home)
+
+  const outputs = []
+  const leaks = []
+  for (const file of readdirSync(rawDir).filter(name => name.endsWith('.raw.jsonl')).sort()) {
+    const scenario = file.replace(/\.raw\.jsonl$/, '')
+    const sanitize = sanitizerFor(paths)
+    const entries = readFileSync(join(rawDir, file), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    const init = entries.find(entry => entry.kind === 'sdk' && entry.message.subtype === 'init')
+    if (init === undefined) throw new Error(`${scenario}: no system init message was recorded`)
+    if (init.message.claude_code_version !== SDK_PACKAGE.claudeCodeVersion) {
+      throw new Error(`${scenario}: recorded with CLI ${String(init.message.claude_code_version)}, but SDK ${SDK_PACKAGE.version} bundles ${SDK_PACKAGE.claudeCodeVersion}`)
     }
+    const header = { kind: 'recording', scenario, sdk: SDK_PACKAGE.version, cli: SDK_PACKAGE.claudeCodeVersion }
+    const lines = [header, ...entries.map(entry => fixtureLine(entry, sanitize)).filter(line => line !== undefined)]
+    const body = `${lines.map(line => JSON.stringify(line)).join('\n')}\n`
+    for (const [what, pattern] of patterns) {
+      if (pattern.test(body)) leaks.push(`${scenario}: output still holds ${what}`)
+    }
+    outputs.push({ scenario, body, lineCount: lines.length })
   }
-  writeFileSync(join(outDir, `${scenario}.jsonl`), body)
-  process.stdout.write(`${scenario}: ${lines.length} lines, ${body.length} bytes\n`)
+
+  if (leaks.length > 0) {
+    process.stderr.write(`${leaks.join('\n')}\nnothing was written\n`)
+    process.exitCode = 1
+    return
+  }
+  mkdirSync(outDir, { recursive: true })
+  for (const { scenario, body, lineCount } of outputs) {
+    writeFileSync(join(outDir, `${scenario}.jsonl`), body)
+    process.stdout.write(`${scenario}: ${lineCount} lines, ${body.length} bytes\n`)
+  }
 }
-if (leaks > 0) process.exitCode = 1
+
+if (process.argv[1] !== undefined && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+  main(...process.argv.slice(2))
+}
