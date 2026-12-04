@@ -16,11 +16,15 @@ const ROOT = resolve(import.meta.dirname, '..')
 const SCRIPT = join(ROOT, 'scripts', 'live-smoke.mjs')
 const REFUSED = 2
 
+const OPT_IN_HINT = /BRIDGE_LIVE_SMOKE=1 npm run smoke:live/
+const SPAWN_TIMEOUT_MS = 3_000
+
+// Spawned without --experimental-test-module-mocks and with a scrubbed env: if the env guard ever broke, the
+// script's second refusal still stops it before run() can import the SDK. Nothing from process.env is forwarded.
 const runWith = value => {
-  const env = { ...process.env }
-  delete env.BRIDGE_LIVE_SMOKE
+  const env = { PATH: process.env.PATH }
   if (value !== undefined) env.BRIDGE_LIVE_SMOKE = value
-  return spawnSync(process.execPath, ['--experimental-test-module-mocks', SCRIPT], { cwd: ROOT, env, encoding: 'utf8' })
+  return spawnSync(process.execPath, [SCRIPT], { cwd: ROOT, env, encoding: 'utf8', timeout: SPAWN_TIMEOUT_MS })
 }
 
 test('it refuses with exit 2 and says how to opt in when BRIDGE_LIVE_SMOKE is unset', () => {
@@ -28,7 +32,7 @@ test('it refuses with exit 2 and says how to opt in when BRIDGE_LIVE_SMOKE is un
   assert.equal(run.status, REFUSED)
   assert.equal(run.stdout, '')
   assert.match(run.stderr, /live smoke refused/)
-  assert.match(run.stderr, /BRIDGE_LIVE_SMOKE=1 npm run smoke:live/)
+  assert.match(run.stderr, OPT_IN_HINT)
 })
 
 test('only the exact value 1 opts in', () => {
@@ -36,6 +40,7 @@ test('only the exact value 1 opts in', () => {
     const run = runWith(value)
     assert.equal(run.status, REFUSED, JSON.stringify(value))
     assert.equal(run.stdout, '', JSON.stringify(value))
+    assert.match(run.stderr, OPT_IN_HINT, JSON.stringify(value))
   }
 })
 
