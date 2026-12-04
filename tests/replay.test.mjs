@@ -25,17 +25,14 @@ import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { ToolCallId, createAssistantMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm'
+import { FIELDS_READ, FIXTURES, TOOL_USE_ID_META, UNRECORDED, kindOf, load, recordedLines, valueAt } from './support/wire-contract.mjs'
 
 const ROOT = join(import.meta.dirname, '..')
 const SANITIZER = join(ROOT, 'scripts', 'sanitize-sdk-stream.mjs')
-const FIXTURES = join(import.meta.dirname, 'fixtures', 'sdk-stream')
 const TEST_TIMEOUT_MS = 3000
 const test = (name, body) => nodeTest(name, { timeout: TEST_TIMEOUT_MS }, body)
 
 const TOOL_SERVER = 'harness-tools'
-const TOOL_USE_ID_META = 'claudecode/toolUseId'
-
-const load = name => readFileSync(join(FIXTURES, `${name}.jsonl`), 'utf8').trim().split('\n').map(line => JSON.parse(line))
 
 /**
  * The SDK `query` as one recording tells it. It hands out the recorded messages in order. At a recorded
@@ -220,53 +217,6 @@ test('the recordings were made with the SDK and CLI that package.json pins', () 
     )
   }
 })
-
-const kindOf = value => (value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value)
-const valueAt = (value, path) => path.reduce((inner, key) => inner?.[key], value)
-
-const streamEvent = type => message => message.type === 'stream_event' && message.event?.type === type
-const blockStart = type => message => streamEvent('content_block_start')(message) && message.event.content_block?.type === type
-const blockDelta = type => message => streamEvent('content_block_delta')(message) && message.event.delta?.type === type
-const COUNTS = ['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens']
-
-/** Each field src/ reads from the wire: where it is read, which lines carry it, and the type it must have. */
-const FIELDS_READ = [
-  { read: 'type of every message', source: 'sdk', carries: () => true, path: ['type'], kind: 'string' },
-  { read: 'type of a stream event', source: 'sdk', carries: message => message.type === 'stream_event', path: ['event', 'type'], kind: 'string' },
-  { read: 'index of a block start', source: 'sdk', carries: streamEvent('content_block_start'), path: ['event', 'index'], kind: 'number' },
-  { read: 'content block of a block start', source: 'sdk', carries: streamEvent('content_block_start'), path: ['event', 'content_block', 'type'], kind: 'string' },
-  { read: 'id of a tool_use block', source: 'sdk', carries: blockStart('tool_use'), path: ['event', 'content_block', 'id'], kind: 'string' },
-  { read: 'name of a tool_use block', source: 'sdk', carries: blockStart('tool_use'), path: ['event', 'content_block', 'name'], kind: 'string' },
-  { read: 'text of a text delta', source: 'sdk', carries: blockDelta('text_delta'), path: ['event', 'delta', 'text'], kind: 'string' },
-  { read: 'thinking of a thinking delta', source: 'sdk', carries: blockDelta('thinking_delta'), path: ['event', 'delta', 'thinking'], kind: 'string' },
-  { read: 'partial_json of an input_json delta', source: 'sdk', carries: blockDelta('input_json_delta'), path: ['event', 'delta', 'partial_json'], kind: 'string' },
-  ...COUNTS.flatMap(count => [
-    { read: `${count} of a message start`, source: 'sdk', carries: streamEvent('message_start'), path: ['event', 'message', 'usage', count], kind: 'number' },
-    { read: `${count} of a message delta`, source: 'sdk', carries: streamEvent('message_delta'), path: ['event', 'usage', count], kind: 'number' },
-  ]),
-  ...[['status', 'string'], ['rateLimitType', 'string'], ['overageStatus', 'string'], ['isUsingOverage', 'boolean'], ['resetsAt', 'number']]
-    .map(([field, kind]) => ({ read: `${field} of the rate limit report`, source: 'sdk', carries: message => message.type === 'rate_limit_event', path: ['rate_limit_info', field], kind })),
-  { read: 'subtype of a result', source: 'sdk', carries: message => message.type === 'result', path: ['subtype'], kind: 'string' },
-  { read: 'is_error of a result', source: 'sdk', carries: message => message.type === 'result', path: ['is_error'], kind: 'boolean' },
-  { read: 'result text of a result', source: 'sdk', carries: message => message.type === 'result', path: ['result'], kind: 'string' },
-  { read: 'terminal_reason of a result', source: 'sdk', carries: message => message.type === 'result', path: ['terminal_reason'], kind: 'string' },
-  { read: 'api_error_status of a failed result', source: 'sdk', carries: message => message.type === 'result' && message.is_error === true, path: ['api_error_status'], kind: 'number' },
-  { read: 'name of a tools/call', source: 'mcp', carries: () => true, path: ['name'], kind: 'string' },
-  { read: 'arguments of a tools/call', source: 'mcp', carries: () => true, path: ['arguments'], kind: 'object' },
-  { read: 'tool use id in the _meta of a tools/call', source: 'mcp', carries: () => true, path: ['_meta', TOOL_USE_ID_META], kind: 'string' },
-  { read: 'content of a tool result', source: 'mcp-result', carries: () => true, path: ['result', 'content'], kind: 'array' },
-  { read: 'isError of a failed tool result', source: 'mcp-result', carries: line => line.result.isError !== undefined, path: ['result', 'isError'], kind: 'boolean' },
-]
-
-/** Wire fields src/ reads that no recording carries yet. A recording that gains one must move it into FIELDS_READ. */
-const UNRECORDED = [
-  { read: 'errors of a result', source: 'sdk', carries: message => message.type === 'result', path: ['errors'] },
-  { read: 'overageInUse of the rate limit report', source: 'sdk', carries: message => message.type === 'rate_limit_event', path: ['rate_limit_info', 'overageInUse'] },
-  { read: 'overageResetsAt of the rate limit report', source: 'sdk', carries: message => message.type === 'rate_limit_event', path: ['rate_limit_info', 'overageResetsAt'] },
-]
-
-const recordedLines = () => readdirSync(FIXTURES).filter(file => file.endsWith('.jsonl')).sort()
-  .flatMap(file => load(file.replace(/\.jsonl$/, '')).map(line => ({ file, line })))
 
 test('every field the adapter reads is in the recordings with the type it expects, bar the ones listed as unrecorded', () => {
   const lines = recordedLines()

@@ -18,6 +18,9 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import {
   QUOTA_EXCEEDED_CODE, ToolCallId, createAssistantMessage, createToolResultMessage, resolveRetryPolicy,
 } from '@deepseek-ai/dsh-llm'
+import {
+  FakeQuery, HEARTBEAT, failedResult, messageDelta, messageStart, rateLimit, stoppedResult, textBlock, toolBlock,
+} from './support/fake-query.mjs'
 
 /**
  * Every test runs under a bound. node:test has none by default, and most awaits
@@ -27,77 +30,6 @@ import {
  */
 const TEST_TIMEOUT_MS = 3000
 const test = (name, body) => nodeTest(name, { timeout: TEST_TIMEOUT_MS }, body)
-
-/** One fake CLI query: a stream the test pushes events into, plus its teardown. */
-class FakeQuery {
-  constructor() {
-    this.queue = []
-    this.pending = []
-    this.done = false
-    this.failure = undefined
-    this.interrupted = false
-  }
-
-  /** One SDK message of any type, as the CLI streams it. */
-  pushMessage(message) {
-    const waiter = this.pending.shift()
-    if (waiter) waiter.resolve({ value: message, done: false })
-    else this.queue.push(message)
-  }
-
-  /** One stream event. Stream events must be typed as such or the adapter skips them. */
-  push(event) {
-    this.pushMessage({ type: 'stream_event', event })
-  }
-
-  /** The blocks of one assistant message that calls `names`, up to but not including its message_stop. */
-  pushToolBlocks(names) {
-    names.forEach(({ id, name }, position) => {
-      this.push({ type: 'content_block_start', index: position,
-        content_block: { type: 'tool_use', id, name: `mcp__harness-tools__${name}` } })
-      this.push({ type: 'content_block_delta', index: position, delta: { partial_json: '{}' } })
-      this.push({ type: 'content_block_stop', index: position })
-    })
-  }
-
-  /** Events for one assistant message that ends by calling `names`. */
-  pushToolCalls(names) {
-    this.pushToolBlocks(names)
-    this.push({ type: 'message_stop' })
-  }
-
-  pushText(text) {
-    this.push({ type: 'content_block_start', index: 0, content_block: { type: 'text' } })
-    this.push({ type: 'content_block_delta', index: 0, delta: { text } })
-    this.push({ type: 'content_block_stop', index: 0 })
-    this.push({ type: 'message_stop' })
-  }
-
-  end() {
-    this.done = true
-    for (const waiter of this.pending.splice(0)) waiter.resolve({ value: undefined, done: true })
-  }
-
-  /** The child dies: the read in flight and every read after it rejects with `error`. */
-  crash(error) {
-    this.failure = error
-    for (const waiter of this.pending.splice(0)) waiter.reject(error)
-  }
-
-  async interrupt() { this.interrupted = true }
-
-  [Symbol.asyncIterator]() {
-    return {
-      next: () => {
-        if (this.queue.length > 0) return Promise.resolve({ value: this.queue.shift(), done: false })
-        if (this.failure !== undefined) return Promise.reject(this.failure)
-        if (this.done) return Promise.resolve({ value: undefined, done: true })
-        return new Promise((resolve, reject) => { this.pending.push({ resolve, reject }) })
-      },
-      return: () => Promise.resolve({ value: undefined, done: true }),
-    }
-  }
-}
 
 /**
  * Every query the adapter started, in order, with the options it passed and how
@@ -563,18 +495,6 @@ test('any auxiliary purpose is detached, tools offered or not: a title call and 
   }
 })
 
-/** One assistant message that says `text`, then calls a tool anyway, as a model can whatever it was offered. */
-const pushTextThenToolCall = (fake, text, { id, name }) => {
-  fake.push({ type: 'content_block_start', index: 0, content_block: { type: 'text' } })
-  fake.push({ type: 'content_block_delta', index: 0, delta: { text } })
-  fake.push({ type: 'content_block_stop', index: 0 })
-  fake.push({ type: 'content_block_start', index: 1,
-    content_block: { type: 'tool_use', id, name: `mcp__harness-tools__${name}` } })
-  fake.push({ type: 'content_block_delta', index: 1, delta: { partial_json: '{}' } })
-  fake.push({ type: 'content_block_stop', index: 1 })
-  fake.push({ type: 'message_stop' })
-}
-
 const announcesToolCall = chunk =>
   chunk.type === 'tool-call-delta' || chunk.blockType === 'tool-call' || chunk.block?.type === 'tool-call'
 
@@ -595,7 +515,7 @@ test('a detached call whose model calls a tool anyway announces nothing, finishe
       })))
       await queriesStarted(2)
       assert.equal(calls.length, 2, `${shape}: one query of its own`)
-      pushTextThenToolCall(calls[1].fake, 'before ', { id: 'toolu_X', name: 'alpha' })
+      calls[1].fake.pushTextThenToolCall('before ', { id: 'toolu_X', name: 'alpha' })
       const chunks = await within(detached)
 
       // One comparison, so a failing run reports every difference at once.
@@ -1052,14 +972,6 @@ const HOUR = 3600
 const nowSeconds = () => Math.floor(Date.now() / 1000)
 const RETRYABLE = resolveRetryPolicy(undefined, 'test').retryableCodes
 
-/** A rate-limit report as the CLI streams it. */
-const rateLimit = info => ({ type: 'rate_limit_event', rate_limit_info: info, uuid: 'u', session_id: 's' })
-
-/** How the CLI ends a call whose API request failed: a success-shaped result with `is_error` set. */
-const failedResult = (text, status = 400) => ({
-  type: 'result', subtype: 'success', is_error: true, api_error_status: status, result: text,
-})
-
 const OUT_OF_EXTRA_USAGE = "API Error: 400 You're out of extra usage. Add more at claude.ai/settings/usage and keep going."
 
 /** The three reports that stop a request, built for a plan that resets at `resetsAt`. */
@@ -1492,9 +1404,6 @@ test('a billed stop whose overage window resets first names and holds until the 
   })
 })
 
-/** How the CLI ends a query that stopped for its own reasons: an error subtype carrying `errors`. */
-const stoppedResult = (subtype, errors = []) => ({ type: 'result', subtype, is_error: true, errors })
-
 /**
  * What a failed result must show: an error with the harness code, the CLI's own
  * words and no finish chunk, so the turn does not end as a silent empty stop,
@@ -1750,13 +1659,11 @@ test('the child\'s environment drops every variable that would redirect authenti
 
 test('usage keeps the input side from message_start when message_delta states only the output side', async () => {
   const { chunks } = await runTurn(new ClaudeBridgeAdapter({}), fake => {
-    fake.push({ type: 'message_start', message: { usage: {
+    fake.push(messageStart({
       input_tokens: 120, output_tokens: 1, cache_read_input_tokens: 40, cache_creation_input_tokens: 10,
-    } } })
-    fake.push({ type: 'content_block_start', index: 0, content_block: { type: 'text' } })
-    fake.push({ type: 'content_block_delta', index: 0, delta: { text: 'ok' } })
-    fake.push({ type: 'content_block_stop', index: 0 })
-    fake.push({ type: 'message_delta', usage: { output_tokens: 25 } })
+    }))
+    for (const event of textBlock('ok', 0)) fake.push(event)
+    fake.push(messageDelta({ output_tokens: 25 }))
     fake.push({ type: 'message_stop' })
   })
   assert.deepEqual(chunks.find(chunk => chunk.type === 'usage').usage, {
@@ -2341,19 +2248,6 @@ test('a resume that takes the child after an earlier call took its round\'s end 
   await adapter.dispose()
 })
 
-/** The three events of one tool_use block, as the CLI streams them. */
-const toolBlock = (id, index) => [
-  { type: 'content_block_start', index, content_block: { type: 'tool_use', id, name: 'mcp__harness-tools__alpha' } },
-  { type: 'content_block_delta', index, delta: { partial_json: '{}' } },
-  { type: 'content_block_stop', index },
-]
-
-const textBlock = (text, index) => [
-  { type: 'content_block_start', index, content_block: { type: 'text' } },
-  { type: 'content_block_delta', index, delta: { text } },
-  { type: 'content_block_stop', index },
-]
-
 /**
  * Park a round, let an earlier resume read `read` chunks of the next round's events in `before`, land the
  * newest resume, and then say `after`. The earlier call is returned suspended at its last chunk.
@@ -2448,7 +2342,7 @@ test('a resume that takes the child after it handed over a round\'s last message
 test('a resume that takes the child in the middle of a tool round delivers the whole round, whichever chunk the earlier call reached', async () => {
   const cases = {
     'after the first block started': { ids: ['toolu_C'], before: toolBlock('toolu_C', 0).slice(0, 1), read: 1 },
-    'after the first block\'s arguments': { ids: ['toolu_C'], before: toolBlock('toolu_C', 0).slice(0, 2), read: 2 },
+    'after the first block\'s arguments': { ids: ['toolu_C'], before: toolBlock('toolu_C', 0).slice(0, 3), read: 2 },
     'after the first block ended': { ids: ['toolu_C'], before: toolBlock('toolu_C', 0), read: 3 },
     'between two blocks': { ids: ['toolu_C', 'toolu_D'], before: [...toolBlock('toolu_C', 0), toolBlock('toolu_D', 1)[0]], read: 4 },
   }
@@ -2515,12 +2409,12 @@ test('a resume after one that left a text block half read replays only what that
 
   const second = collect(resume(answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')))
   assert.equal(await outcomeOf(handlers[1]), 'answer-B')
-  for (const event of [...textBlock('lost', 0).slice(1), ...toolBlock('toolu_C', 1).slice(0, 2)]) parked.round.fake.push(event)
+  for (const event of [...textBlock('lost', 0).slice(1), ...toolBlock('toolu_C', 1).slice(0, 3)]) parked.round.fake.push(event)
   await new Promise(resolve => setImmediate(resolve)) // the second call has read the tool block's start and arguments
 
   const third = collect(resume(answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B'), answer('toolu_X', 'answer-X')))
   assert.equal(await outcomeOf(handlers[2]), 'answer-X')
-  for (const event of [...toolBlock('toolu_C', 1).slice(2), { type: 'message_stop' }]) parked.round.fake.push(event)
+  for (const event of [...toolBlock('toolu_C', 1).slice(3), { type: 'message_stop' }]) parked.round.fake.push(event)
 
   const reached = await within(third)
   assert.equal(reached.error, undefined)
@@ -2547,10 +2441,10 @@ test('a superseded call the host pulls after the newest call began the next bloc
 })
 
 test('the usage of a round survives a takeover, whether the earlier call or the newest read its message_delta', async () => {
-  const start = { type: 'message_start', message: { usage: {
+  const start = messageStart({
     input_tokens: 120, output_tokens: 1, cache_read_input_tokens: 40, cache_creation_input_tokens: 10,
-  } } }
-  const counted = { type: 'message_delta', usage: { output_tokens: 25 } }
+  })
+  const counted = messageDelta({ output_tokens: 25 })
   const cases = {
     'a message_delta the earlier call read': { before: [start, ...toolBlock('toolu_C', 0), counted], read: 3, after: [] },
     'a message_delta the newest call read': { before: [start, ...toolBlock('toolu_C', 0).slice(0, 1)], read: 1, after: [...toolBlock('toolu_C', 0).slice(1), counted] },
@@ -2581,15 +2475,15 @@ test('the usage the earlier call read before a takeover ahead of the round\'s fi
   const earlier = resume(answer('toolu_A', 'answer-A'))[Symbol.asyncIterator]()
   const heard = earlier.next().catch(error => error)
   assert.equal(await outcomeOf(handlerA), 'answer-A')
-  parked.round.fake.push({ type: 'message_start', message: { usage: {
+  parked.round.fake.push(messageStart({
     input_tokens: 120, output_tokens: 1, cache_read_input_tokens: 40, cache_creation_input_tokens: 10,
-  } } })
+  }))
   await new Promise(resolve => setImmediate(resolve)) // the earlier call has read message_start and no block has begun
 
   const newest = collect(resume(answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')))
   assert.equal(await outcomeOf(handlerB), 'answer-B')
   for (const event of [
-    ...toolBlock('toolu_C', 0), { type: 'message_delta', usage: { output_tokens: 25 } }, { type: 'message_stop' },
+    ...toolBlock('toolu_C', 0), messageDelta({ output_tokens: 25 }), { type: 'message_stop' },
   ]) parked.round.fake.push(event)
 
   const reached = await within(newest)
@@ -2860,12 +2754,6 @@ test('a message the child sends while its round is parked reaches the resume who
   assert.equal(calls.length, 1, 'a child that spoke is still resumed, not replaced')
   await adapter.dispose()
 })
-
-/** What the CLI sends every 30 s while a tool call runs, which is the whole time a round is parked. */
-const HEARTBEAT = {
-  type: 'tool_progress', tool_use_id: 'toolu_A', tool_name: 'mcp__harness-tools__alpha', parent_tool_use_id: null,
-  elapsed_time_seconds: 30, heartbeat: true, uuid: 'beat', session_id: 'session',
-}
 
 const letPass = () => new Promise(resolve => setImmediate(resolve))
 
