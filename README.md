@@ -80,6 +80,7 @@ The variables that would move the child onto a different account, `ANTHROPIC_API
 
 ```sh
 npm run check   # typecheck
+npm run lint    # type-aware lint
 npm test        # the gate suite
 npm run build   # emit lib/
 ```

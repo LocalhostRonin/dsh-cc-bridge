@@ -67,7 +67,7 @@ const withTimeout = async (work: Promise<void>, ms: number): Promise<void> => {
   const expiry = new Promise<void>(resolve => {
     timer = setTimeout(resolve, ms)
     // A pending teardown timer must not be the reason the process stays up.
-    timer.unref?.()
+    timer.unref()
   })
   try {
     await Promise.race([work.catch(() => {}), expiry])

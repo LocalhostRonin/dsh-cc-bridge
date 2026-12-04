@@ -467,7 +467,6 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     let call: { id: string; name: string } | undefined
     const parts: string[] = []
     let sawToolCall = false
-    let closed = false
     /*
      * Whether this turn ended by parking a live round. It is the one ending
      * that must NOT reap the session, and it has to be distinguished from
@@ -621,12 +620,6 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
           return
         }
       }
-      closed = true
-    } catch (error) {
-      // The reap belongs to `finally`, which runs on this path too and is the
-      // only one that also covers abandonment.
-      closed = true
-      throw error
     } finally {
       options.signal?.removeEventListener('abort', onAbort)
       if (parked) {

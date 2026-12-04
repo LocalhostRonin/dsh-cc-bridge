@@ -5,7 +5,6 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import type { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { ClaudeBridgeAdapter } from './adapter.ts'
 import type { BridgeConfig } from './config.ts'
 
@@ -21,7 +20,7 @@ export const PROVIDER = 'claude-bridge'
 export function apply(ctx: Context, config: BridgeConfig = {}): void {
   const adapter = new ClaudeBridgeAdapter(config)
   ctx.effect(() => {
-    const registration = ctx.llm.registerAdapter([PROVIDER], adapter as LlmAdapter)
+    const registration = ctx.llm.registerAdapter([PROVIDER], adapter)
     return () => {
       registration()
       // Every parked query holds a live CLI child. Dropping the registration
