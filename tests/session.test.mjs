@@ -154,6 +154,22 @@ test('close ends the session before it waits on the child', async () => {
   await within(closing)
 })
 
+test('close answers a parked handler before it waits on the child, so a child that never acknowledges does not delay it', async () => {
+  const session = new BridgeSession()
+  session.expect(['toolu_1'])
+  let acknowledge
+  session.interrupt = () => new Promise(resolve => { acknowledge = resolve })
+  const parked = session.awaitResult('toolu_1')
+
+  const closing = session.close()
+  // The interrupt is still unanswered, and a handler parked before close began must not wait on it.
+  const answer = await within(parked)
+  assert.equal(answer.isError, true)
+
+  acknowledge()
+  await within(closing)
+})
+
 /** A child as the session sees it: counts the interrupts and aborts it is given. */
 const fakeChild = session => {
   const child = { interrupts: 0, aborts: 0 }

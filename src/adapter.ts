@@ -3,7 +3,7 @@ import { query } from '@anthropic-ai/claude-agent-sdk'
 import { LlmAdapter, LlmError, QUOTA_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
 import type {
   ContentBlock, GenerateOptions, LlmModelInfo, LlmProviderInfo,
-  LlmResolvedModelInfo, RequestMessage, StreamChunk, TokenUsage,
+  LlmResolvedModelInfo, RequestMessage, StreamChunk, TokenUsage, ToolSchema,
 } from '@deepseek-ai/dsh-llm'
 import { MODELS, EFFORT, REASONING, cliModelId, contextWindowFor } from './models.ts'
 import { createToolServer } from './tools.ts'
@@ -48,7 +48,7 @@ const inText = (text: string): string => text.replace(PROMPT_TAG_OPENER, '&lt;')
 
 const ATTRIBUTE_ESCAPES: Readonly<Record<string, string>> = { '&': '&amp;', '"': '&quot;', '<': '&lt;', '>': '&gt;' }
 
-const inAttribute = (value: string): string => value.replace(/[&"<>]/g, char => ATTRIBUTE_ESCAPES[char] ?? char)
+const inAttribute = (value: string): string => value.replace(/[&"<>]/g, char => ATTRIBUTE_ESCAPES[char])
 
 const PROMPT_NOTE = [
   '<dsh_note>',
@@ -181,9 +181,10 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     options.signal?.throwIfAborted()
     const key = String(options.sessionId ?? 'default')
 
-    const store = options.purpose === undefined && (options.tools ?? []).length > 0
+    const tools = options.purpose === undefined ? options.tools ?? [] : []
+    const store = tools.length > 0
     if (!store) {
-      yield * this.consume(key, await this.begin(key, options, store), options, store)
+      yield * this.consume(key, await this.begin(key, options, tools), options, store)
       return
     }
 
@@ -201,11 +202,11 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
       await this.sessions.drop(key, existing)
     }
 
-    yield * this.consume(key, await this.begin(key, options, store), options, store)
+    yield * this.consume(key, await this.begin(key, options, tools), options, store)
   }
 
   private async begin(
-    key: string, options: GenerateOptions, store: boolean,
+    key: string, options: GenerateOptions, tools: readonly ToolSchema[],
   ): Promise<BridgeSession> {
     options.signal?.throwIfAborted()
     if (this.hold !== undefined) {
@@ -214,8 +215,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         throw new LlmError(this.hold.refusal, QUOTA_EXCEEDED_CODE)
       }
     }
-    const session = store ? this.sessions.open(key) : new BridgeSession()
-    const tools = store ? options.tools ?? [] : []
+    const session = tools.length > 0 ? this.sessions.open(key) : new BridgeSession()
     const server = tools.length === 0
       ? undefined
       : createToolServer(tools, toolUseId => session.awaitResult(toolUseId))
@@ -383,8 +383,8 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
             usage = {
               inputTokens: measured.inputTokens || (usage?.inputTokens ?? 0),
               outputTokens: measured.outputTokens || (usage?.outputTokens ?? 0),
-              cacheReadTokens: measured.cacheReadTokens || usage?.cacheReadTokens,
-              cacheWriteTokens: measured.cacheWriteTokens || usage?.cacheWriteTokens,
+              cacheReadTokens: measured.cacheReadTokens || (usage?.cacheReadTokens ?? 0),
+              cacheWriteTokens: measured.cacheWriteTokens || (usage?.cacheWriteTokens ?? 0),
             }
           }
           continue

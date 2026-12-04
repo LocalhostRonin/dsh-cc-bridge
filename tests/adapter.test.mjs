@@ -1922,8 +1922,35 @@ const countInterrupts = fake => {
   return seen
 }
 
-/** The chunks a turn produced between its first block and its usage report. */
+/** A turn's chunks without its usage report and its finish. */
 const blocksOf = chunks => chunks.filter(chunk => chunk.type !== 'usage' && chunk.type !== 'finish')
+
+test('a stream whose session a newer call for the same key ended before it began reading fails with STREAM_CLOSED, and the newer call finishes', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const tools = [TOOL('alpha')]
+  const stale = drain(adapter.stream(baseOptions({ tools })))
+  const newer = drain(adapter.stream(baseOptions({ tools })))
+
+  await assert.rejects(within(stale), { code: 'STREAM_CLOSED' })
+  assert.equal(calls.length, 2, 'each call started its own query')
+  assert.deepEqual([calls[0].fake.interrupted, calls[0].aborted], [true, true], 'the stale query was stopped')
+
+  calls[1].fake.pushText('fresh')
+  calls[1].fake.end()
+  assert.equal((await within(newer)).at(-1).reason.kind, 'stop')
+  await adapter.dispose()
+})
+
+test('a stream whose session dispose ended before it began reading fails with STREAM_CLOSED', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const stale = drain(adapter.stream(baseOptions({ tools: [TOOL('alpha')] })))
+  const disposing = adapter.dispose()
+
+  await assert.rejects(within(stale), { code: 'STREAM_CLOSED' })
+  await within(disposing)
+  assert.equal(calls.length, 1)
+  assert.deepEqual([calls[0].fake.interrupted, calls[0].aborted], [true, true], 'the query was stopped')
+})
 
 test('dispose ends a parked round once: the child is stopped, both handlers answered, the signal left clean', async () => {
   const adapter = new ClaudeBridgeAdapter({})
@@ -2238,7 +2265,7 @@ test('a turn that reports no usage reports zero, and a usage report that states 
   const outputOnly = await usageOf(fake => fake.push({ type: 'message_delta', usage: { output_tokens: 7 } }))
   assert.deepEqual(
     [outputOnly.inputTokens, outputOnly.outputTokens, outputOnly.cacheReadTokens, outputOnly.cacheWriteTokens],
-    [0, 7, undefined, undefined],
+    [0, 7, 0, 0],
     'a message_delta with no message_start before it',
   )
 })

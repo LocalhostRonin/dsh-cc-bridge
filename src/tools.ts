@@ -8,8 +8,6 @@ const TOOL_USE_ID_META = 'claudecode/toolUseId'
 
 export const SERVER_NAME = 'harness-tools'
 
-export const sdkToolName = (name: string): string => `mcp__${SERVER_NAME}__${name}`
-
 export interface McpResult {
   content: { type: 'text'; text: string }[]
   isError?: boolean
