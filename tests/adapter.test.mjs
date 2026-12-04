@@ -2153,6 +2153,79 @@ test('a superseded resume that the host abandons leaves the child to the newest 
   assert.equal(chunks.at(-1).reason.kind, 'stop')
 })
 
+test('a parked call superseded before the host pulled its end leaves its signal inert over the newest resume', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const tools = [TOOL('alpha')]
+  const parkedCall = new AbortController()
+  const parkedStream = adapter.stream(baseOptions({ tools, signal: parkedCall.signal }))[Symbol.asyncIterator]()
+  const heard = parkedStream.next()
+  const round = calls.at(-1)
+  round.fake.pushToolCalls([{ id: 'toolu_A', name: 'alpha' }])
+  // The host has the finish chunk but has not asked for the stream's end, so the call's cleanup is still to run.
+  let chunk = (await within(heard)).value
+  while (chunk.type !== 'finish') chunk = (await within(parkedStream.next())).value
+  const handler = callTool(await clientFor(round), 'alpha', 'toolu_A')
+
+  const resumed = collect(adapter.stream(baseOptions({
+    tools, messages: [ask('go'), calledTools([{ id: 'toolu_A', name: 'alpha' }]), answer('toolu_A', 'answer-A')],
+  })))
+  assert.equal(await outcomeOf(handler), 'answer-A')
+  assert.equal((await within(parkedStream.next())).done, true, 'the parked call ends once the host pulls it')
+
+  assert.equal(abortListeners(parkedCall.signal), 0, 'the superseded call armed its signal over the newest call\'s child')
+  parkedCall.abort()
+  assert.deepEqual([round.fake.interrupted, round.aborted], [false, false], 'the superseded call\'s signal ended the newest call\'s child')
+
+  round.fake.pushText('done')
+  round.fake.end()
+  const { chunks, error } = await within(resumed)
+  assert.equal(error, undefined)
+  assert.deepEqual(textOf(chunks), ['done'])
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+})
+
+test('a message the child sends as a resume supersedes the call waiting for it reaches one call only, at every timing', async () => {
+  const turns = async count => { for (let turn = 0; turn < count; turn += 1) await Promise.resolve() }
+  const blockStarts = chunks => chunks.filter(chunk => chunk.type === 'block-start').length
+  const seen = []
+  // The takeover can land at any microtask turn after the message resolves the earlier call's read. The turns just
+  // after it are where the earlier call holds the message but has not yet checked that it still reads the child.
+  for (let delay = 0; delay <= 5; delay += 1) {
+    const adapter = new ClaudeBridgeAdapter({})
+    const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
+    const handlerA = callTool(parked.client, 'alpha', 'toolu_A')
+    const handlerB = callTool(parked.client, 'alpha', 'toolu_B')
+    const resume = (...results) => adapter.stream(baseOptions({
+      tools: parked.tools, messages: [...parked.history, ...results],
+    }))
+    const earlier = collect(resume(answer('toolu_A', 'answer-A')))
+    assert.equal(await outcomeOf(handlerA), 'answer-A')
+    await new Promise(resolve => setImmediate(resolve)) // the earlier call now waits on the child's next message
+
+    parked.round.fake.pushText('M')
+    await turns(delay)
+    const newest = collect(resume(answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')))
+    assert.equal(await outcomeOf(handlerB), 'answer-B')
+    parked.round.fake.pushText('N')
+    parked.round.fake.end()
+
+    const superseded = await within(earlier)
+    const reached = await within(newest)
+    assert.equal(superseded.error?.code, 'STREAM_CLOSED', `delay ${delay}`)
+    assert.equal(reached.error, undefined, `delay ${delay}`)
+    assert.equal(
+      blockStarts(superseded.chunks) + blockStarts(reached.chunks), 2,
+      `delay ${delay}: one of the child's two messages reached both calls`,
+    )
+    seen.push({ delay, superseded: superseded.chunks.length, newest: textOf(reached.chunks) })
+    await adapter.dispose()
+  }
+  assert.ok(
+    seen.some(({ superseded, newest }) => superseded === 0 && newest.join() === 'M,N'),
+    `no delay hit the window where the earlier call is superseded after its read resolved: ${JSON.stringify(seen)}`,
+  )
+})
+
 /** Make the child answer its interrupt only when the returned function is called. */
 const holdInterrupt = fake => {
   let release
