@@ -86,6 +86,9 @@ npm run build              # emit lib/
 npm run coverage           # the suite under coverage; fails below coverage-floor.json
 npm run coverage:raise     # raise coverage-floor.json to what the suite measures
 npm run coverage:ratchet -- <rev>   # fail if coverage-floor.json is lower than it was at <rev>
+node --experimental-test-module-mocks --test tests/interleavings.test.mjs                  # the interleaving property alone: 5000 runs, fixed seed
+FC_RUNS=60000 node --experimental-test-module-mocks --test tests/interleavings.test.mjs    # a long local run (about 90 s); FC_SEED picks another seed
+FC_SEED=<seed> FC_RUNS=<runs> node --experimental-test-module-mocks --test tests/interleavings.test.mjs   # replay the seed and run count a failure printed
 ```
 
 The suite covers the orderings the two sides can arrive in, which is where every real defect here has been. The adapter tests replace the CLI but not its tool calls: a genuine MCP client drives the server the adapter builds, through the same handler and the same tool-use id pairing the CLI uses.

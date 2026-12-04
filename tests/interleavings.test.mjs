@@ -1,0 +1,680 @@
+/**
+ * Property tests over interleavings of the three event sources behind every
+ * ordering race this bridge has had: the CLI child's stream, the harness's
+ * calls and aborts, and teardown.
+ *
+ * Each run draws a list of steps, applies them to the real adapter and session
+ * store with the SDK's query() replaced by a scripted child, and then checks
+ * invariants that must hold however the steps interleave. A step names a move
+ * by weight among those legal at that moment (a tool result needs a round to
+ * answer, a dispatch needs an announced call), so runs spend their length on
+ * real flows instead of skipped moves. A step is followed by a pause of 0 to 4
+ * microtask turns or a full settle, so adjacent steps land inside each other's
+ * awaits as well as between them. No timer is involved: the child says only
+ * what a step makes it say, and a pause counts turns, so a seed replays exactly.
+ * A child can also hold its interrupt open until a later step releases it, which
+ * keeps a close in flight while the other sources go on.
+ *
+ * Calls on one key may overlap: the newest wins, and a call a newer one
+ * superseded while it waited starts no query and ends STREAM_CLOSED.
+ *
+ *   npm test                                       FC_RUNS_DEFAULT runs on FC_SEED_DEFAULT
+ *   FC_RUNS=60000 node --experimental-test-module-mocks --test tests/interleavings.test.mjs
+ *   FC_SEED=<seed from the report> FC_RUNS=<tests run> node ...   replays a failure
+ *
+ * A failure is reported shrunk, with the legal moves its steps resolved to. The
+ * test also fails when the generator stops reaching the flows the invariants
+ * guard: a property that never meets a parked round or a held close proves nothing.
+ */
+
+import { test, mock } from 'node:test'
+import assert from 'node:assert/strict'
+import { getEventListeners } from 'node:events'
+import fc from 'fast-check'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import {
+  LlmError, ToolCallId, createAssistantMessage, createToolResultMessage,
+} from '@deepseek-ai/dsh-llm'
+
+const FC_SEED_DEFAULT = 20261204
+const FC_RUNS_DEFAULT = 5000
+const SEED = Number(process.env['FC_SEED'] ?? FC_SEED_DEFAULT)
+const RUNS = Number(process.env['FC_RUNS'] ?? FC_RUNS_DEFAULT)
+const COVERAGE_MIN_FRACTION = 0.01
+const COVERAGE_MIN_RUNS = 2000
+
+const KEYS = ['S', 'T']
+const SIGNAL_COUNT = 3
+const MODELS = { haiku: 'claude-haiku-4-5', opus: 'claude-opus-4-8', sonnet: 'claude-sonnet-4-6' }
+const MODEL_NAMES = Object.keys(MODELS)
+const HOLD_WINDOWS = { opus: 'seven_day_opus', sonnet: 'seven_day_sonnet', all: 'five_hour' }
+const ENDED = 'the harness ended this call'
+const STREAM_CLOSED = 'STREAM_CLOSED'
+const HOUR_MS = 3_600_000
+const SETTLE_TURNS = 6
+const RELEASE_ROUNDS = 8
+const CRASH = new Error('the child crashed')
+
+/** The child a run speaks for: a stream the steps push into, with the counts the invariants read. */
+class ScriptedChild {
+  constructor() {
+    this.queue = []
+    this.waiting = []
+    this.finished = false
+    this.failure = undefined
+    this.interrupts = 0
+    this.hangs = false
+    this.held = []
+  }
+
+  push(message) {
+    const waiter = this.waiting.shift()
+    if (waiter !== undefined) waiter.resolve({ value: message, done: false })
+    else this.queue.push(message)
+  }
+
+  event(event) { this.push({ type: 'stream_event', event }) }
+
+  end() {
+    this.finished = true
+    for (const waiter of this.waiting.splice(0)) waiter.resolve({ value: undefined, done: true })
+  }
+
+  crash(error) {
+    this.failure = error
+    for (const waiter of this.waiting.splice(0)) waiter.reject(error)
+  }
+
+  interrupt() {
+    this.interrupts += 1
+    if (!this.hangs) return Promise.resolve()
+    return new Promise(resolve => { this.held.push(resolve) })
+  }
+
+  release() {
+    for (const resolve of this.held.splice(0)) resolve()
+  }
+
+  [Symbol.asyncIterator]() {
+    return {
+      next: () => {
+        if (this.queue.length > 0) return Promise.resolve({ value: this.queue.shift(), done: false })
+        if (this.failure !== undefined) return Promise.reject(this.failure)
+        if (this.finished) return Promise.resolve({ value: undefined, done: true })
+        return new Promise((resolve, reject) => { this.waiting.push({ resolve, reject }) })
+      },
+      return: () => Promise.resolve({ value: undefined, done: true }),
+    }
+  }
+}
+
+let world
+
+mock.module('@anthropic-ai/claude-agent-sdk', {
+  namedExports: { query: ({ prompt, options }) => world.spawn(prompt, options) },
+})
+
+const { ClaudeBridgeAdapter } = await import('../src/adapter.ts')
+
+const TOOL = name => ({
+  name,
+  description: `the ${name} tool`,
+  parameters: { type: 'object', properties: {}, additionalProperties: false },
+})
+
+const immediate = () => new Promise(resolve => setImmediate(resolve))
+const settle = async () => { for (let turn = 0; turn < SETTLE_TURNS; turn += 1) await immediate() }
+const turns = async count => { for (let turn = 0; turn < count; turn += 1) await Promise.resolve() }
+
+const finishedWith = (call, kind) => call.chunks.some(chunk => chunk.type === 'finish' && chunk.reason.kind === kind)
+
+class World {
+  constructor(hold) {
+    this.adapter = new ClaudeBridgeAdapter({})
+    this.hold = hold
+    this.queries = []
+    this.calls = []
+    this.handlers = []
+    this.clients = []
+    this.trace = []
+    this.histories = new Map()
+    this.answers = new Map()
+    this.signals = Array.from({ length: SIGNAL_COUNT }, () => new AbortController())
+    this.reaping = []
+    this.newest = new Map()
+    this.disposals = []
+    this.abortedParked = false
+    this.found = undefined
+    this.serial = 0
+  }
+
+  log(line) { this.trace.push(line) }
+
+  violation(message) {
+    return new Error(`${message}\n\ntrace:\n${this.trace.map(line => `  ${line}`).join('\n')}`)
+  }
+
+  /** Remember the first violation seen where throwing would reach the adapter, not the test; check() raises it. */
+  flag(message) { this.found ??= this.violation(message) }
+
+  check() { if (this.found !== undefined) throw this.found }
+
+  next() { this.serial += 1; return this.serial }
+
+  historyOf(key) {
+    if (!this.histories.has(key)) this.histories.set(key, [this.userMessage(key)])
+    return this.histories.get(key)
+  }
+
+  userMessage(key) {
+    return { role: 'user', content: [{ type: 'text', text: `u${this.next()} key=${key}` }] }
+  }
+
+  spawn(prompt, options) {
+    const child = new ScriptedChild()
+    const query = {
+      number: this.queries.length + 1, prompt, options, child, tag: options.systemPrompt.append, aborted: false,
+      stored: options.mcpServers !== undefined, announced: [], dispatched: new Set(), expected: new Set(),
+    }
+    options.abortController.signal.addEventListener('abort', () => { query.aborted = true; child.end() })
+    this.queries.push(query)
+    const owner = this.calls.find(call => call.tag === query.tag)
+    query.spawnedAborted = this.signals[owner.spec.signal].signal.aborted
+    query.holder = owner
+    this.log(`query#${query.number} started by ${query.tag}${query.stored ? ' (stored)' : ''}`)
+    if (query.stored) this.checkStart(query, owner)
+    return child
+  }
+
+  /** A stored query starts only for a call offered the tool server, the newest on its key, and once the key's old child is gone. */
+  checkStart(query, owner) {
+    const key = owner.spec.key
+    const number = `query#${query.number}`
+    if (query.spawnedAborted) this.flag(`${owner.tag} started ${number} after its signal was aborted`)
+    else if (owner.spec.mode !== 'tools') this.flag(`${owner.tag} (${owner.spec.mode}) was offered the tool server in ${number}`)
+    else if (owner.expectResume) this.flag(`${owner.tag} had results for the parked round and started ${number} instead of resuming it`)
+    else if (this.newest.get(key) !== owner) this.flag(`${owner.tag} started ${number} on ${key} after a newer call or a dispose took the key`)
+    const running = this.queries.filter(other => other !== query && other.stored && this.keyOf(other) === key && this.alive(other))
+    if (running.length > 0) {
+      this.flag(`${owner.tag} started ${number} on ${key} while ${running.map(other => `query#${other.number}`).join(', ')} was still running`)
+    }
+  }
+
+  clientFor(query) {
+    query.client ??= (async () => {
+      const [clientSide, serverSide] = InMemoryTransport.createLinkedPair()
+      await query.options.mcpServers['harness-tools'].instance.server.connect(serverSide)
+      const client = new Client({ name: 'test', version: '1.0.0' }, { capabilities: {} })
+      await client.connect(clientSide)
+      this.clients.push(client)
+      return client
+    })()
+    return query.client
+  }
+
+  unanswered(key) {
+    const history = this.historyOf(key)
+    const answered = new Set(history.filter(message => message.role === 'tool').map(message => String(message.toolCallId)))
+    return history.filter(message => message.role === 'assistant')
+      .flatMap(message => message.content.filter(block => block.type === 'tool-call').map(block => String(block.id)))
+      .filter(id => !answered.has(id))
+  }
+
+  /** True once the host holds a result for a call the last round announced and has said nothing since. */
+  resumable(key) {
+    const history = this.historyOf(key)
+    const tail = history.slice(history.findLastIndex(message => message.role === 'assistant') + 1)
+    return tail.length > 0 && tail.every(message => message.role === 'tool')
+  }
+
+  /** What a step's kind does right now, as [text, run]; a kind with nothing to act on is absent. */
+  moves(step) {
+    const key = KEYS[step.key]
+    const model = MODEL_NAMES[step.model]
+    const { signal } = step
+    const stopAfter = step.stop > 8 ? [1, 2, 4][step.stop - 9] : undefined
+    const back = (list, which) => list[list.length - 1 - (which % list.length)]
+    const call = (mode, on = key) => [
+      `call ${on} ${mode} ${model} sig${signal}${stopAfter === undefined ? '' : ` stopAfter ${stopAfter}`}`,
+      () => this.call({ key: on, mode, model, signal, stopAfter }),
+    ]
+    const open = KEYS.filter(candidate => this.unanswered(candidate).length > 0)
+    const resumable = KEYS.filter(candidate => this.resumable(candidate))
+    const listening = this.queries.filter(query => !query.child.finished)
+    const asking = this.queries.filter(query => query.stored && query.announced.some(id => !query.dispatched.has(id)))
+    const hangable = this.queries.filter(query => !query.child.hangs && this.isLive(query))
+    const releasable = this.queries.filter(query => query.child.held.length > 0)
+    const heard = listening.length === 0 ? undefined : back(listening, step.which)
+    const asked = asking.length === 0 ? undefined : back(asking, step.which)
+    const hanging = hangable.length === 0 ? undefined : back(hangable, step.which)
+    const releasing = releasable.length === 0 ? undefined : back(releasable, step.which)
+    const count = 1 + (step.which % 2)
+    return {
+      call: call('tools'),
+      toolless: call('toolless'),
+      detached: call('detached'),
+      say: [`say ${key}`, () => this.historyOf(key).push(this.userMessage(key))],
+      develop: [`develop ${key}`, () => this.historyOf(key).push({ role: 'developer', content: [{ type: 'text', text: 'tool added' }] })],
+      abort: [`abort sig${signal}`, () => this.abort(signal)],
+      dispose: ['dispose', () => this.dispose()],
+      answer: open.length === 0 ? undefined : (() => {
+        const answering = open[step.which % open.length]
+        return [`answer ${answering}${step.failed ? ' failed' : ''}`, () => this.answer(answering, step.failed)]
+      })(),
+      resume: resumable.length === 0 ? undefined : call('tools', resumable[step.which % resumable.length]),
+      toolUse: heard === undefined ? undefined : [`child toolUse x${count} -> query#${heard.number}`, () => this.toolUse(heard, count)],
+      text: heard === undefined ? undefined : [`child text -> query#${heard.number}`, () => this.text(heard)],
+      exit: heard === undefined ? undefined : [`child exits -> query#${heard.number}`, () => heard.child.end()],
+      crash: heard === undefined ? undefined : [`child crashes -> query#${heard.number}`, () => heard.child.crash(CRASH)],
+      failure: heard === undefined ? undefined : [`child API failure -> query#${heard.number}`, () => this.failure(heard)],
+      limit: heard === undefined ? undefined : [`child rate-limit stop -> query#${heard.number}`, () => this.limit(heard)],
+      dispatch: asked === undefined ? undefined : [`child dispatches a call -> query#${asked.number}`, () => this.dispatch(asked, step.which)],
+      hang: hanging === undefined ? undefined : [`child will hold its interrupt -> query#${hanging.number}`, () => { hanging.child.hangs = true }],
+      release: releasing === undefined ? undefined : [`child answers its held interrupt -> query#${releasing.number}`, () => releasing.child.release()],
+    }
+  }
+
+  apply(step) {
+    const move = this.moves(step)[step.kind]
+    if (move === undefined) return
+    const [text, run] = move
+    this.log(`step ${text}`)
+    run()
+    this.checkAlive()
+    this.check()
+  }
+
+  /**
+   * A signal ends the children whose latest call it belongs to, and no other. Those it should end are checked
+   * once the world settles; one ended that it should not is checked at once, since the abort's effects are
+   * synchronous.
+   */
+  abort(index) {
+    const before = this.queries.filter(query => this.isLive(query))
+    this.signals[index].abort()
+    const taken = before.find(query => !this.isLive(query) && query.holder.spec.signal !== index)
+    if (taken !== undefined) {
+      throw this.violation(`aborting sig${index} ended query#${taken.number}, which ${taken.holder.tag} on sig${taken.holder.spec.signal} holds`)
+    }
+    const ended = before.filter(query => query.holder.spec.signal === index)
+    if (ended.some(query => query.expected.size > 0)) this.abortedParked = true
+    this.reaping.push(...ended)
+  }
+
+  dispose() {
+    this.disposals.push(this.next())
+    this.newest.clear()
+    this.adapter.dispose().catch(error => this.flag(`dispose rejected: ${error.message}`))
+  }
+
+  answer(key, failed) {
+    const id = this.unanswered(key)[0]
+    this.historyOf(key).push(createToolResultMessage({
+      callId: ToolCallId(id), content: [{ type: 'text', text: `answer-${id}` }], isError: failed,
+    }))
+    this.answers.set(id, failed)
+  }
+
+  call(spec) {
+    const serial = this.next()
+    const tag = `call#${serial}`
+    const history = this.historyOf(spec.key)
+    const held = this.adapter.hold
+    const call = {
+      tag, serial, spec, chunks: [], error: undefined, settled: false, abandoned: false, toolCalls: [], expectResume: false,
+      refusable: held !== undefined && (held.family === undefined || MODELS[spec.model].includes(held.family)),
+      waitingAtEnding: false,
+      parkedBefore: this.queries.some(query => query.stored && this.keyOf(query) === spec.key && this.isLive(query) && query.expected.size > 0),
+      closingBefore: this.queries.some(query => query.stored && this.keyOf(query) === spec.key && !this.isLive(query) && this.alive(query)),
+    }
+    this.predictResume(call, history)
+    call.claimed = spec.mode === 'tools' && !call.expectResume && !this.signals[spec.signal].signal.aborted
+    if (call.claimed) this.newest.set(spec.key, call)
+    const options = {
+      provider: 'claude-bridge', model: MODELS[spec.model], sessionId: spec.key, system: tag,
+      messages: [...history], signal: this.signals[spec.signal].signal,
+      ...(spec.mode === 'toolless' ? {} : { tools: [TOOL('alpha')] }),
+      ...(spec.mode === 'detached' ? { purpose: 'compaction' } : {}),
+    }
+    this.calls.push(call)
+    void this.consume(call, options, history)
+  }
+
+  /**
+   * The adapter decides at the moment of the call, with no await before it, whether a call resumes the parked
+   * query: the signal is live, nothing after the last assistant message asks for a fresh query, and one of
+   * the results is for a call the live query announced and has not been given an answer for.
+   */
+  predictResume(call, history) {
+    const { spec } = call
+    const tail = history.slice(history.findLastIndex(message => message.role === 'assistant') + 1)
+    const fresh = tail.some(message => message.role !== 'tool' && message.role !== 'developer')
+    call.fresh = fresh
+    if (spec.mode !== 'tools' || fresh || this.signals[spec.signal].signal.aborted) return
+    const parked = this.queries.filter(query => query.stored && this.keyOf(query) === spec.key && this.isLive(query))
+    const answered = tail.filter(message => message.role === 'tool').map(message => String(message.toolCallId))
+    const [query] = parked
+    if (query === undefined || !answered.some(id => query.expected.has(id))) return
+    for (const id of answered) query.expected.delete(id)
+    query.holder = call
+    call.expectResume = true
+  }
+
+  async consume(call, options, history) {
+    const iterator = this.adapter.stream(options)[Symbol.asyncIterator]()
+    try {
+      while (true) {
+        if (call.spec.stopAfter !== undefined && call.chunks.length >= call.spec.stopAfter) {
+          call.abandoned = true
+          await iterator.return()
+          break
+        }
+        const step = await iterator.next()
+        if (step.done === true) break
+        const chunk = step.value
+        call.chunks.push(chunk)
+        if (chunk.type === 'block-end' && chunk.block.type === 'tool-call') call.toolCalls.push(String(chunk.block.id))
+        if (chunk.type === 'finish' && chunk.reason.kind === 'tool-calls') {
+          const owner = this.queries.find(query => query.announced.includes(call.toolCalls[0]))
+          for (const id of call.toolCalls) owner.expected.add(id)
+          history.push(createAssistantMessage({
+            content: call.toolCalls.map(id => ({ type: 'tool-call', id: ToolCallId(id), name: 'alpha', arguments: '{}' })),
+            source: { provider: 'claude-bridge', model: options.model },
+          }))
+        }
+      }
+    } catch (error) {
+      call.error = error
+    }
+    call.settled = true
+    const outcome = call.error !== undefined ? `threw ${typeof call.error.code === 'string' ? call.error.code : call.error.name}`
+      : call.abandoned ? 'abandoned' : `finished ${call.chunks.at(-1)?.reason?.kind}`
+    this.log(`${call.tag} ${outcome}`)
+  }
+
+  text(query) {
+    query.child.event({ type: 'content_block_start', index: 0, content_block: { type: 'text' } })
+    query.child.event({ type: 'content_block_delta', index: 0, delta: { text: 'said' } })
+    query.child.event({ type: 'content_block_stop', index: 0 })
+    query.child.event({ type: 'message_stop' })
+  }
+
+  toolUse(query, count) {
+    const ids = Array.from({ length: count }, () => `tu${this.next()}`)
+    ids.forEach((id, index) => {
+      query.child.event({ type: 'content_block_start', index, content_block: { type: 'tool_use', id, name: 'mcp__harness-tools__alpha' } })
+      query.child.event({ type: 'content_block_delta', index, delta: { partial_json: '{}' } })
+      query.child.event({ type: 'content_block_stop', index })
+    })
+    query.child.event({ type: 'message_stop' })
+    query.announced.push(...ids)
+  }
+
+  limit(query) {
+    query.child.push({
+      type: 'rate_limit_event', uuid: 'u', session_id: 's',
+      rate_limit_info: {
+        status: 'rejected', rateLimitType: HOLD_WINDOWS[this.hold], overageStatus: 'rejected',
+        resetsAt: Math.floor((Date.now() + HOUR_MS) / 1000), isUsingOverage: false,
+      },
+    })
+  }
+
+  failure(query) {
+    query.child.push({ type: 'result', subtype: 'success', is_error: true, api_error_status: 500, result: 'the API failed' })
+  }
+
+  dispatch(query, which) {
+    const open = query.announced.filter(id => !query.dispatched.has(id))
+    const id = open[which % open.length]
+    query.dispatched.add(id)
+    const handler = { query, id, state: 'parked', text: undefined }
+    this.handlers.push(handler)
+    void (async () => {
+      try {
+        const client = await this.clientFor(query)
+        const result = await client.callTool({ name: 'alpha', arguments: {}, _meta: { 'claudecode/toolUseId': id } })
+        handler.state = 'answered'
+        handler.text = result.content[0].text
+      } catch (error) {
+        handler.state = 'rejected'
+        handler.error = error
+      }
+      this.log(`handler ${handler.id} ${handler.state}: ${handler.text ?? handler.error?.message}`)
+    })()
+  }
+
+  keyOf(query) { return this.calls.find(call => call.tag === query.tag).spec.key }
+
+  /** Not yet told to end: the session is still held, or the child's stream is still being read. */
+  isLive(query) { return query.child.interrupts === 0 && !query.aborted }
+
+  /** The child process still runs, even when it has been told to stop and its interrupt has not come back. */
+  alive(query) { return !query.aborted }
+
+  checkAlive() {
+    for (const key of KEYS) {
+      const running = this.queries.filter(query => query.stored && this.keyOf(query) === key && this.alive(query))
+      if (running.length > 1) {
+        this.flag(`session ${key} has ${running.length} live queries: ${running.map(query => `query#${query.number}`).join(', ')}`)
+      }
+    }
+  }
+
+  checkQuiescent() {
+    this.checkAlive()
+    this.check()
+    for (const query of this.reaping.splice(0)) {
+      if (this.isLive(query)) throw this.violation(`query#${query.number} is still running after the signal of ${query.holder.tag} was aborted`)
+    }
+    for (const handler of this.handlers) {
+      if (handler.state === 'parked' && !this.isLive(handler.query)) {
+        throw this.violation(`handler ${handler.id} is still parked on ended query#${handler.query.number}`)
+      }
+    }
+  }
+
+  checkEnded(when) {
+    for (const query of this.queries) {
+      if (query.child.interrupts !== 1 || !query.aborted) {
+        throw this.violation(`${when}: query#${query.number} (${query.tag}) was interrupted ${query.child.interrupts} times and ${query.aborted ? 'aborted' : 'not aborted'}`)
+      }
+    }
+  }
+
+  /** A claim is superseded when a newer call claimed the same key, or a dispose voided every claim, after it was made. */
+  superseded(call) {
+    return call.claimed && (
+      this.calls.some(other => other.claimed && other.spec.key === call.spec.key && other.serial > call.serial)
+      || this.disposals.some(serial => serial > call.serial)
+    )
+  }
+
+  checkCalls() {
+    for (const call of this.calls) {
+      const started = this.queries.filter(query => query.tag === call.tag)
+      const closed = call.error?.code === STREAM_CLOSED
+      if (started.length > 1) throw this.violation(`${call.tag} started ${started.length} queries`)
+      if (call.refusable && started.length > 0) throw this.violation(`${call.tag} started a query while ${this.hold} was held`)
+      if (started.some(query => query.spawnedAborted)) throw this.violation(`${call.tag} started a query after its signal was aborted`)
+      if (call.expectResume && started.length > 0) throw this.violation(`${call.tag} had results for the parked round and started a new query instead of resuming it`)
+      if (closed && started.length === 0 && !call.expectResume && !this.superseded(call)) {
+        throw this.violation(`${call.tag} ended ${STREAM_CLOSED} with no query, but no newer call or dispose took its key`)
+      }
+      const supersededAway = started.length === 0 && closed && this.superseded(call)
+      if (!call.expectResume && !call.refusable && !this.disturbed(call) && started.length !== 1 && !supersededAway) {
+        throw this.violation(`${call.tag} (${call.fresh ? 'a new prompt' : call.spec.mode}) started ${started.length} queries, not 1`)
+      }
+      if (call.spec.mode !== 'tools') {
+        if (started.some(query => query.stored)) throw this.violation(`${call.tag} (${call.spec.mode}) was offered the tool server`)
+        if (call.chunks.some(chunk => chunk.type === 'tool-call-delta' || (chunk.type === 'finish' && chunk.reason.kind === 'tool-calls'))) {
+          throw this.violation(`${call.tag} (${call.spec.mode}) announced a tool call`)
+        }
+      }
+      if (!call.settled) throw this.violation(`${call.tag} never ended`)
+      const finishes = call.chunks.filter(chunk => chunk.type === 'finish').length
+      if (call.error !== undefined) {
+        const typed = call.error instanceof LlmError || call.error === CRASH || call.error === this.signals[call.spec.signal].signal.reason
+        if (!typed) throw this.violation(`${call.tag} threw an untyped ${call.error.name}: ${call.error.message}`)
+        if (finishes !== 0) throw this.violation(`${call.tag} threw after finishing`)
+      } else if (!call.abandoned && !(finishes === 1 && call.chunks.at(-1).type === 'finish')) {
+        throw this.violation(`${call.tag} ended with ${finishes} finish chunks, the last chunk ${call.chunks.at(-1)?.type}`)
+      }
+    }
+  }
+
+  checkHandlers() {
+    for (const handler of this.handlers) {
+      if (handler.state === 'parked') throw this.violation(`handler ${handler.id} on query#${handler.query.number} was never answered`)
+      if (handler.state === 'rejected') throw this.violation(`handler ${handler.id} rejected: ${handler.error.message}`)
+      const allowed = this.answers.has(handler.id) ? [`answer-${handler.id}`, ENDED] : [ENDED]
+      if (!allowed.includes(handler.text)) {
+        throw this.violation(`handler ${handler.id} got ${JSON.stringify(handler.text)}, expected one of ${JSON.stringify(allowed)}`)
+      }
+    }
+  }
+
+  /**
+   * A call may legitimately start no query when its signal fired or a hold was recorded at some point in the run,
+   * or when the abort ending fired its signal while it was still waiting for the old child.
+   */
+  disturbed(call) {
+    return this.signalsFired[call.spec.signal] || this.holdRecorded || call.waitingAtEnding
+  }
+
+  checkListeners() {
+    this.signals.forEach((controller, index) => {
+      const count = getEventListeners(controller.signal, 'abort').length
+      if (count !== 0) throw this.violation(`signal ${index} still has ${count} abort listeners`)
+    })
+  }
+
+  /** Let every child that holds its interrupt answer, until none is left; false if a close is still held after that. */
+  async answerHeldInterrupts() {
+    await settle()
+    for (let round = 0; round < RELEASE_ROUNDS; round += 1) {
+      const holding = this.queries.filter(query => query.child.held.length > 0)
+      if (holding.length === 0) return true
+      for (const query of holding) query.child.release()
+      await settle()
+    }
+    return false
+  }
+
+  async teardown(ending) {
+    await settle()
+    this.checkQuiescent()
+    this.signalsFired = this.signals.map(controller => controller.signal.aborted)
+    this.holdRecorded = this.adapter.hold !== undefined
+    if (ending === 'dispose') {
+      this.dispose()
+      await settle()
+      this.check()
+      for (const query of this.queries.filter(entry => entry.stored && this.isLive(entry))) {
+        throw this.violation(`query#${query.number} (${query.tag}) outlived dispose`)
+      }
+      await this.closesEnded()
+      for (const query of this.queries) query.child.end()
+      await this.closesEnded()
+      this.checkListeners()
+      this.signals.forEach(controller => controller.abort())
+    } else {
+      for (const call of this.calls) call.waitingAtEnding = !call.settled && !this.queries.some(query => query.tag === call.tag)
+      this.signals.forEach(controller => controller.abort())
+      await settle()
+      this.checkQuiescent()
+      await this.closesEnded()
+      this.checkEnded('after every signal fired')
+      for (const query of this.queries) query.child.end()
+      await this.closesEnded()
+      this.dispose()
+    }
+    await this.closesEnded()
+    this.check()
+    this.checkCalls()
+    this.checkHandlers()
+    this.checkEnded('at the end')
+  }
+
+  async closesEnded() {
+    if (!await this.answerHeldInterrupts()) throw this.violation('a close never ended after its child answered the interrupt')
+  }
+
+  /** The flows this run reached, for the guard that fails the test when the generator stops reaching one. */
+  reached() {
+    const started = call => this.queries.some(query => query.tag === call.tag)
+    return {
+      'a parked round': this.calls.some(call => finishedWith(call, 'tool-calls')),
+      'a resume of a parked round': this.calls.some(call => call.expectResume),
+      'a handler answered with its result': this.handlers.some(handler => handler.text?.startsWith('answer-')),
+      'a call refused during a hold': this.calls.some(call => call.refusable),
+      'a new prompt after a parked round': this.calls.some(call => call.parkedBefore && call.fresh && call.spec.mode === 'tools'),
+      'an abort that ended a parked child': this.abortedParked,
+      'a call that arrived while the old child was closing': this.calls.some(call => call.claimed && call.closingBefore),
+      'a call that waited for the old child and then started': this.calls.some(call => call.claimed && call.closingBefore && started(call)),
+      'a call superseded while it waited': this.calls.some(call => call.claimed && !started(call) && call.error?.code === STREAM_CLOSED),
+    }
+  }
+
+  async cleanup() {
+    this.signals.forEach(controller => controller.abort())
+    for (const query of this.queries) query.child.end()
+    await this.answerHeldInterrupts()
+    for (const query of this.queries) query.child.end()
+    await this.answerHeldInterrupts()
+    await Promise.allSettled(this.clients.map(client => client.close()))
+  }
+}
+
+const PAUSES = fc.constantFrom('settle', 0, 1, 2, 4)
+
+const MOVE_WEIGHTS = {
+  call: 12, resume: 14, toolUse: 10, dispatch: 11, answer: 10, text: 4, say: 6, toolless: 3, detached: 3,
+  exit: 3, hang: 4, release: 5, abort: 3, limit: 2, develop: 1, dispose: 1, crash: 1, failure: 1,
+}
+
+const STEP = fc.record({
+  kind: fc.constantFrom(...Object.entries(MOVE_WEIGHTS).flatMap(([kind, weight]) => Array(weight).fill(kind))),
+  key: fc.nat(KEYS.length - 1),
+  signal: fc.nat(SIGNAL_COUNT - 1),
+  model: fc.nat(MODEL_NAMES.length - 1),
+  which: fc.nat(3),
+  stop: fc.nat(11),
+  failed: fc.boolean(),
+  pause: PAUSES,
+})
+
+const SCENARIO = fc.record({
+  hold: fc.constantFrom('opus', 'sonnet', 'all'),
+  ending: fc.constantFrom('abort', 'dispose'),
+  steps: fc.array(STEP, { minLength: 1, maxLength: 40, size: 'max' }),
+})
+
+test('no interleaving of child events, harness calls and teardown breaks the bridge', { timeout: Math.max(120_000, RUNS * 10) }, async () => {
+  const reachedRuns = {}
+  await fc.assert(fc.asyncProperty(SCENARIO, async scenario => {
+    world = new World(scenario.hold)
+    try {
+      for (const step of scenario.steps) {
+        world.apply(step)
+        if (step.pause === 'settle') {
+          await settle()
+          world.checkQuiescent()
+        } else {
+          await turns(step.pause)
+          world.check()
+        }
+      }
+      await world.teardown(scenario.ending)
+      for (const [flow, hit] of Object.entries(world.reached())) reachedRuns[flow] = (reachedRuns[flow] ?? 0) + (hit ? 1 : 0)
+    } finally {
+      await world.cleanup()
+    }
+  }), { seed: SEED, numRuns: RUNS })
+
+  if (RUNS < COVERAGE_MIN_RUNS) return
+  for (const [flow, count] of Object.entries(reachedRuns)) {
+    assert.ok(count >= RUNS * COVERAGE_MIN_FRACTION, `the generator reached "${flow}" in ${count} of ${RUNS} runs, under ${COVERAGE_MIN_FRACTION * 100}%`)
+  }
+})

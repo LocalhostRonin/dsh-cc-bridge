@@ -259,6 +259,29 @@ test('a key reports the close in flight on it until the dropped session has ende
   await within(staleDrop)
 })
 
+test('a close that ends while a newer close is in flight on the key leaves the newer one reported', async () => {
+  const store = new SessionStore()
+  const older = store.open('S')
+  let releaseOlder
+  older.interrupt = () => new Promise(resolve => { releaseOlder = resolve })
+  const olderDrop = store.drop('S')
+
+  const newer = store.open('S')
+  let releaseNewer
+  newer.interrupt = () => new Promise(resolve => { releaseNewer = resolve })
+  const newerDrop = store.drop('S')
+  const pending = store.pendingClose('S')
+  assert.notEqual(pending, undefined)
+
+  releaseOlder()
+  await within(olderDrop)
+  assert.equal(store.pendingClose('S'), pending, 'the older close ending does not clear the record of the newer one')
+
+  releaseNewer()
+  await within(newerDrop)
+  assert.equal(store.pendingClose('S'), undefined, 'nothing is closing once the newer session has ended')
+})
+
 test('closeAll answers every parked handler of a session, the dispatched call and the one the child has yet to ask for', async () => {
   const store = new SessionStore()
   const session = store.open('S')
