@@ -1560,3 +1560,18 @@ test('a failed result that arrives after the host aborted surfaces as the abort,
   const { error } = await within(turn)
   assert.equal(error?.name, 'AbortError', `${error?.name}: ${error?.message}`)
 })
+
+test('the model info the adapter resolves advertises every effort the CLI map accepts, for a known id and an unknown one', async () => {
+  const { EFFORT } = await import('../lib/models.js')
+  const adapter = new ClaudeBridgeAdapter({})
+  for (const id of ['claude-haiku-4-5', 'claude-not-in-the-catalogue']) {
+    const resolved = await adapter.resolveModel('claude-bridge', id)
+    const prepared = (await adapter.prepareCall('claude-bridge', id)).model
+    for (const info of [resolved, prepared]) {
+      assert.ok(info.reasoning, `${id} advertises no reasoning, so the harness rejects every explicit effort`)
+      const advertised = info.reasoning.efforts.map(effort => effort.id)
+      for (const effort of Object.keys(EFFORT)) assert.ok(advertised.includes(effort), `${id} does not advertise ${effort}`)
+      assert.equal(info.reasoning.defaultEffort, undefined, 'a default would change callers that name no effort')
+    }
+  }
+})
