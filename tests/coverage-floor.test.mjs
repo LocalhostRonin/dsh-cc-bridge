@@ -115,9 +115,9 @@ const MEASURED_AGAINST_FLOOR = [
     failures: [],
   },
   {
-    name: 'covered branches are deleted and the same 3 stay uncovered (3 of 222 to 3 of 220)',
+    name: 'covered branches are deleted and the same 3 stay uncovered (3 of 224 to 3 of 222)',
     floor: at(0, 3, 0),
-    lcov: lcovOf([998, 998], [217, 220], [103, 103]),
+    lcov: lcovOf([998, 998], [219, 222], [103, 103]),
     failures: [],
   },
   {
