@@ -14,8 +14,9 @@ test('the current Claude models are listed', () => {
 })
 
 /**
- * Measured in the Agent SDK against a subscription login, per plan
- * (pi-claude-bridge diag/CONTEXT-SIZE.md, "Served context windows").
+ * Measured in the Agent SDK against a subscription login, per plan: the rows other than claude-haiku-5-5 in
+ * pi-claude-bridge diag/CONTEXT-SIZE.md, "Served context windows"; claude-haiku-5-5 by the live probe recorded
+ * in this repo's commit 642df54, which has no row there.
  *
  * `[1m]` serves 1M with Extra Usage off on every plan measured:
  */
@@ -43,6 +44,13 @@ test('the model id asked of the CLI and the window reported follow the measured 
   for (const [id, longContext, cli, window] of rows) {
     assert.equal(cliModelId(id, longContext), cli, `${id} longContext=${longContext}: CLI id`)
     assert.equal(contextWindowFor(id, longContext), window, `${id} longContext=${longContext}: window`)
+  }
+})
+
+test('catalogue entries carry an id, a name, a base window, a long-context mode and the effort levels, and no per-model cost: usage is billed to the plan', () => {
+  for (const entry of MODELS) {
+    const keys = Object.keys(entry).filter(key => key !== 'defaultEffort' && key !== 'efforts')
+    assert.deepEqual(keys.sort(), ['contextWindow', 'id', 'longContext', 'name'], entry.id)
   }
 })
 

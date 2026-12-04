@@ -253,7 +253,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     })
   }
 
-  async prepareCall(
+  override async prepareCall(
     provider: string, model: string, _signal?: AbortSignal,
   ): Promise<{ model: LlmResolvedModelInfo; stream: (options: GenerateOptions) => AsyncIterable<StreamChunk> }> {
     return {

@@ -1,5 +1,5 @@
 export interface BridgeConfig {
-  /** Also ask for the one-million-token window on the models where it is plan gated, paid by Extra Usage, or unmeasured. */
+  /** Also ask for the one-million-token window on the models where it is plan gated or paid by Extra Usage. */
   longContext?: boolean
   /** A `claude` executable to run instead of the one the SDK ships. PATH is not consulted. */
   pathToClaudeCodeExecutable?: string

@@ -2,6 +2,7 @@ import js from '@eslint/js'
 import { defineConfig } from 'eslint/config'
 import tseslint from 'typescript-eslint'
 import commentAllowlist from './lint/comment-allowlist.json' with { type: 'json' }
+import noStackedDocBlocks from './lint/no-stacked-doc-blocks.mjs'
 import noUnlistedComments from './lint/no-unlisted-comments.mjs'
 
 const timerMessage = 'Do not time or defer your way out of an ordering race: fix the ordering itself (await the thing, or hand it over explicitly). Bounded teardown goes through withTimeout in src/session.ts.'
@@ -11,8 +12,12 @@ const timersModule = `/^(${timersModules.join('|').replaceAll('/', '\\/')})$/`
 
 // Matches the name wherever it appears, not only calls, so aliases (`const s = setImmediate`,
 // `globalThis['setTimeout']`) are caught. The timers modules are caught by static import and re-export
-// (no-restricted-imports below) and by import() with a literal specifier (dynamicTimersImport); a
-// specifier assembled at run time, or process.getBuiltinModule, is not.
+// (no-restricted-imports below), by import() with a literal specifier (dynamicTimersImport), and by a literal
+// timers module name handed to any call (timersNameArgument: require, createRequire(...)(...)). createRequire
+// and getBuiltinModule are banned by name, and AbortSignal.timeout by its literal spellings (abortSignalTimeout).
+// Still open: import() with a specifier assembled at run time, a timer reached through another API (a callback
+// API wrapped by util.promisify, say), and AbortSignal.timeout through an alias or a computed key that is not a
+// literal.
 const deferral = (names, outside = '') => {
   const name = `/^(${names.join('|')})$/`
   return {
@@ -23,6 +28,22 @@ const deferral = (names, outside = '') => {
 
 const dynamicTimersImport = {
   selector: `ImportExpression > Literal.source[value=${timersModule}], ImportExpression > TemplateLiteral.source > TemplateElement[value.raw=${timersModule}]`,
+  message: timerMessage,
+}
+
+const timersNameArgument = {
+  selector: `CallExpression > Literal[value=${timersModule}], CallExpression > TemplateLiteral > TemplateElement[value.raw=${timersModule}]`,
+  message: timerMessage,
+}
+
+const moduleLoaders = {
+  selector: ':matches(Identifier[name=/^(createRequire|getBuiltinModule)$/], MemberExpression[computed=true] > Literal[value=/^(createRequire|getBuiltinModule)$/])',
+  message: timerMessage,
+}
+
+const abortSignal = ':matches(Identifier[name=AbortSignal], MemberExpression[property.name=AbortSignal][computed=false], MemberExpression[property.value=AbortSignal][computed=true])'
+const abortSignalTimeout = {
+  selector: `MemberExpression:matches([computed=false][property.name=timeout], [computed=true][property.value=timeout], [computed=true][property.quasis.0.value.raw=timeout]) > ${abortSignal}.object`,
   message: timerMessage,
 }
 
@@ -46,6 +67,9 @@ export default defineConfig(
         'error',
         deferral(deferralNames),
         dynamicTimersImport,
+        timersNameArgument,
+        moduleLoaders,
+        abortSignalTimeout,
       ],
       'no-restricted-imports': ['error', {
         paths: timersModules.map(name => ({ name, message: timerMessage })),
@@ -71,12 +95,17 @@ export default defineConfig(
         deferral(deferralNames.filter(name => name !== 'setTimeout')),
         deferral(['setTimeout'], ":not(VariableDeclarator[id.name='withTimeout'] *)"),
         dynamicTimersImport,
+        timersNameArgument,
+        moduleLoaders,
+        abortSignalTimeout,
       ],
     },
   },
   {
     files: ['tests/**/*.mjs', 'lint/**/*.mjs', 'scripts/**/*.mjs'],
     extends: [js.configs.recommended],
+    plugins: { local: { rules: { 'no-stacked-doc-blocks': noStackedDocBlocks } } },
+    rules: { 'local/no-stacked-doc-blocks': 'error' },
     languageOptions: {
       globals: {
         process: 'readonly',

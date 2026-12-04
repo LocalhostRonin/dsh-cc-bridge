@@ -10,6 +10,7 @@ import { basename, join, resolve } from 'node:path'
 import { ESLint, Linter } from 'eslint'
 import ts from 'typescript'
 import tseslint from 'typescript-eslint'
+import noStackedDocBlocks from '../lint/no-stacked-doc-blocks.mjs'
 import noUnlistedComments from '../lint/no-unlisted-comments.mjs'
 
 const TEST_TIMEOUT_MS = 3000
@@ -24,6 +25,12 @@ const lint = (code, allowlist = [], filename = 'src/sample.ts') => new Linter({ 
   plugins: { local: { rules: { 'no-unlisted-comments': noUnlistedComments } } },
   rules: { 'local/no-unlisted-comments': ['error', { allowlist }] },
 }], { filename }).filter(message => message.ruleId === 'local/no-unlisted-comments')
+
+const lintStacked = (code, filename = 'tests/sample.test.mjs') => new Linter({ cwd: ROOT, configType: 'flat' }).verify(code, [{
+  files: ['**/*.mjs'],
+  plugins: { local: { rules: { 'no-stacked-doc-blocks': noStackedDocBlocks } } },
+  rules: { 'local/no-stacked-doc-blocks': 'error' },
+}], { filename })
 
 const entry = (text, file = 'src/sample.ts') => ({ file, text, reason: 'exported API doc' })
 
@@ -188,5 +195,72 @@ test('importing a module that is not a timers module is allowed', async () => {
   for (const call of ["import('node:fs')", "import('./timers.js')", "import('node:timers-extra')"]) {
     const code = `export const load = async (): Promise<unknown> => await ${call}\n`
     assert.deepEqual(await lintShipped(code, 'src/probe.ts'), [], call)
+  }
+})
+
+test('timers reached without an import statement are errors: AbortSignal.timeout, a timers name passed to a call, createRequire, getBuiltinModule', async () => {
+  const banned = [
+    ['export const signal = AbortSignal.timeout(5)\n', 1],
+    ['export const signal = globalThis.AbortSignal.timeout(5)\n', 1],
+    ["export const signal = globalThis['AbortSignal'].timeout(5)\n", 1],
+    ["export const signal = AbortSignal['timeout'](5)\n", 1],
+    ['export const signal = AbortSignal[`timeout`](5)\n', 1],
+    ["export const signal = globalThis.AbortSignal['timeout'](5)\n", 1],
+    ["export const timers = require('node:timers')\n", 1],
+    ["export const timers = require('timers/promises')\n", 1],
+    ['export const timers = require(`node:timers/promises`)\n', 1],
+    ["export const timers = process.getBuiltinModule('node:timers')\n", 2],
+    ["export const timers = globalThis.process['getBuiltinModule']('timers')\n", 2],
+    ["export const timers = createRequire(import.meta.url)('timers/promises')\n", 2],
+    ["import { createRequire } from 'node:module'\nexport const unused = 1\n", 2],
+    ['export const find = process.getBuiltinModule\n', 1],
+  ]
+  for (const file of ['src/probe.ts', 'src/session.ts']) {
+    for (const [code, count] of banned) {
+      assert.deepEqual(
+        (await lintShipped(code, file)).map(message => message.ruleId).filter(ruleId => ruleId === 'no-restricted-syntax'),
+        Array(count).fill('no-restricted-syntax'),
+        `${file}: ${code.trim()}`,
+      )
+    }
+  }
+})
+
+test('AbortSignal as a type, its other statics, and a call that is handed a module name that is not a timers module are allowed', async () => {
+  const allowed = [
+    'export const aborted = (signal: AbortSignal): boolean => signal.aborted\n',
+    'export const signal = AbortSignal.abort()\n',
+    "export const name = String('node:fs')\n",
+    'export const load = process.getBuiltinModuleCount\n',
+    "export const own = { timeout: 5 }.timeout\n",
+  ]
+  for (const code of allowed) {
+    assert.deepEqual(await lintShipped(code, 'src/probe.ts'), [], code.trim())
+  }
+})
+
+test('two doc blocks with only whitespace between them are an error, reported at the second', () => {
+  const code = '/** First. */\n\n  /** Second. */\nexport const a = 1\n'
+  const found = lintStacked(code)
+  assert.deepEqual(found.map(message => [message.ruleId, message.line, message.severity]), [['local/no-stacked-doc-blocks', 3, 2]])
+  assert.match(found[0].message, /Merge them into one block/)
+  assert.equal(lintStacked('/** One. */\n/** Two. */\n/** Three. */\nexport const a = 1\n').length, 2)
+})
+
+test('doc blocks with code or another comment between them, or plain blocks, are not stacked', () => {
+  for (const code of [
+    '/** One. */\nexport const a = 1\n/** Two. */\nexport const b = 2\n',
+    '/** One. */\n// a line comment\n/** Two. */\nexport const a = 1\n',
+    '/* one */\n/* two */\nexport const a = 1\n',
+    '/** One. */\n/* two */\nexport const a = 1\n',
+    '/**/\n/** Two. */\nexport const a = 1\n',
+  ]) assert.deepEqual(lintStacked(code), [], code)
+})
+
+test('stacked doc blocks fail the shipped config in tests/, lint/ and scripts/', async () => {
+  const code = '/** One. */\n/** Two. */\nexport const a = 1\n'
+  for (const filePath of ['tests/probe.test.mjs', 'lint/probe.mjs', 'scripts/probe.mjs']) {
+    const found = (await lintShipped(code, filePath)).map(message => message.ruleId)
+    assert.deepEqual(found, ['local/no-stacked-doc-blocks'], filePath)
   }
 })
