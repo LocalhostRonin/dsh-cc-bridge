@@ -21,13 +21,14 @@
  * child an earlier call still reads supersedes that call too: it ends
  * STREAM_CLOSED, and its signal no longer ends the child. The one round end it
  * may still report is a tool round whose last message the child had already
- * handed over when the resume landed: that round's end is the earlier call's,
- * and the resume reads on after it. A call still reading a stored query when it
- * is interrupted before its child ended (a newer call, a dispose) is cut off: it
- * never finishes with a stop, which would read as a finished turn. So is a call
- * whose signal aborts while it waits on its child: it ends with the signal's
- * reason (or STREAM_CLOSED when a newer call or a dispose took it first), never
- * a stop.
+ * handed over when the resume landed, and the resume reads on after it. If the
+ * call had not yet accepted that message, the shipped adapter turns it away and
+ * no call reports the round (see checkSupersededResumes). A call still reading
+ * a stored query when it is interrupted before its child ended (a newer call, a
+ * dispose) is cut off: it never finishes with a stop, which would read as a
+ * finished turn. So is a call whose signal aborts while it waits on its child:
+ * it ends with the signal's reason (or STREAM_CLOSED when a newer call or a
+ * dispose took it first), never a stop.
  *
  *   npm test                                       FC_RUNS_DEFAULT runs on FC_SEED_DEFAULT
  *   FC_RUNS=60000 node --experimental-test-module-mocks --test tests/interleavings.test.mjs
@@ -561,12 +562,13 @@ class World {
    * A resume that took a child an earlier call still read has superseded that call. Once the world settles the
    * earlier call has ended with STREAM_CLOSED (or its own signal's reason if that fired first): not still
    * reading, and never a stop that reads as a finished turn. A superseded call reports a round end only when
-   * the child had already handed the adapter that round's last message at the takeover (the end then has one
-   * owner, the earlier call, which may still be yielding its chunks): it finishes tool-calls, and every tool
-   * call it reported belongs to such a round. A call that had not been handed its round end never reports one,
-   * because the call that took over the child owns that round. The World sees the child hand the message over,
-   * not which call accepted it, so a takeover between hand-out and accept is not told apart here: the adapter
-   * tests pin that side.
+   * the child had already handed the adapter that round's last message at the takeover: it finishes tool-calls,
+   * and every tool call it reported belongs to such a round. A call that had not been handed its round end never
+   * reports one. Nothing here requires any call to report a round. The World sees the child hand the message
+   * over, not which call accepted it, so a takeover between hand-out and accept passes either way: the earlier
+   * call reports the round, or it is turned away. The shipped adapter turns it away at accept, and the resume
+   * reads that last message without having seen the round's blocks, so it finishes no round either: no call
+   * ends the round with tool-calls. The adapter test of a takeover in that gap pins only the turn-away.
    */
   checkSupersededResumes() {
     for (const call of this.calls) {

@@ -49,14 +49,19 @@ class FakeQuery {
     this.pushMessage({ type: 'stream_event', event })
   }
 
-  /** Events for one assistant message that ends by calling `names`. */
-  pushToolCalls(names) {
+  /** The blocks of one assistant message that calls `names`, up to but not including its message_stop. */
+  pushToolBlocks(names) {
     names.forEach(({ id, name }, position) => {
       this.push({ type: 'content_block_start', index: position,
         content_block: { type: 'tool_use', id, name: `mcp__harness-tools__${name}` } })
       this.push({ type: 'content_block_delta', index: position, delta: { partial_json: '{}' } })
       this.push({ type: 'content_block_stop', index: position })
     })
+  }
+
+  /** Events for one assistant message that ends by calling `names`. */
+  pushToolCalls(names) {
+    this.pushToolBlocks(names)
     this.push({ type: 'message_stop' })
   }
 
@@ -2225,6 +2230,48 @@ test('a resume that takes the child after an earlier call took its round\'s end 
   assert.deepEqual(chunks.map(entry => entry.type), ['block-start', 'tool-call-delta', 'block-end'])
   assert.equal(calls.length, 1, 'neither resume started a query')
   await adapter.dispose()
+})
+
+test('a resume that takes the child after it handed over a round\'s last message and before the earlier call accepted it turns that call away', async () => {
+  const landings = {
+    'before the earlier call\'s read of the message resolves': land => land(),
+    'after the earlier call\'s read of the message resolved': land => queueMicrotask(land),
+  }
+  for (const [where, land] of Object.entries(landings)) {
+    calls.length = 0
+    const adapter = new ClaudeBridgeAdapter({})
+    const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
+    const handlerA = callTool(parked.client, 'alpha', 'toolu_A')
+    const handlerB = callTool(parked.client, 'alpha', 'toolu_B')
+    const resume = (...results) => adapter.stream(baseOptions({
+      tools: parked.tools, messages: [...parked.history, ...results],
+    }))
+    const earlier = resume(answer('toolu_A', 'answer-A'))[Symbol.asyncIterator]()
+    const heard = earlier.next()
+    assert.equal(await outcomeOf(handlerA), 'answer-A')
+
+    parked.round.fake.pushToolBlocks([{ id: 'toolu_C', name: 'alpha' }])
+    const reported = [(await within(heard)).value]
+    for (let block = 1; block < 3; block += 1) reported.push((await within(earlier.next())).value)
+    assert.deepEqual(reported.map(entry => entry.type), ['block-start', 'tool-call-delta', 'block-end'], where)
+    const read = earlier.next().catch(error => error)
+    await new Promise(resolve => setImmediate(resolve)) // the earlier call now waits on the child's last message of the round
+
+    parked.round.fake.push({ type: 'message_stop' })
+    const newest = new Promise(resolve => land(() => resolve(collect(resume(answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B'))))))
+    assert.equal(await outcomeOf(handlerB), 'answer-B', where)
+
+    // Neither call reports the round end in this gap; that is not asserted here.
+    assert.equal((await within(read)).code, 'STREAM_CLOSED', `${where}: the earlier call was not turned away from the round end it was handed`)
+    parked.round.fake.pushText('N')
+    parked.round.fake.end()
+    const reached = await within(newest)
+    assert.equal(reached.error, undefined, where)
+    assert.deepEqual(textOf(reached.chunks), ['N'], `${where}: the newest call read something the earlier call had`)
+    assert.equal(reached.chunks.some(entry => entry.type === 'tool-call-delta'), false, where)
+    assert.equal(calls.length, 1, `${where}: a resume started a query`)
+    await adapter.dispose()
+  }
 })
 
 test('a parked call superseded before the host pulled its end leaves its signal inert over the newest resume', async () => {
