@@ -1,0 +1,22 @@
+[
+  {
+    "file": "src/config.ts",
+    "text": "Also ask for the one-million-token window on the models where it is plan gated, paid by Extra Usage, or unmeasured.",
+    "reason": "BridgeConfig field doc: editors show it from the published lib/index.d.ts, which consumers read instead of the README."
+  },
+  {
+    "file": "src/config.ts",
+    "text": "A `claude` executable to run instead of the one the SDK ships. PATH is not consulted.",
+    "reason": "BridgeConfig field doc: editors show it from the published lib/index.d.ts, which consumers read instead of the README."
+  },
+  {
+    "file": "src/config.ts",
+    "text": "Working directory the CLI child runs in. Defaults to the harness process's.",
+    "reason": "BridgeConfig field doc: editors show it from the published lib/index.d.ts, which consumers read instead of the README."
+  },
+  {
+    "file": "src/config.ts",
+    "text": "Let Extra Usage pay for requests. Off by default: one it would pay for stops with a non-retryable error naming the plan's reset.",
+    "reason": "BridgeConfig field doc: editors show it from the published lib/index.d.ts, which consumers read instead of the README."
+  }
+]

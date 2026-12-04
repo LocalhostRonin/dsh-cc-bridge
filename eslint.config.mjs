@@ -1,15 +1,20 @@
 import js from '@eslint/js'
 import { defineConfig } from 'eslint/config'
 import tseslint from 'typescript-eslint'
+import commentAllowlist from './lint/comment-allowlist.json' with { type: 'json' }
+import noUnlistedComments from './lint/no-unlisted-comments.mjs'
 
 const timerMessage = 'Do not time or defer your way out of an ordering race: fix the ordering itself (await the thing, or hand it over explicitly). Bounded teardown goes through withTimeout in src/session.ts.'
 
-// Matches the identifier, not a call, so aliases (`globalThis.setTimeout`, `const s = setImmediate`,
-// `import { setTimeout as delay } from 'node:timers/promises'`) cannot slip past.
-const deferral = (names, outside = '') => ({
-  selector: `Identifier[name=/^(${names.join('|')})$/]${outside}`,
-  message: timerMessage,
-})
+// Matches the name wherever it appears, not only calls, so aliases (`const s = setImmediate`,
+// `globalThis['setTimeout']`) are caught; the timers modules are banned outright below.
+const deferral = (names, outside = '') => {
+  const name = `/^(${names.join('|')})$/`
+  return {
+    selector: `:matches(Identifier[name=${name}], MemberExpression[computed=true] > Literal[value=${name}], MemberExpression[computed=true] > TemplateLiteral > TemplateElement[value.raw=${name}])${outside}`,
+    message: timerMessage,
+  }
+}
 
 const deferralNames = ['setTimeout', 'setInterval', 'setImmediate', 'queueMicrotask', 'nextTick']
 
@@ -22,13 +27,18 @@ export default defineConfig(
       parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname },
     },
     linterOptions: { noInlineConfig: true, reportUnusedDisableDirectives: 'error' },
+    plugins: { local: { rules: { 'no-unlisted-comments': noUnlistedComments } } },
     rules: {
+      'local/no-unlisted-comments': ['error', { allowlist: commentAllowlist }],
       eqeqeq: 'error',
       'no-console': 'error',
       'no-restricted-syntax': [
         'error',
         deferral(deferralNames),
       ],
+      'no-restricted-imports': ['error', {
+        paths: ['node:timers', 'timers', 'node:timers/promises', 'timers/promises'].map(name => ({ name, message: timerMessage })),
+      }],
       '@typescript-eslint/switch-exhaustiveness-check': 'error',
       '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^_', caughtErrorsIgnorePattern: '^_' }],
       '@typescript-eslint/no-unnecessary-condition': ['error', { allowConstantLoopConditions: true }],
@@ -53,7 +63,7 @@ export default defineConfig(
     },
   },
   {
-    files: ['tests/**/*.mjs'],
+    files: ['tests/**/*.mjs', 'lint/**/*.mjs'],
     extends: [js.configs.recommended],
     languageOptions: {
       globals: {

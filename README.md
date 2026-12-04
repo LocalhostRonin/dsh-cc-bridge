@@ -87,6 +87,8 @@ npm run build   # emit lib/
 
 The suite covers the orderings the two sides can arrive in, which is where every real defect here has been. The adapter tests replace the CLI but not its tool calls: a genuine MCP client drives the server the adapter builds, through the same handler and the same tool-use id pairing the CLI uses.
 
+`src/` has no comments beyond the exported config docs, because comments go stale: what one would say is pinned in a test whose name states it, and `npm run lint` fails any comment not listed in `lint/comment-allowlist.json`.
+
 ## License
 
 MIT

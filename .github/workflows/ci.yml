@@ -35,6 +35,7 @@ jobs:
           cache: npm
       - run: node --version && npm --version
       - run: npm ci
+      - run: npm run lint
       - run: npm run check
       - run: npm run build
       - name: lib/ matches src/

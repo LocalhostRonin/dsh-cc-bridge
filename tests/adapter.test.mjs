@@ -1642,6 +1642,71 @@ test('each model reports the window it asks the CLI for, with and without longCo
   assert.equal(reported['claude-opus-4-6 true'], 1_000_000)
 })
 
+test('the child starts with no built-in tools, no settings read from disk and only the harness\'s MCP server', async () => {
+  const { round } = await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushText('ok'), { tools: [TOOL('alpha')] })
+  const { options } = round
+  assert.deepEqual(options.tools, [], 'a built-in tool the harness did not offer is on the table')
+  assert.deepEqual(options.settingSources, [],
+    'leaving settingSources out makes the SDK read the user, project and local tiers: hooks, plugins, skills and an env block pointing at an API key')
+  assert.equal(options.permissionMode, 'bypassPermissions')
+  assert.equal(options.extraArgs['strict-mcp-config'], null, 'the CLI discovers MCP servers of its own')
+  assert.deepEqual(Object.keys(options.mcpServers), ['harness-tools'])
+  assert.deepEqual(options.settings, {
+    claudeMdExcludes: ['**/CLAUDE.md', '**/.claude/rules/**'],
+    includeGitInstructions: false,
+  }, 'the preset would otherwise read the user\'s own instruction files')
+})
+
+test('the child\'s environment drops every variable that would redirect authentication, deleting rather than blanking them, and carries the harness\'s two decisions', async () => {
+  const redirects = [
+    'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX',
+  ]
+  const saved = Object.fromEntries(redirects.map(name => [name, process.env[name]]))
+  const savedDecisions = {
+    ENABLE_CLAUDEAI_MCP_SERVERS: process.env.ENABLE_CLAUDEAI_MCP_SERVERS,
+    DISABLE_AUTO_COMPACT: process.env.DISABLE_AUTO_COMPACT,
+  }
+  const restore = values => {
+    for (const [name, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+  }
+  for (const name of redirects) process.env[name] = 'from-a-dotenv'
+  process.env.ENABLE_CLAUDEAI_MCP_SERVERS = '1'
+  process.env.DISABLE_AUTO_COMPACT = '0'
+  try {
+    const { round } = await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushText('ok'))
+    const { env } = round.options
+    for (const name of redirects) {
+      assert.ok(!(name in env), `${name} reaches the child, which would bill the API account instead of the plan`)
+      assert.equal(process.env[name], 'from-a-dotenv', `${name} was removed from the harness's own environment`)
+    }
+    assert.equal(env.ENABLE_CLAUDEAI_MCP_SERVERS, '0', 'the child discovers its own connected MCP servers')
+    assert.equal(env.DISABLE_AUTO_COMPACT, '1', 'the child compacts on its own instead of leaving it to the profile')
+    assert.equal(env.PATH, process.env.PATH, 'the rest of the environment is inherited')
+  } finally {
+    restore(saved)
+    restore(savedDecisions)
+  }
+})
+
+test('usage keeps the input side from message_start when message_delta states only the output side', async () => {
+  const { chunks } = await runTurn(new ClaudeBridgeAdapter({}), fake => {
+    fake.push({ type: 'message_start', message: { usage: {
+      input_tokens: 120, output_tokens: 1, cache_read_input_tokens: 40, cache_creation_input_tokens: 10,
+    } } })
+    fake.push({ type: 'content_block_start', index: 0, content_block: { type: 'text' } })
+    fake.push({ type: 'content_block_delta', index: 0, delta: { text: 'ok' } })
+    fake.push({ type: 'content_block_stop', index: 0 })
+    fake.push({ type: 'message_delta', usage: { output_tokens: 25 } })
+    fake.push({ type: 'message_stop' })
+  })
+  assert.deepEqual(chunks.find(chunk => chunk.type === 'usage').usage, {
+    inputTokens: 120, outputTokens: 25, cacheReadTokens: 40, cacheWriteTokens: 10,
+  })
+})
+
 /**
  * The rendered prompt. These are goldens on purpose: the model reads this text
  * as its whole conversation, so a change to one character of it is a change to

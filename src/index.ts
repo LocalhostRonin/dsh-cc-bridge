@@ -1,8 +1,3 @@
-/**
- * Use a Claude subscription as a DeepSeek Harness model provider.
- *
- * @module dsh-claude-bridge
- */
 
 import type { Context } from '@deepseek-ai/cordis'
 import { ClaudeBridgeAdapter } from './adapter.ts'
@@ -14,7 +9,6 @@ export const inject = ['llm']
 export type { BridgeConfig } from './config.ts'
 export { ClaudeBridgeAdapter } from './adapter.ts'
 
-/** The provider route this registers. Agents select it by this id. */
 export const PROVIDER = 'claude-bridge'
 
 export function apply(ctx: Context, config: BridgeConfig = {}): void {
@@ -23,8 +17,6 @@ export function apply(ctx: Context, config: BridgeConfig = {}): void {
     const registration = ctx.llm.registerAdapter([PROVIDER], adapter)
     return () => {
       registration()
-      // Every parked query holds a live CLI child. Dropping the registration
-      // without ending them leaves orphans behind on every reload.
       void adapter.dispose()
     }
   })
