@@ -753,6 +753,40 @@ test('a parked round holds one abort listener, passed on when it resumes and gon
   assert.equal(abortListeners(controller.signal), 0, 'nothing is left on the signal once the turn is over')
 })
 
+test('a resumed round that calls a tool again parks again, with one guard that ends the child once', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const controller = new AbortController()
+  const parked = await parkRound(adapter, ['toolu_A'], { signal: controller.signal })
+  let interrupts = 0
+  const interrupt = parked.round.fake.interrupt.bind(parked.round.fake)
+  parked.round.fake.interrupt = async () => { interrupts += 1; return interrupt() }
+
+  const dispatchedA = callTool(parked.client, 'alpha', 'toolu_A')
+  const second = drain(adapter.stream(baseOptions({
+    tools: parked.tools,
+    signal: controller.signal,
+    messages: [...parked.history, answer('toolu_A', 'answer-A')],
+  })))
+  await within(dispatchedA)
+
+  // The resumed round is a tool round too: the CLI calls another tool instead of finishing.
+  parked.round.fake.pushToolCalls([{ id: 'toolu_B', name: 'alpha' }])
+  const chunks = await within(second)
+  assert.equal(chunks.at(-1).reason.kind, 'tool-calls', 'the resumed round ends in a tool call, not a stop')
+  assert.equal(abortListeners(controller.signal), 1, 'the second park re-arms exactly one guard')
+  assert.equal(calls.length, 1, 'the second round is the same query, not a new one')
+
+  const dispatchedB = callTool(parked.client, 'alpha', 'toolu_B')
+  controller.abort()
+  await eventually(
+    () => parked.round.fake.interrupted && parked.round.aborted,
+    'the second parked round was not ended after the signal aborted',
+  )
+  assert.equal(await outcomeOf(dispatchedB), ENDED, 'the handler that kept the second round parked was released')
+  assert.equal(interrupts, 1, 'the guard ended the child once')
+  assert.equal(abortListeners(controller.signal), 0, 'nothing is left on the signal once the guard has fired')
+})
+
 test('an abandoned parked round releases its abort listener', async () => {
   const adapter = new ClaudeBridgeAdapter({})
   const controller = new AbortController()
