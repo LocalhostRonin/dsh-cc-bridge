@@ -163,6 +163,9 @@ const immediate = () => new Promise(resolve => setImmediate(resolve))
 const settle = async () => { for (let turn = 0; turn < SETTLE_TURNS; turn += 1) await immediate() }
 const turns = async count => { for (let turn = 0; turn < count; turn += 1) await Promise.resolve() }
 
+/** A step's `stop` of 9 or more makes the host stop reading after 1 or 2 chunks, or once it has read a round's usage chunk. */
+const stopAfterOf = step => (step.stop > 8 ? [1, 2, 'usage'][step.stop - 9] : undefined)
+const stops = ({ spec: { stopAfter }, chunks }) => (stopAfter === 'usage' ? chunks.at(-1)?.type === 'usage' : chunks.length >= (stopAfter ?? Infinity))
 const finishedWith = (call, kind) => call.chunks.some(chunk => chunk.type === 'finish' && chunk.reason.kind === kind)
 
 class World {
@@ -308,7 +311,7 @@ class World {
     const key = KEYS[step.key]
     const model = MODEL_NAMES[step.model]
     const { signal } = step
-    const stopAfter = step.stop > 8 ? [1, 2, 4][step.stop - 9] : undefined
+    const stopAfter = stopAfterOf(step)
     const back = (list, which) => list[list.length - 1 - (which % list.length)]
     const call = (mode, on = key) => [
       `call ${on} ${mode} ${model} sig${signal}${stopAfter === undefined ? '' : ` stopAfter ${stopAfter}`}`,
@@ -494,7 +497,7 @@ class World {
     const iterator = this.adapter.stream(options)[Symbol.asyncIterator]()
     try {
       while (true) {
-        if (call.spec.stopAfter !== undefined && call.chunks.length >= call.spec.stopAfter) {
+        if (stops(call)) {
           call.abandoned = true
           await iterator.return()
           break
@@ -602,7 +605,7 @@ class World {
     await settle()
     if (place === TAKEOVER_PLACES.length - 1) this.advance(query, count)
     this.answer(key, step.failed, open)
-    this.call(spec(unaborted(1), step.stop > 8 ? [1, 2, 4][step.stop - 9] : undefined))
+    this.call(spec(unaborted(1), stopAfterOf(step)))
     await settle()
   }
 
@@ -939,6 +942,7 @@ class World {
       'a call superseded while it waited': this.calls.some(call => call.claimed && !started(call) && call.error?.code === STREAM_CLOSED),
       'a call cut off while it read its child': this.queries.some(query => query.cutOff !== undefined),
       'a call aborted while it waited on its child': this.calls.some(call => call.abortedWhileWaiting === true),
+      'a call the host stopped reading between its usage chunk and its finish': this.calls.some(call => call.abandoned && call.chunks.at(-1)?.type === 'usage'),
       'a resume that took a child an earlier call still read': takenOver.length > 0,
       'a takeover while the earlier call read the middle of a round': takenOver.some(call => call.supersededAt === 'mid-round'),
       'a takeover after message_start, before the first tool block': takenOver.some(call => call.supersededAt === 'after-start'),
