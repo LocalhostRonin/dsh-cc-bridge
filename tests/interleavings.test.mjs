@@ -19,7 +19,8 @@
  * Calls on one key may overlap: the newest wins. A call a newer one superseded
  * while it waited starts no query and ends STREAM_CLOSED. A resume that takes a
  * child an earlier call still reads supersedes that call too: it ends
- * STREAM_CLOSED, and its signal no longer ends the child.
+ * STREAM_CLOSED (never a round end of its own), and its signal no longer ends
+ * the child.
  *
  *   npm test                                       FC_RUNS_DEFAULT runs on FC_SEED_DEFAULT
  *   FC_RUNS=60000 node --experimental-test-module-mocks --test tests/interleavings.test.mjs
@@ -331,7 +332,7 @@ class World {
     const held = this.adapter.hold !== undefined
     const call = {
       tag, serial, spec, chunks: [], error: undefined, settled: false, abandoned: false, toolCalls: [], expectResume: false,
-      resumed: undefined, supersededBy: undefined, blockedOnChild: false,
+      resumed: undefined, supersededBy: undefined,
       refusable: held && this.covers(spec.model),
       uncovered: held && !this.covers(spec.model),
       waitingAtEnding: false,
@@ -368,10 +369,7 @@ class World {
     if (query === undefined || !answered.some(id => query.expected.has(id))) return
     for (const id of answered) query.expected.delete(id)
     const reading = query.holder
-    if (this.reads(reading)) {
-      reading.supersededBy = call
-      reading.blockedOnChild = query.child.waiting.length > 0
-    }
+    if (this.reads(reading)) reading.supersededBy = call
     this.log(`${call.tag} resumes query#${query.number}${reading.supersededBy === call ? `, superseding ${reading.tag}, which still reads it` : ''}`)
     query.holder = call
     call.expectResume = true
@@ -504,8 +502,8 @@ class World {
   /**
    * A resume that took a child an earlier call still read has superseded that call. Once the world settles the
    * earlier call has ended with STREAM_CLOSED (or its own signal's reason if that fired first): not still
-   * reading, and never a stop that reads as a finished turn. A call that was not waiting on the child, but
-   * already holding the messages that end its round, may finish that round with its tool calls.
+   * reading, and never a stop that reads as a finished turn. A superseded call may not report a round end,
+   * even one it saw tool calls for, because the call that took over the child owns that round.
    */
   checkSupersededResumes() {
     for (const call of this.calls) {
@@ -515,7 +513,6 @@ class World {
       if (!call.settled) throw this.violation(`${call.tag} still reads ${where} after ${newer.tag} resumed it and superseded ${call.tag}`)
       const { signal } = this.signals[call.spec.signal]
       const closed = call.error?.code === STREAM_CLOSED || (signal.aborted && call.error === signal.reason)
-        || (!call.blockedOnChild && call.error === undefined && finishedWith(call, 'tool-calls'))
       if (!closed) throw this.violation(`${call.tag} ${this.outcomeOf(call)} after ${newer.tag} resumed ${where} and superseded it, not ${STREAM_CLOSED}`)
     }
   }
