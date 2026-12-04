@@ -32,9 +32,10 @@
  * the whole round, the blocks the earlier call had read included, with the usage
  * the child gave for it. A call still reading a stored query when it is
  * interrupted before its child ended (a newer call, a dispose) is cut off: it
- * never finishes with a stop, which would read as a finished turn. So is a call whose signal aborts while it waits on its
- * child: it ends with the signal's reason (or STREAM_CLOSED when a newer call or
- * a dispose took it first), never a stop.
+ * never finishes with a stop, which would read as a finished turn. So is a call
+ * whose signal aborts while it waits on its child: it ends with the signal's
+ * reason (or STREAM_CLOSED when a newer call or a dispose took it first), never
+ * a stop.
  *
  *   npm test                                       FC_RUNS_DEFAULT runs on FC_SEED_DEFAULT
  *   FC_RUNS=60000 node --experimental-test-module-mocks --test tests/interleavings.test.mjs
@@ -55,6 +56,7 @@
 
 import { test, mock } from 'node:test'
 import assert from 'node:assert/strict'
+import { isDeepStrictEqual } from 'node:util'
 import { getEventListeners } from 'node:events'
 import fc from 'fast-check'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -726,7 +728,7 @@ class World {
   /** The usage the host gets with a round is the one the child gave at that round's message_start, whichever calls read it. */
   checkRoundUsage(query, round, call) {
     const reported = call.chunks.at(-2)
-    if (reported?.type !== 'usage' || JSON.stringify(reported.usage) !== JSON.stringify(round.usage)) {
+    if (reported?.type !== 'usage' || !isDeepStrictEqual(reported.usage, round.usage)) {
       throw this.violation(`${call.tag} reported ${JSON.stringify(reported?.usage)} with round ${round.ids.join(', ')} of query#${query.number}, which the child began with ${JSON.stringify(round.usage)}`)
     }
   }
@@ -942,7 +944,9 @@ class World {
       'a call superseded while it waited': this.calls.some(call => call.claimed && !started(call) && call.error?.code === STREAM_CLOSED),
       'a call cut off while it read its child': this.queries.some(query => query.cutOff !== undefined),
       'a call aborted while it waited on its child': this.calls.some(call => call.abortedWhileWaiting === true),
-      'a call the host stopped reading between its usage chunk and its finish': this.calls.some(call => call.abandoned && call.chunks.at(-1)?.type === 'usage'),
+      'a call the host stopped reading right after the usage chunk of a tool round': this.calls.some(call => (
+        call.abandoned && call.chunks.at(-1)?.type === 'usage'
+        && call.chunks.some(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call'))),
       'a resume that took a child an earlier call still read': takenOver.length > 0,
       'a takeover while the earlier call read the middle of a round': takenOver.some(call => call.supersededAt === 'mid-round'),
       'a takeover after message_start, before the first tool block': takenOver.some(call => call.supersededAt === 'after-start'),
