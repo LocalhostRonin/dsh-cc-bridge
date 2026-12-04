@@ -115,9 +115,9 @@ const MEASURED_AGAINST_FLOOR = [
     failures: [],
   },
   {
-    name: 'covered code is deleted and the same 3 lines stay uncovered (3 of 224 to 3 of 222)',
-    floor: at(3, 0, 0),
-    lcov: lcovOf([219, 222], [10, 10], [5, 5]),
+    name: 'covered branches are deleted and the same 3 stay uncovered (3 of 222 to 3 of 220)',
+    floor: at(0, 3, 0),
+    lcov: lcovOf([998, 998], [217, 220], [103, 103]),
     failures: [],
   },
   {
@@ -243,22 +243,10 @@ test('a floor with more uncovered overall or for one file fails the ratchet, nam
   ])
 })
 
-test('a base floor still in { covered, total } is held to what it left uncovered', () => {
-  assert.deepEqual(ratchet(legacyFloor(), floor(), SOURCES), [])
-  const fewer = floor()
-  fewer.overall.lines = { uncovered: 9 }
-  fewer.files['src/b.ts'].lines = { uncovered: 9 }
-  assert.deepEqual(ratchet(legacyFloor(), fewer, SOURCES), [])
-  const more = floor()
-  more.overall.lines = { uncovered: 11 }
-  more.files['src/a.ts'].functions = { uncovered: 1 }
-  assert.deepEqual(ratchet(legacyFloor(), more, SOURCES), [
-    'overall lines: 11 uncovered is above the base floor of 10',
-    'src/a.ts functions: 1 uncovered is above the base floor of 0',
-  ])
-  const lost = floor()
-  delete lost.files['src/b.ts']
-  assert.deepEqual(ratchet(legacyFloor(), lost, SOURCES), ['src/b.ts lost its floor entry'])
+test('a base floor still in { covered, total } is refused like any malformed floor, however little it left uncovered', () => {
+  const failures = ratchet(legacyFloor(), floor(), SOURCES)
+  assert.equal(failures.length, 9, failures.join('\n'))
+  assert.ok(failures.every(failure => /^base coverage-floor\.json (overall|src\/[ab]\.ts) (lines|branches|functions): expected \{ uncovered \} as a non-negative integer, got \{"covered":\d+,"total":\d+\}$/.test(failure)), failures.join('\n'))
 })
 
 test('an entry still in { covered, total } is refused in the head floor by check, raise and ratchet', () => {
@@ -388,7 +376,7 @@ test('npm test runs the same files and flags as the coverage run', () => {
   assert.equal(scripts.test, `node ${[...TEST_FLAGS, '--test', TEST_FILES].join(' ')}`)
 })
 
-test('the ratchet command refuses a floor with more uncovered and accepts the committed one, against a base in either format', () => {
+test('the ratchet command refuses a floor with more uncovered and accepts the committed one, and refuses a base in { covered, total }', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-bridge-ratchet-'))
   try {
     cpSync(join(ROOT, 'scripts'), join(dir, 'scripts'), { recursive: true })
@@ -412,16 +400,15 @@ test('the ratchet command refuses a floor with more uncovered and accepts the co
     const same = ratchetAt('HEAD')
     assert.equal(same.status, 0, same.stderr)
     const fromLegacy = ratchetAt('HEAD~1')
-    assert.equal(fromLegacy.status, 0, fromLegacy.stderr)
+    assert.equal(fromLegacy.status, 1)
+    assert.match(fromLegacy.stderr, /coverage: base coverage-floor\.json overall lines: expected \{ uncovered \} as a non-negative integer, got \{"covered":60,"total":60\}/)
 
     const raised = committed
     raised.files['src/a.ts'].branches = { uncovered: 1 }
     writeFileSync(join(dir, 'coverage-floor.json'), formatFloor(raised))
-    for (const rev of ['HEAD', 'HEAD~1']) {
-      const refused = ratchetAt(rev)
-      assert.equal(refused.status, 1, rev)
-      assert.match(refused.stderr, /src\/a\.ts branches: 1 uncovered is above the base floor of 0/, rev)
-    }
+    const refused = ratchetAt('HEAD')
+    assert.equal(refused.status, 1)
+    assert.match(refused.stderr, /src\/a\.ts branches: 1 uncovered is above the base floor of 0/)
 
     const emptiedText = formatFloor(raised).replace(/"lines": \{ "uncovered": 0 \}/g, '"lines": {}')
     assert.match(emptiedText, /"lines": \{\}/)
@@ -437,3 +424,36 @@ test('the ratchet command refuses a floor with more uncovered and accepts the co
     rmSync(dir, { recursive: true, force: true })
   }
 }, 15_000)
+
+const coverageTempDirs = tmp => readdirSync(tmp).filter(name => name.startsWith('dsh-bridge-coverage-'))
+
+test('the coverage run leaves no temporary directory behind, whether the tests pass or fail', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-bridge-coverage-leak-'))
+  try {
+    cpSync(join(ROOT, 'scripts'), join(dir, 'scripts'), { recursive: true })
+    mkdirSync(join(dir, 'src'))
+    mkdirSync(join(dir, 'tests'))
+    const tmp = join(dir, 'tmp')
+    mkdirSync(tmp)
+    writeFileSync(join(dir, 'src', 'a.ts'), 'export const a: number = 1\n')
+    const unmeasured = { overall: at(0, 0, 0), files: { 'src/a.ts': at(0, 0, 0) }, unmeasured: [] }
+    writeFileSync(join(dir, 'coverage-floor.json'), formatFloor(unmeasured))
+    // NODE_TEST_CONTEXT would make the inner test run act as a subtest of this one and skip its reporters.
+    const env = { ...process.env, TMPDIR: tmp }
+    delete env.NODE_TEST_CONTEXT
+    const run = () => spawnSync(process.execPath, ['scripts/coverage.mjs'], { cwd: dir, encoding: 'utf8', env })
+
+    writeFileSync(join(dir, 'tests', 'a.test.mjs'), "import { test } from 'node:test'\nimport '../src/a.ts'\ntest('passes', () => {})\n")
+    const passed = run()
+    assert.equal(passed.status, 0, passed.stderr)
+    assert.deepEqual(coverageTempDirs(tmp), [])
+
+    writeFileSync(join(dir, 'tests', 'a.test.mjs'), "import { test } from 'node:test'\nimport '../src/a.ts'\ntest('fails', () => { throw new Error('on purpose') })\n")
+    const failed = run()
+    assert.equal(failed.status, 1)
+    assert.match(failed.stderr, /coverage: the tests did not pass/)
+    assert.deepEqual(coverageTempDirs(tmp), [])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}, 20_000)

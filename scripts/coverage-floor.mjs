@@ -144,26 +144,7 @@ export const raise = (floor, measured, sourceFiles) => {
   }
 }
 
-const legacyEntry = entry => hasExactly(entry, ['covered', 'total']) && isCount(entry.covered) && isCount(entry.total) && entry.covered <= entry.total
-  ? { uncovered: entry.total - entry.covered }
-  : entry
-
-const legacyMetrics = metrics => isRecord(metrics)
-  ? Object.fromEntries(Object.entries(metrics).map(([metric, entry]) => [metric, legacyEntry(entry)]))
-  : metrics
-
-// Floors written before { uncovered } held { covered, total }. A base from that time is read as uncovered counts;
-// delete this reader once no revision a ratchet is held against predates the format.
-const readLegacyBase = base => isRecord(base)
-  ? {
-    ...base,
-    overall: legacyMetrics(base.overall),
-    files: isRecord(base.files) ? Object.fromEntries(Object.entries(base.files).map(([path, metrics]) => [path, legacyMetrics(metrics)])) : base.files,
-  }
-  : base
-
-export const ratchet = (committedBase, next, sourceFiles) => {
-  const base = readLegacyBase(committedBase)
+export const ratchet = (base, next, sourceFiles) => {
   const invalid = [...validateFloor(base, BASE_FLOOR), ...validateFloor(next, COMMITTED_FLOOR)]
   if (invalid.length > 0) return invalid
   return [

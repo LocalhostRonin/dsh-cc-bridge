@@ -27,8 +27,10 @@ const sourceFiles = () => readdirSync(join(ROOT, 'src'), { recursive: true })
   .map(path => `src/${path.replaceAll('\\', '/')}`)
   .sort()
 
+// fail() exits the process, which skips a finally; so the failure is reported only after the directory is gone.
 const measure = () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-bridge-coverage-'))
+  let outcome
   try {
     const lcov = join(dir, 'coverage.lcov')
     const run = spawnSync(process.execPath, [
@@ -39,11 +41,14 @@ const measure = () => {
       '--test-reporter=lcov', `--test-reporter-destination=${lcov}`,
       '--test', TEST_FILES,
     ], { cwd: ROOT, stdio: 'inherit' })
-    if (run.status !== 0) fail([`the tests did not pass (${run.status === null ? `signal ${run.signal}` : `exit ${run.status}`})`])
-    return parseLcov(readFileSync(lcov, 'utf8'))
+    outcome = run.status === 0
+      ? { measured: parseLcov(readFileSync(lcov, 'utf8')) }
+      : { failure: `the tests did not pass (${run.status === null ? `signal ${run.signal}` : `exit ${run.status}`})` }
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+  if (outcome.failure !== undefined) fail([outcome.failure])
+  return outcome.measured
 }
 
 const git = (...args) => execFileSync('git', args, { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })

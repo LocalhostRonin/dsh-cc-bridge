@@ -48,10 +48,10 @@ jobs:
             exit 1
           fi
       - run: npm test
-      - name: coverage is at or above the floor
+      - name: no more is uncovered than the floor allows
         if: matrix.os == 'ubuntu-latest' && matrix.node == '24.x'
         run: npm run coverage
-      - name: the coverage floor is no lower than before this change
+      - name: the floor allows no more uncovered than before this change
         if: matrix.os == 'ubuntu-latest' && matrix.node == '24.x'
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
