@@ -88,12 +88,18 @@ export const resetOf = (info: unknown): number | undefined => {
  * SDK names the weekly windows per model, and the CLI labels the included
  * `seven_day_overage_included` allowance "Fable limit". Every other window is
  * account-wide.
+ *
+ * The allowance scopes a stop to Fable only when that window itself was
+ * rejected. The CLI also relabels a report for a request Extra Usage pays for
+ * with the first window past a threshold, so under any other status the label
+ * does not say the allowance closed, and a stop holds every model.
  */
 export const windowModelOf = (info: unknown): 'opus' | 'sonnet' | 'fable' | undefined => {
-  switch (record(info)?.['rateLimitType']) {
+  const report = record(info)
+  switch (report?.['rateLimitType']) {
     case 'seven_day_opus': return 'opus'
     case 'seven_day_sonnet': return 'sonnet'
-    case 'seven_day_overage_included': return 'fable'
+    case 'seven_day_overage_included': return report['status'] === 'rejected' ? 'fable' : undefined
     default: return undefined
   }
 }

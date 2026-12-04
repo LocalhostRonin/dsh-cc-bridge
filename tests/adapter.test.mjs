@@ -1336,6 +1336,42 @@ test('a Fable allowance used up with Extra Usage off refuses Fable calls, and do
   assert.equal(calls.length, 2, 'the Fable refusals started no query')
 })
 
+// What CLI 2.1.336 emits for a request Extra Usage pays for once the Fable allowance
+// is the first window past a threshold: the report is relabelled with that window, on
+// any model, with overageInUse carried across. Extra Usage pays for it, so every model is held.
+for (const [name, info] of [
+  ['an allowed_warning report', { status: 'allowed_warning', rateLimitType: 'seven_day_overage_included', utilization: 0.8, isUsingOverage: false, overageInUse: true, surpassedThreshold: 0.75 }],
+  ['an allowed report', { status: 'allowed', rateLimitType: 'seven_day_overage_included', isUsingOverage: false, overageInUse: true }],
+]) {
+  test(`Extra Usage paying under the Fable allowance label (${name}) refuses every model, Opus included`, async () => {
+    const adapter = new ClaudeBridgeAdapter({})
+    assertStopped(await runTurn(adapter, fake => {
+      fake.pushMessage(rateLimit({ ...info, resetsAt: nowSeconds() + 5 * DAY }))
+    }, { model: 'claude-opus-5-5' }))
+    assert.equal(calls.length, 1)
+
+    for (const model of ['claude-opus-5-5', 'claude-sonnet-4-5', 'claude-fable-5-2']) {
+      const refused = await refusal(adapter, { model })
+      assert.equal(refused.error?.code, QUOTA_EXCEEDED_CODE, `${model} was not refused: ${JSON.stringify(refused.error ?? refused)}`)
+    }
+    assert.equal(calls.length, 1, 'the refusals started no query')
+  })
+}
+
+test('a Fable allowance used up with Extra Usage allowed but not opted in refuses Fable calls, and does not refuse an Opus call', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  assertStopped(await runTurn(adapter, fake => {
+    fake.pushMessage(rateLimit({
+      status: 'rejected', rateLimitType: 'seven_day_overage_included', overageStatus: 'allowed',
+      isUsingOverage: true, resetsAt: nowSeconds() + 5 * DAY,
+    }))
+  }, { model: 'claude-fable-5-2' }))
+
+  assertFinished(await runTurn(adapter, fake => fake.pushText('opus served'), { model: 'claude-opus-5-5' }), 'opus served')
+  const refused = await refusal(adapter, { model: 'claude-fable-5' })
+  assert.equal(refused.error?.code, QUOTA_EXCEEDED_CODE, JSON.stringify(refused.error ?? refused))
+})
+
 test('a request served inside the Fable allowance is a plan request, and the turn goes on', async () => {
   const adapter = new ClaudeBridgeAdapter({})
   assertFinished(await runTurn(adapter, fake => {

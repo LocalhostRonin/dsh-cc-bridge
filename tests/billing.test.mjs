@@ -115,10 +115,24 @@ test('resetOf: with Extra Usage rejected both pools are out, so the earlier rese
 test('windowModelOf: a weekly window for one model names its family, every other window is account-wide', () => {
   assert.equal(billing.windowModelOf({ rateLimitType: 'seven_day_opus' }), 'opus')
   assert.equal(billing.windowModelOf({ rateLimitType: 'seven_day_sonnet' }), 'sonnet')
-  assert.equal(billing.windowModelOf({ rateLimitType: 'seven_day_overage_included' }), 'fable', 'CLI 2.1.336 labels this window "Fable limit"')
+  assert.equal(billing.windowModelOf({ status: 'rejected', rateLimitType: 'seven_day_overage_included' }), 'fable', 'CLI 2.1.336 labels this window "Fable limit"')
   for (const info of [{ rateLimitType: 'seven_day' }, { rateLimitType: 'five_hour' }, { rateLimitType: 'overage' }, { rateLimitType: 'seven_day_other' }, { rateLimitType: 7 }, {}, undefined, null, 'seven_day_opus']) {
     assert.equal(billing.windowModelOf(info), undefined, `scoped ${JSON.stringify(info)} to a model`)
   }
+})
+
+// The first two are what CLI 2.1.336 emits for a request Extra Usage pays for when
+// the Fable allowance is the first window past a threshold: it relabels the report
+// with that window, so the label alone does not say the allowance closed.
+test('windowModelOf: the Fable allowance scopes a stop to Fable only when that window itself was rejected', () => {
+  const EU9 = { status: 'allowed_warning', rateLimitType: 'seven_day_overage_included', utilization: 0.8, isUsingOverage: false, overageInUse: true, surpassedThreshold: 0.75 }
+  const EU6 = { status: 'allowed', rateLimitType: 'seven_day_overage_included', isUsingOverage: false, overageInUse: true }
+  const EU4 = { status: 'rejected', rateLimitType: 'seven_day_overage_included', overageStatus: 'allowed', isUsingOverage: true }
+  const X1 = { status: 'rejected', rateLimitType: 'seven_day_overage_included', overageStatus: 'rejected', overageDisabledReason: 'org_level_disabled', isUsingOverage: false }
+  for (const info of [EU9, EU6, { rateLimitType: 'seven_day_overage_included' }, { status: 'allowed', rateLimitType: 'seven_day_overage_included' }]) {
+    assert.equal(billing.windowModelOf(info), undefined, `scoped ${JSON.stringify(info)} to a model`)
+  }
+  for (const info of [EU4, X1]) assert.equal(billing.windowModelOf(info), 'fable', JSON.stringify(info))
 })
 
 test('resetOf: no usable moment is undefined, never NaN or zero', () => {
