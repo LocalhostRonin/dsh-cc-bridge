@@ -7,15 +7,21 @@
  * too long), or an `error_*` subtype (max turns, execution error, budget). Left
  * unread, the stream just ends and the turn finishes as an empty stop.
  *
- * Nothing here is retried. By the time a result carries a 429 or 529 the CLI has
- * spent its own retries (the `api_retry` notices), and asking the host to start
- * the child again would stack up to five more on top of them. dsh-llm decides
- * retry by `code` alone (`resolveRetryPolicy`, `retryableCodes` in its
- * retry-policy module) and `LlmErrorOptions` has no per-error override, so a
- * transient failure cannot keep `RATE_LIMIT` or `SERVER` here: those are in the
- * default retryable set. It takes `UNKNOWN`, the harness's own code for a
- * failure it cannot classify, and the message says what it was. Anything that
- * could bill on a repeat is `QUOTA`, which the default set also leaves out.
+ * Nothing here is retried: starting the child again after the CLI gave up would
+ * stack host retries on top of its own. dsh-llm decides retry by `code` alone
+ * (`resolveRetryPolicy`, `retryableCodes` in its retry-policy module) and
+ * `LlmErrorOptions` has no per-error override, so a transient failure cannot
+ * keep `RATE_LIMIT` or `SERVER` here: those are in the default retryable set. It
+ * takes `UNKNOWN`, the harness's own code for a failure it cannot classify, and
+ * the message says what it was. Anything that could bill on a repeat is `QUOTA`,
+ * which the default set also leaves out. A prompt that does not fit the context
+ * window is `CONTEXT_WINDOW_EXCEEDED`, the code dsh-llm names for it and that
+ * consumers route on instead of reading the message.
+ *
+ * The result does not say whether the CLI retried before it gave up (2.1.336
+ * retries a 429 that carries none of the rate-limit headers; 2.1.141 never
+ * retries a subscriber's 429), so no message claims either. It says what the
+ * CLI said, the status, and that the bridge does not retry it.
  *
  * The out-of-extra-usage refusal and the rate-limit reports are the billing
  * guard's and are read before this runs; see `billing.ts`.

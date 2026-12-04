@@ -11,6 +11,9 @@ import { errorResultOf } from '../lib/failure.js'
 
 const RETRYABLE = resolveRetryPolicy(undefined, 'test').retryableCodes
 
+/** The CLI's 403 for an organization that turned Claude subscription access off; its advice is its own. */
+const ORG_DISABLED = 'Your organization has disabled Claude subscription access for Claude Code · Use an Anthropic API key instead, or ask your admin to enable access'
+
 /** How the CLI ends a call whose API request failed: a success-shaped result with `is_error` set. */
 const failedResult = (result, status, extra = {}) => ({
   type: 'result', subtype: 'success', is_error: true, api_error_status: status, result, ...extra,
@@ -23,16 +26,18 @@ const stoppedResult = (subtype, errors = [], extra = {}) => ({
 
 /**
  * Each row is a result as the CLI streams it, the code the harness is given and
- * the status the error carries. A 429 or 5xx here means the CLI's own retries
- * are spent, and dsh-llm picks retries by code alone, so those rows take
- * `UNKNOWN` rather than the retryable `RATE_LIMIT` or `SERVER`. The texts are
- * the CLI's own strings, read from the binary bundled with SDK 0.2.141.
+ * the status the error carries. dsh-llm picks retries by code alone and the
+ * bridge does not retry a result, so a 429 or 5xx takes `UNKNOWN` rather than
+ * the retryable `RATE_LIMIT` or `SERVER`. The texts are the CLI's own strings,
+ * read from the binary bundled with SDK 0.2.141 and from the installed 2.1.336
+ * where a row says so.
  */
 const CLASSES = [
-  // Transient capacity the CLI already retried: not handed back as a retryable code.
+  // Transient capacity: not handed back as a retryable code.
   ['a 429 rate limit', failedResult('API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}}', 429), 'UNKNOWN', 429],
   ['a 429 capacity rejection', failedResult('Request rejected (429) · this may be a temporary capacity issue', 429), 'UNKNOWN', 429],
   ['a 429 that says it is not the usage limit', failedResult('The server is temporarily limiting requests (not your usage limit) · Rate limited', 429), 'UNKNOWN', 429],
+  ['a 429 on a subscriber account, which CLI 2.1.141 never retries', failedResult('API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited', 429), 'UNKNOWN', 429],
   ['a 529 overload', failedResult('API Error: Repeated 529 Overloaded errors · check status.anthropic.com', 529), 'UNKNOWN', 529],
   ['an overload with no status field', failedResult('API Error: Repeated 529 Overloaded errors', null), 'UNKNOWN', undefined],
   ['a 500', failedResult('API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal server error"}}', 500), 'UNKNOWN', 500],
@@ -41,13 +46,24 @@ const CLASSES = [
 
   // A repeat cannot help, or could bill.
   ['an exhausted usage limit', failedResult("You've hit your weekly limit · resets 3pm (UTC)", 429), QUOTA_EXCEEDED_CODE, 429],
+  ['an exhausted usage limit under an auth status, where quota is read before auth', failedResult("You've hit your weekly limit · resets 3pm (UTC)", 403), QUOTA_EXCEEDED_CODE, 403],
+  ['a credit balance too low under an auth status', failedResult('Credit balance is too low', 401), QUOTA_EXCEEDED_CODE, 401],
   ['a usage limit reached', failedResult('Claude AI usage limit reached|1796342267', 429), QUOTA_EXCEEDED_CODE, 429],
   ['a credit balance too low', failedResult('Credit balance is too low', 402), QUOTA_EXCEEDED_CODE, 402],
   ['out of extra usage inside an error subtype, off the billing path', stoppedResult('error_during_execution', ["You're out of extra usage · resets 3pm"]), QUOTA_EXCEEDED_CODE, undefined],
   ['out of extra usage under a retryable status', failedResult("API Error: 429 You're out of extra usage. Add more at claude.ai/settings/usage", 429), QUOTA_EXCEEDED_CODE, 429],
   ['a prompt that is too long', failedResult('Prompt is too long', 400, { terminal_reason: 'prompt_too_long' }), 'CONTEXT_WINDOW_EXCEEDED', 400],
   ['a prompt too long, stated only in the text', failedResult('API Error: 400 {"error":{"message":"prompt is too long: 213000 tokens > 200000 maximum"}}', 400), 'CONTEXT_WINDOW_EXCEEDED', 400],
+  ['a prompt too long, stated only by the typed terminal reason', failedResult('API Error: 400 bad request', 400, { terminal_reason: 'prompt_too_long' }), 'CONTEXT_WINDOW_EXCEEDED', 400],
+  ['the model reaching its context window limit, which compaction can recover (2.1.141 and 2.1.336)', failedResult('API Error: The model has reached its context window limit.', null), 'CONTEXT_WINDOW_EXCEEDED', undefined],
+  ['an output token maximum, which compaction cannot recover', failedResult("API Error: Claude's response exceeded the 32000 output token maximum. To configure this behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable.", null), 'UNKNOWN', undefined],
+  ['autocompact thrashing, which names the context window but is not a limit hit', failedResult('Autocompact is thrashing: the context refilled to the limit within 3 turns of the previous compact, 3 times in a row. A file being read or a tool output is likely too large for the context window.', null), 'UNKNOWN', undefined],
   ['an invalid key', failedResult('Invalid API key · Please run /login', 401), 'AUTH', 401],
+  ['an auth failure known by status alone', failedResult('API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}', 401), 'AUTH', 401],
+  ['an org-disabled subscription, a 403 with no auth wording', failedResult(ORG_DISABLED, 403), 'AUTH', 403],
+  ['not logged in, as 2.1.336 words it (2.1.336 only)', failedResult('Not logged in · Run /status for details', null), 'AUTH', undefined],
+  ['authentication required (2.1.336 only)', failedResult('Authentication required · Sign in again to continue', null), 'AUTH', undefined],
+  ['an invalid auth token (2.1.336 only)', failedResult('Invalid auth token · Fix external auth token', null), 'AUTH', undefined],
   ['a revoked token', failedResult('OAuth token has been revoked · Please run /login', 403), 'AUTH', 403],
   ['a rejected request', failedResult('API Error: 400 {"error":{"type":"invalid_request_error","message":"messages.0: bad"}}', 400), 'UNKNOWN', 400],
   ['a failure with no status and no known wording', failedResult('API Error: Request was aborted.', null), 'UNKNOWN', undefined],
@@ -77,10 +93,28 @@ test('no failed result is handed back under a code the default retry policy runs
   }
 })
 
-test('a transient failure says the CLI already retried it and that it is not retried again', () => {
-  for (const status of [429, 500, 529]) {
-    assert.match(errorResultOf(failedResult(`API Error: ${status} nope`, status)).message, /own retries ran out, so it is not retried again/)
+test('a transient failure says only that the bridge does not retry it, never that the CLI already did', () => {
+  const texts = [
+    [429, 'API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited'],
+    [429, 'API Error: 429 nope'],
+    [500, 'API Error: 500 nope'],
+    [529, 'API Error: Repeated 529 Overloaded errors'],
+  ]
+  for (const [status, text] of texts) {
+    const { message } = errorResultOf(failedResult(text, status))
+    assert.match(message, /the bridge does not retry it/, message)
+    assert.doesNotMatch(message, /own retries|already retried|retries ran out|retries are spent/i, message)
   }
+})
+
+test('an auth failure adds no sign-in advice of its own, so an org-disabled 403 is not told to sign in', () => {
+  const { message } = errorResultOf(failedResult(ORG_DISABLED, 403))
+  assert.doesNotMatch(message, /sign in|\/login/i)
+  assert.match(message, /ask your admin to enable access/)
+})
+
+test('an auth failure keeps the CLI\'s own advice', () => {
+  assert.match(errorResultOf(failedResult('Not logged in · Please run /login', null)).message, /Please run \/login/)
 })
 
 test('the message carries the CLI\'s own text', () => {

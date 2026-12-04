@@ -1387,6 +1387,7 @@ const FAILED_RESULTS = [
   ['a 529 overload', failedResult('API Error: Repeated 529 Overloaded errors · check status.anthropic.com', 529), 'UNKNOWN', /529 Overloaded/, 529],
   ['a 500', failedResult('API Error: 500 Internal server error', 500), 'UNKNOWN', /Internal server error/, 500],
   ['a prompt that is too long', failedResult('Prompt is too long', 400), 'CONTEXT_WINDOW_EXCEEDED', /Prompt is too long/, 400],
+  ['the model reaching its context window limit', failedResult('API Error: The model has reached its context window limit.', null), 'CONTEXT_WINDOW_EXCEEDED', /context window limit/, undefined],
   ['an invalid key', failedResult('Invalid API key · Please run /login', 401), 'AUTH', /Please run \/login/, 401],
   ['an exhausted usage limit', failedResult("You've hit your weekly limit · resets 3pm", 429), QUOTA_EXCEEDED_CODE, /hit your weekly limit/, 429],
   ['a rejected request', failedResult('API Error: 400 invalid_request_error: messages.0: bad', 400), 'UNKNOWN', /invalid_request_error/, 400],
@@ -1399,9 +1400,17 @@ for (const [name, result, code, words, status] of FAILED_RESULTS) {
     const failed = await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushMessage(result))
     assertFailed(failed, code, words)
     assert.equal(failed.error.failure.status, status)
-    assert.ok(!RETRYABLE.includes(code), `${code} is retried by default, and the CLI has spent its own retries`)
+    assert.ok(!RETRYABLE.includes(code), `${code} is retried by default`)
   })
 }
+
+test('a subscriber 429 is not described as retried by the CLI, which 2.1.141 never does for it', async () => {
+  const failed = await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushMessage(
+    failedResult('API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited', 429),
+  ))
+  assertFailed(failed, 'UNKNOWN', /temporarily limiting requests/)
+  assert.doesNotMatch(failed.error.message, /own retries|already retried|retries ran out/i)
+})
 
 test('a failed result after some text ends the turn with the error, and the text already sent stays sent', async () => {
   const failed = await runTurn(new ClaudeBridgeAdapter({}), fake => {

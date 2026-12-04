@@ -7,15 +7,21 @@
  * too long), or an `error_*` subtype (max turns, execution error, budget). Left
  * unread, the stream just ends and the turn finishes as an empty stop.
  *
- * Nothing here is retried. By the time a result carries a 429 or 529 the CLI has
- * spent its own retries (the `api_retry` notices), and asking the host to start
- * the child again would stack up to five more on top of them. dsh-llm decides
- * retry by `code` alone (`resolveRetryPolicy`, `retryableCodes` in its
- * retry-policy module) and `LlmErrorOptions` has no per-error override, so a
- * transient failure cannot keep `RATE_LIMIT` or `SERVER` here: those are in the
- * default retryable set. It takes `UNKNOWN`, the harness's own code for a
- * failure it cannot classify, and the message says what it was. Anything that
- * could bill on a repeat is `QUOTA`, which the default set also leaves out.
+ * Nothing here is retried: starting the child again after the CLI gave up would
+ * stack host retries on top of its own. dsh-llm decides retry by `code` alone
+ * (`resolveRetryPolicy`, `retryableCodes` in its retry-policy module) and
+ * `LlmErrorOptions` has no per-error override, so a transient failure cannot
+ * keep `RATE_LIMIT` or `SERVER` here: those are in the default retryable set. It
+ * takes `UNKNOWN`, the harness's own code for a failure it cannot classify, and
+ * the message says what it was. Anything that could bill on a repeat is `QUOTA`,
+ * which the default set also leaves out. A prompt that does not fit the context
+ * window is `CONTEXT_WINDOW_EXCEEDED`, the code dsh-llm names for it and that
+ * consumers route on instead of reading the message.
+ *
+ * The result does not say whether the CLI retried before it gave up (2.1.336
+ * retries a 429 that carries none of the rate-limit headers; 2.1.141 never
+ * retries a subscriber's 429), so no message claims either. It says what the
+ * CLI said, the status, and that the bridge does not retry it.
  *
  * The out-of-extra-usage refusal and the rate-limit reports are the billing
  * guard's and are read before this runs; see `billing.ts`.
@@ -39,8 +45,8 @@ const UNKNOWN_CODE = 'UNKNOWN'
 const DETAIL_LIMIT = 400
 
 const QUOTA_WORDS = /\bhit your\b.{0,40}\blimit\b|\busage limit reached\b|\bcredit balance is too low\b|\bout of extra usage\b/i
-const CONTEXT_WORDS = /\bprompt is too long\b/i
-const AUTH_WORDS = /\binvalid api key\b|\boauth token\b|\/login\b/i
+const CONTEXT_WORDS = /\bprompt is too long\b|\breached its context window limit\b/i
+const AUTH_WORDS = /\binvalid api key\b|\boauth token\b|\/login\b|\bnot logged in\b|\bauthentication required\b|\binvalid auth token\b/i
 const OVERLOAD_WORDS = /\boverloaded\b/i
 const STATUS_IN_TEXT = /^API Error: (\d{3})\b/
 
@@ -72,16 +78,16 @@ const classify = (result: Record<string, unknown>, text: string, status: number 
     return { code: QUOTA_EXCEEDED_CODE, lead: 'Claude Code stopped on a usage or credit limit, and the request was not retried because a retry could bill' }
   }
   if (result['terminal_reason'] === 'prompt_too_long' || CONTEXT_WORDS.test(text) || isContextWindowExceededError(text)) {
-    return { code: CONTEXT_WINDOW_EXCEEDED_CODE, lead: "Claude Code rejected the prompt as too long for the model's context window" }
+    return { code: CONTEXT_WINDOW_EXCEEDED_CODE, lead: "Claude Code reports the conversation does not fit the model's context window" }
   }
   if (status === 401 || status === 403 || AUTH_WORDS.test(text)) {
-    return { code: AUTH_CODE, lead: 'Claude Code could not sign in, so sign in again with /login' }
+    return { code: AUTH_CODE, lead: 'Claude Code could not authenticate' }
   }
   if (status === 429) {
-    return { code: UNKNOWN_CODE, lead: 'Claude Code was rate limited and its own retries ran out, so it is not retried again' }
+    return { code: UNKNOWN_CODE, lead: "Claude's API rate limited the request, and the bridge does not retry it" }
   }
   if ((status !== undefined && status >= 500) || OVERLOAD_WORDS.test(text)) {
-    return { code: UNKNOWN_CODE, lead: "Claude's API was overloaded or failing and Claude Code's own retries ran out, so it is not retried again" }
+    return { code: UNKNOWN_CODE, lead: "Claude's API was overloaded or failing, and the bridge does not retry it" }
   }
   const subtype = result['subtype']
   return {
