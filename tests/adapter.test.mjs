@@ -673,7 +673,7 @@ test('the abort signal reaches the child while the adapter is waiting on it', as
   controller.abort()
   assert.equal(round.aborted, true)
   round.fake.end()
-  await waiting.catch(() => {})
+  await assert.rejects(within(waiting), signalReason(controller.signal))
 })
 
 test('the prompt carries tool calls and their results', async () => {
@@ -1612,6 +1612,46 @@ test('a failed result that arrives after the host aborted surfaces as the abort,
   assert.equal(error?.name, 'AbortError', `${error?.name}: ${error?.message}`)
 })
 
+test('a host abort while the child generates ends the call with the signal\'s reason after the chunks it delivered, never a stop', async () => {
+  for (const [shape, tools] of [['with tools', [TOOL('alpha')]], ['without tools', undefined]]) {
+    calls.length = 0
+    const adapter = new ClaudeBridgeAdapter({})
+    const controller = new AbortController()
+    const { turn, round } = startTurn(adapter, { tools, signal: controller.signal })
+    round.fake.push({ type: 'content_block_start', index: 0, content_block: { type: 'text' } })
+    round.fake.push({ type: 'content_block_delta', index: 0, delta: { text: 'partial' } })
+    await new Promise(resolve => setImmediate(resolve))
+
+    controller.abort(new Error('user stop'))
+    assert.equal(round.aborted, true, `${shape}: the abort reaches the child`)
+    round.fake.end()
+    const { chunks, error } = await within(turn)
+    assert.equal(error, controller.signal.reason, `${shape}: ${error?.message}`)
+    assert.deepEqual(chunks.map(chunk => chunk.type), ['block-start', 'text-delta'], `${shape}: what was delivered stays, nothing finishes it`)
+    assert.equal(abortListeners(controller.signal), 0, `${shape}: nothing is left on the signal`)
+    await adapter.dispose()
+  }
+})
+
+test('a host abort that lands as the message ending a detached call arrives ends the call with the signal\'s reason, not a stop', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const controller = new AbortController()
+  const { turn, round } = startTurn(adapter, {
+    tools: [TOOL('alpha')], purpose: 'compaction', signal: controller.signal,
+  })
+  round.fake.push({ type: 'content_block_start', index: 0,
+    content_block: { type: 'tool_use', id: 'toolu_X', name: 'mcp__harness-tools__alpha' } })
+  round.fake.push({ type: 'content_block_stop', index: 0 })
+  await new Promise(resolve => setImmediate(resolve))
+
+  // The adapter is parked on its read; the message that ends the call and the abort land in one tick.
+  round.fake.push({ type: 'message_stop' })
+  controller.abort()
+  const { chunks, error } = await within(turn)
+  assert.equal(error, controller.signal.reason, error === undefined ? `finished ${chunks.at(-1)?.reason?.kind}` : error.message)
+  assert.equal(round.aborted, true, 'the child was closed')
+})
+
 test('the model info the adapter resolves advertises every effort the CLI map accepts, for a known id and an unknown one', async () => {
   const { EFFORT } = await import('../src/models.ts')
   const adapter = new ClaudeBridgeAdapter({})
@@ -1962,9 +2002,6 @@ const liveOverlap = () => calls
   .filter(call => !call.aborted)
   .map(call => OVERLAP_PROMPTS.find(text => call.prompt.includes(`\n${text}\n`)))
 
-/** What the CLI does when it is aborted: its stream ends. The fake only records the abort. */
-const endAborted = () => { for (const call of calls) if (call.aborted) call.fake.end() }
-
 /** How a call ended: its finish reason, or the code of the error that ended it. */
 const endOf = async stream => {
   const { chunks, error } = await collect(stream)
@@ -2009,7 +2046,6 @@ test('calls that overlap on a key holding a parked round: its handler is answere
   await eventually(() => calls.length === 2, 'the newest call never started its query')
   assert.equal(calls[1].othersAlive, 0, 'the old child had ended when the newest call started')
   assert.deepEqual(liveOverlap(), ['third'], 'the newest call keeps its query')
-  endAborted()
   assert.equal(await within(second), 'STREAM_CLOSED')
 
   const winner = calls.find(call => call.prompt.includes('\nthird\n'))

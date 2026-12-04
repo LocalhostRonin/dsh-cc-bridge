@@ -417,6 +417,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
       }
     }
 
+    options.signal?.throwIfAborted()
     yield { type: 'usage', usage: usage ?? { inputTokens: 0, outputTokens: 0 } }
     yield { type: 'finish', reason: { kind: 'stop' } }
   }

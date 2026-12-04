@@ -22,7 +22,9 @@
  * STREAM_CLOSED (never a round end of its own), and its signal no longer ends
  * the child. A call still reading a stored query when it is interrupted before
  * its child ended (a newer call, a dispose) is cut off: it never finishes with a
- * stop, which would read as a finished turn.
+ * stop, which would read as a finished turn. So is a call whose signal aborts
+ * while it waits on its child: it ends with the signal's reason (or
+ * STREAM_CLOSED when a newer call or a dispose took it first), never a stop.
  *
  *   npm test                                       FC_RUNS_DEFAULT runs on FC_SEED_DEFAULT
  *   FC_RUNS=60000 node --experimental-test-module-mocks --test tests/interleavings.test.mjs
@@ -310,6 +312,7 @@ class World {
    */
   abort(index) {
     const before = this.queries.filter(query => this.isLive(query))
+    this.noteAbort(index)
     this.signals[index].abort()
     const taken = before.find(query => !this.isLive(query) && query.holder.spec.signal !== index)
     if (taken !== undefined) {
@@ -320,6 +323,28 @@ class World {
     const ended = before.filter(query => query.holder.spec.signal === index)
     if (ended.some(query => query.expected.size > 0)) this.abortedParked = true
     this.reaping.push(...ended)
+  }
+
+  /**
+   * Remember the calls this abort catches while they wait on their child: the call holds its query, has nothing
+   * queued to read, and the adapter's read is pending. Aborting ends that child, so the read comes back done and
+   * the call must not turn that into a finished turn. A call whose child already ended or said its last message
+   * may have read it before the abort landed, so those are left out.
+   */
+  noteAbort(index) {
+    if (this.signals[index].signal.aborted) return
+    for (const query of this.queries) {
+      const call = query.holder
+      const { child } = query
+      if (call.spec.signal === index && this.reads(call) && this.isLive(query) && child.queue.length === 0 && child.waiting.length > 0) {
+        call.abortedWhileWaiting = true
+      }
+    }
+  }
+
+  abortAll() {
+    this.signals.forEach((_, index) => this.noteAbort(index))
+    this.signals.forEach(controller => controller.abort())
   }
 
   dispose() {
@@ -538,6 +563,17 @@ class World {
     }
   }
 
+  /** A call its signal aborted while it waited on its child ends with that signal's reason, or STREAM_CLOSED if it was cut off first. */
+  checkAbortedWhileWaiting() {
+    for (const call of this.calls) {
+      if (!call.abortedWhileWaiting || call.abandoned || !call.settled) continue
+      const { signal } = this.signals[call.spec.signal]
+      if (call.error !== signal.reason && call.error?.code !== STREAM_CLOSED) {
+        throw this.violation(`${call.tag} ${this.outcomeOf(call)} after sig${call.spec.signal} aborted it while it waited on its child, not the signal's reason`)
+      }
+    }
+  }
+
   checkQuiescent() {
     this.checkAlive()
     this.checkHold()
@@ -573,6 +609,7 @@ class World {
   checkCalls() {
     this.checkSupersededResumes()
     this.checkCutOff()
+    this.checkAbortedWhileWaiting()
     for (const call of this.calls) {
       const started = this.queries.filter(query => query.tag === call.tag)
       const closed = call.error?.code === STREAM_CLOSED
@@ -665,7 +702,7 @@ class World {
       this.signals.forEach(controller => controller.abort())
     } else {
       for (const call of this.calls) call.waitingAtEnding = !call.settled && !this.queries.some(query => query.tag === call.tag)
-      this.signals.forEach(controller => controller.abort())
+      this.abortAll()
       await settle()
       this.checkQuiescent()
       await this.closesEnded()
@@ -700,6 +737,7 @@ class World {
       'a call that waited for the old child and then started': this.calls.some(call => call.claimed && call.closingBefore && started(call)),
       'a call superseded while it waited': this.calls.some(call => call.claimed && !started(call) && call.error?.code === STREAM_CLOSED),
       'a call cut off while it read its child': this.queries.some(query => query.cutOff !== undefined),
+      'a call aborted while it waited on its child': this.calls.some(call => call.abortedWhileWaiting === true),
     }
   }
 
