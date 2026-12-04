@@ -24,6 +24,7 @@ import type { BridgeConfig } from './config.ts'
 import {
   OUT_OF_EXTRA_USAGE_MESSAGE, classifyRateLimit, decide, isOutOfExtraUsage, resetOf, windowModelOf,
 } from './billing.ts'
+import { errorResultOf } from './failure.ts'
 
 /**
  * Environment the CLI child runs with.
@@ -439,6 +440,12 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         }
         // Not allowExtraUsage-gated: it means there is no Extra Usage to pay with.
         if (isOutOfExtraUsage(message)) throw new LlmError(OUT_OF_EXTRA_USAGE_MESSAGE, QUOTA_EXCEEDED_CODE)
+        const failure = errorResultOf(message)
+        if (failure !== undefined) {
+          // A Stop that killed the child ends it with an error result; that is the abort, not a provider failure.
+          options.signal?.throwIfAborted()
+          throw new LlmError(failure.message, failure.code, failure.status === undefined ? undefined : { status: failure.status })
+        }
         if (message['type'] !== 'stream_event') continue
         const event = message['event'] as Record<string, unknown> | undefined
         if (event === undefined) continue

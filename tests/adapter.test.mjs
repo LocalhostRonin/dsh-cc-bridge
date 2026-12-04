@@ -93,6 +93,7 @@ mock.module('@anthropic-ai/claude-agent-sdk', {
 })
 
 const { ClaudeBridgeAdapter } = await import('../lib/adapter.js')
+const { OUT_OF_EXTRA_USAGE_MESSAGE } = await import('../lib/billing.js')
 
 const TOOL = name => ({
   name,
@@ -1362,4 +1363,128 @@ test('a billed stop whose overage window resets first names and holds until the 
   await withClock((5 * DAY + 60) * 1000, async () => {
     assertFinished(await runTurn(adapter, fake => fake.pushText('plan window reset')), 'plan window reset')
   })
+})
+
+/** How the CLI ends a query that stopped for its own reasons: an error subtype carrying `errors`. */
+const stoppedResult = (subtype, errors = []) => ({ type: 'result', subtype, is_error: true, errors })
+
+/**
+ * What a failed result must show: an error with the harness code, the CLI's own
+ * words and no finish chunk, so the turn does not end as a silent empty stop,
+ * and the child closed like any other failure.
+ */
+const assertFailed = ({ chunks, error, round }, code, words) => {
+  assert.ok(error, 'the turn failed instead of ending as an empty stop')
+  assert.equal(error.code, code)
+  assert.match(error.message, words)
+  assert.equal(chunks.filter(chunk => chunk.type === 'finish').length, 0, 'no finish chunk after the failure')
+  assert.equal(round.aborted, true, 'the child was closed')
+}
+
+/** One row per class of failed result: what the CLI sends, the code the harness gets, a word the message keeps, and the HTTP status the error carries. */
+const FAILED_RESULTS = [
+  ['a 429 rate limit', failedResult('Request rejected (429) · this may be a temporary capacity issue', 429), 'UNKNOWN', /temporary capacity issue/, 429],
+  ['a 529 overload', failedResult('API Error: Repeated 529 Overloaded errors · check status.anthropic.com', 529), 'UNKNOWN', /529 Overloaded/, 529],
+  ['a 500', failedResult('API Error: 500 Internal server error', 500), 'UNKNOWN', /Internal server error/, 500],
+  ['a prompt that is too long', failedResult('Prompt is too long', 400), 'CONTEXT_WINDOW_EXCEEDED', /Prompt is too long/, 400],
+  ['an invalid key', failedResult('Invalid API key · Please run /login', 401), 'AUTH', /Please run \/login/, 401],
+  ['an exhausted usage limit', failedResult("You've hit your weekly limit · resets 3pm", 429), QUOTA_EXCEEDED_CODE, /hit your weekly limit/, 429],
+  ['a rejected request', failedResult('API Error: 400 invalid_request_error: messages.0: bad', 400), 'UNKNOWN', /invalid_request_error/, 400],
+  ['max turns', stoppedResult('error_max_turns'), 'UNKNOWN', /error_max_turns/, undefined],
+  ['an execution error', stoppedResult('error_during_execution', ['the child crashed']), 'UNKNOWN', /the child crashed/, undefined],
+]
+
+for (const [name, result, code, words, status] of FAILED_RESULTS) {
+  test(`${name} ends the turn with a ${code} error, not a silent stop`, async () => {
+    const failed = await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushMessage(result))
+    assertFailed(failed, code, words)
+    assert.equal(failed.error.failure.status, status)
+    assert.ok(!RETRYABLE.includes(code), `${code} is retried by default, and the CLI has spent its own retries`)
+  })
+}
+
+test('a failed result after some text ends the turn with the error, and the text already sent stays sent', async () => {
+  const failed = await runTurn(new ClaudeBridgeAdapter({}), fake => {
+    fake.pushText('half an ans')
+    fake.pushMessage(failedResult('API Error: Repeated 529 Overloaded errors', 529))
+  })
+  assertFailed(failed, 'UNKNOWN', /529 Overloaded/)
+  assert.ok(failed.chunks.some(chunk => chunk.type === 'text-delta' && chunk.text === 'half an ans'))
+})
+
+test('a failed result ends a resumed tool round too, and the parked child is closed', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+  const resumed = collect(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [...parked.history, answer('toolu_A', 'file contents')],
+  })))
+  parked.round.fake.pushMessage(failedResult('API Error: Repeated 529 Overloaded errors', 529))
+  parked.round.fake.end()
+
+  assertFailed({ ...(await within(resumed)), round: parked.round }, 'UNKNOWN', /529 Overloaded/)
+  assert.equal(calls.length, 1, 'no second query was started')
+})
+
+test('a failed result does not hold later calls: the next one starts its own query', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  assertFailed(
+    await runTurn(adapter, fake => fake.pushMessage(failedResult('Request rejected (429) · capacity', 429))),
+    'UNKNOWN', /capacity/,
+  )
+  assertFinished(await runTurn(adapter, fake => fake.pushText('back again')), 'back again')
+})
+
+test('a success result still ends the turn normally, and one that merely says an error is not one', async () => {
+  const finished = await runTurn(new ClaudeBridgeAdapter({}), fake => {
+    fake.pushText('answer')
+    fake.pushMessage({ type: 'result', subtype: 'success', is_error: false, result: 'answer' })
+  })
+  assertFinished(finished, 'answer')
+
+  const spoken = await runTurn(new ClaudeBridgeAdapter({}), fake => {
+    fake.pushText('answer')
+    fake.pushMessage({ type: 'result', subtype: 'success', is_error: false, api_error_status: 529, result: 'API Error: 529 Overloaded' })
+  })
+  assertFinished(spoken, 'answer')
+})
+
+test('an assistant message or retry notice that names an error is not a failed result', async () => {
+  const finished = await runTurn(new ClaudeBridgeAdapter({}), fake => {
+    fake.pushMessage({ type: 'system', subtype: 'api_retry', attempt: 1, max_retries: 10, retry_delay_ms: 500, error_status: 529, error: 'server_error' })
+    fake.pushMessage({ type: 'assistant', error: 'rate_limit', message: { content: [] } })
+    fake.pushText('recovered')
+  })
+  assertFinished(finished, 'recovered')
+})
+
+test('the billing path comes first: the out-of-extra-usage refusal keeps its own message and QUOTA under any status', async () => {
+  for (const status of [400, 429, 529]) {
+    const stopped = await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushMessage(failedResult(OUT_OF_EXTRA_USAGE, status)))
+    assertStopped(stopped)
+    assert.equal(stopped.error.message, OUT_OF_EXTRA_USAGE_MESSAGE, `HTTP ${status}`)
+  }
+})
+
+test('the billing path comes first: a stopping rate-limit report wins over the failed result that follows it', async () => {
+  const resetsAt = nowSeconds() + HOUR
+  const stopped = await runTurn(new ClaudeBridgeAdapter({}), fake => {
+    fake.pushMessage(rateLimit(STOPPING_REPORTS(resetsAt).exhausted))
+    fake.pushMessage(failedResult('API Error: Repeated 529 Overloaded errors', 529))
+  })
+  assertStopped(stopped)
+  assert.ok(stopped.error.message.includes(localTime(resetsAt)), stopped.error.message)
+  assert.doesNotMatch(stopped.error.message, /529/)
+})
+
+test('a failed result that arrives after the host aborted surfaces as the abort, not as a provider failure', async () => {
+  const controller = new AbortController()
+  const { turn, round } = startTurn(new ClaudeBridgeAdapter({}), { signal: controller.signal })
+  // Let the adapter reach its wait on the child, so the abort lands mid-stream.
+  await new Promise(resolve => setImmediate(resolve))
+  controller.abort()
+  round.fake.pushMessage(failedResult('API Error: Request was aborted.', null))
+  round.fake.end()
+  const { error } = await within(turn)
+  assert.equal(error?.name, 'AbortError', `${error?.name}: ${error?.message}`)
 })

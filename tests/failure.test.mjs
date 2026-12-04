@@ -1,0 +1,130 @@
+/**
+ * How a CLI error result becomes an error: the pure mapping from the result
+ * message to a harness code, a status and a message. The adapter tests drive
+ * the same rules through the CLI's message stream.
+ */
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { LlmError, QUOTA_EXCEEDED_CODE, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
+import { errorResultOf } from '../lib/failure.js'
+
+const RETRYABLE = resolveRetryPolicy(undefined, 'test').retryableCodes
+
+/** How the CLI ends a call whose API request failed: a success-shaped result with `is_error` set. */
+const failedResult = (result, status, extra = {}) => ({
+  type: 'result', subtype: 'success', is_error: true, api_error_status: status, result, ...extra,
+})
+
+/** How the CLI ends a query that stopped for its own reasons: an error subtype carrying `errors`. */
+const stoppedResult = (subtype, errors = [], extra = {}) => ({
+  type: 'result', subtype, is_error: true, errors, ...extra,
+})
+
+/**
+ * Each row is a result as the CLI streams it, the code the harness is given and
+ * the status the error carries. A 429 or 5xx here means the CLI's own retries
+ * are spent, and dsh-llm picks retries by code alone, so those rows take
+ * `UNKNOWN` rather than the retryable `RATE_LIMIT` or `SERVER`. The texts are
+ * the CLI's own strings, read from the binary bundled with SDK 0.2.141.
+ */
+const CLASSES = [
+  // Transient capacity the CLI already retried: not handed back as a retryable code.
+  ['a 429 rate limit', failedResult('API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}}', 429), 'UNKNOWN', 429],
+  ['a 429 capacity rejection', failedResult('Request rejected (429) · this may be a temporary capacity issue', 429), 'UNKNOWN', 429],
+  ['a 429 that says it is not the usage limit', failedResult('The server is temporarily limiting requests (not your usage limit) · Rate limited', 429), 'UNKNOWN', 429],
+  ['a 529 overload', failedResult('API Error: Repeated 529 Overloaded errors · check status.anthropic.com', 529), 'UNKNOWN', 529],
+  ['an overload with no status field', failedResult('API Error: Repeated 529 Overloaded errors', null), 'UNKNOWN', undefined],
+  ['a 500', failedResult('API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal server error"}}', 500), 'UNKNOWN', 500],
+  ['a 503', failedResult('API Error: 503 Service Unavailable', 503), 'UNKNOWN', 503],
+  ['a 502 stated only in the text', failedResult('API Error: 502 Bad Gateway', undefined), 'UNKNOWN', 502],
+
+  // A repeat cannot help, or could bill.
+  ['an exhausted usage limit', failedResult("You've hit your weekly limit · resets 3pm (UTC)", 429), QUOTA_EXCEEDED_CODE, 429],
+  ['a usage limit reached', failedResult('Claude AI usage limit reached|1796342267', 429), QUOTA_EXCEEDED_CODE, 429],
+  ['a credit balance too low', failedResult('Credit balance is too low', 402), QUOTA_EXCEEDED_CODE, 402],
+  ['out of extra usage inside an error subtype, off the billing path', stoppedResult('error_during_execution', ["You're out of extra usage · resets 3pm"]), QUOTA_EXCEEDED_CODE, undefined],
+  ['out of extra usage under a retryable status', failedResult("API Error: 429 You're out of extra usage. Add more at claude.ai/settings/usage", 429), QUOTA_EXCEEDED_CODE, 429],
+  ['a prompt that is too long', failedResult('Prompt is too long', 400, { terminal_reason: 'prompt_too_long' }), 'CONTEXT_WINDOW_EXCEEDED', 400],
+  ['a prompt too long, stated only in the text', failedResult('API Error: 400 {"error":{"message":"prompt is too long: 213000 tokens > 200000 maximum"}}', 400), 'CONTEXT_WINDOW_EXCEEDED', 400],
+  ['an invalid key', failedResult('Invalid API key · Please run /login', 401), 'AUTH', 401],
+  ['a revoked token', failedResult('OAuth token has been revoked · Please run /login', 403), 'AUTH', 403],
+  ['a rejected request', failedResult('API Error: 400 {"error":{"type":"invalid_request_error","message":"messages.0: bad"}}', 400), 'UNKNOWN', 400],
+  ['a failure with no status and no known wording', failedResult('API Error: Request was aborted.', null), 'UNKNOWN', undefined],
+  ['max turns', stoppedResult('error_max_turns', [], { terminal_reason: 'max_turns' }), 'UNKNOWN', undefined],
+  ['an execution error', stoppedResult('error_during_execution', ['the child crashed']), 'UNKNOWN', undefined],
+  ['a budget stop', stoppedResult('error_max_budget_usd'), 'UNKNOWN', undefined],
+  ['structured output retries spent', stoppedResult('error_max_structured_output_retries'), 'UNKNOWN', undefined],
+]
+
+for (const [name, message, code, status] of CLASSES) {
+  test(`${name} maps to ${code}`, () => {
+    const failure = errorResultOf(message)
+    assert.ok(failure, 'an error result is an error')
+    assert.equal(failure.code, code)
+    assert.equal(failure.status, status)
+    assert.ok(failure.message.length > 0)
+    if (status !== undefined) assert.ok(failure.message.includes(String(status)), `names HTTP ${status}: ${failure.message}`)
+    // The error must construct: a bad status would throw inside LlmError.
+    assert.equal(new LlmError(failure.message, failure.code, failure.status === undefined ? undefined : { status: failure.status }).code, code)
+  })
+}
+
+test('no failed result is handed back under a code the default retry policy runs again', () => {
+  for (const [name, message] of CLASSES) {
+    const { code } = errorResultOf(message)
+    assert.ok(!RETRYABLE.includes(code), `${name}: ${code} is retried by default`)
+  }
+})
+
+test('a transient failure says the CLI already retried it and that it is not retried again', () => {
+  for (const status of [429, 500, 529]) {
+    assert.match(errorResultOf(failedResult(`API Error: ${status} nope`, status)).message, /own retries ran out, so it is not retried again/)
+  }
+})
+
+test('the message carries the CLI\'s own text', () => {
+  assert.match(errorResultOf(failedResult('Request rejected (429) · this may be a temporary capacity issue', 429)).message, /this may be a temporary capacity issue/)
+  assert.match(errorResultOf(stoppedResult('error_during_execution', ['the child crashed', 'second line'])).message, /the child crashed.*second line/s)
+  assert.match(errorResultOf(stoppedResult('error_max_turns')).message, /error_max_turns/)
+})
+
+test('a failure with no text still says something', () => {
+  for (const message of [failedResult('', 500), failedResult(undefined, null), stoppedResult('error_during_execution', [])]) {
+    assert.ok(errorResultOf(message).message.length > 20)
+  }
+})
+
+test('a long CLI text is cut to a sensible length, keeping its start', () => {
+  const text = `API Error: 500 ${'x'.repeat(5000)}`
+  const { message } = errorResultOf(failedResult(text, 500))
+  assert.ok(message.length < 800, `${message.length} characters`)
+  assert.ok(message.includes('API Error: 500 xxx'))
+  assert.match(message, /…/)
+})
+
+test('a result that did not fail is not an error, whatever words it carries', () => {
+  const said = "You're out of extra usage"
+  const quiet = [
+    { type: 'result', subtype: 'success', is_error: false, result: 'done' },
+    { type: 'result', subtype: 'success', result: 'done' },
+    { type: 'result', subtype: 'success', is_error: false, result: said, api_error_status: 429 },
+    { type: 'stream_event', event: { type: 'message_stop' } },
+    { type: 'assistant', error: 'rate_limit' },
+    { type: 'system', subtype: 'api_retry', error_status: 529 },
+    undefined, null, 'result', 7, [],
+  ]
+  for (const message of quiet) assert.equal(errorResultOf(message), undefined, JSON.stringify(message))
+})
+
+test('an error subtype is an error even when the CLI leaves is_error unset', () => {
+  assert.equal(errorResultOf({ type: 'result', subtype: 'error_max_turns', errors: [] })?.code, 'UNKNOWN')
+})
+
+test('a status outside the HTTP error range is not passed on', () => {
+  for (const status of [0, 200, 600, 12.5, '429', NaN]) {
+    const failure = errorResultOf(failedResult('something failed', status))
+    assert.equal(failure.status, undefined, String(status))
+    assert.equal(failure.code, 'UNKNOWN')
+  }
+})
