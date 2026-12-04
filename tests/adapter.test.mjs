@@ -1575,3 +1575,21 @@ test('the model info the adapter resolves advertises every effort the CLI map ac
     }
   }
 })
+
+test('each model reports the window it asks the CLI for, with and without longContext', async () => {
+  const { MODELS } = await import('../lib/models.js')
+  const reported = {}
+  for (const longContext of [false, true]) {
+    const adapter = new ClaudeBridgeAdapter({ longContext })
+    for (const { id } of MODELS) {
+      const { contextWindow } = (await adapter.resolveModel('claude-bridge', id)).context
+      const { round } = await runTurn(adapter, fake => fake.pushText('ok'), { model: id })
+      const asked = round.options.extraArgs.model
+      assert.equal(asked, contextWindow === 1_000_000 ? `${id}[1m]` : id, `${id} longContext=${longContext}`)
+      reported[`${id} ${longContext}`] = contextWindow
+    }
+  }
+  assert.equal(reported['claude-opus-5-5 false'], 1_000_000, 'Opus 5.5 is 1M with no setting')
+  assert.equal(reported['claude-opus-4-6 false'], 200_000, 'Opus 4.6 is plan-gated, so 200K until opted in')
+  assert.equal(reported['claude-opus-4-6 true'], 1_000_000)
+})

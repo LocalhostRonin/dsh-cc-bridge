@@ -6,9 +6,11 @@
 
 export interface BridgeConfig {
   /**
-   * Ask for the one-million-token window. Off by default: outside a Max plan it
-   * draws extra usage, which is the exact thing this bridge exists to avoid, so
-   * it is opted into rather than inherited from what a model supports.
+   * Also ask for the one-million-token window on the models where it is plan
+   * gated, paid by Extra Usage, or unmeasured (Opus 4.6, Sonnet 4.6, Haiku 5.5).
+   * Models whose 1M window was served with Extra Usage off get it with no
+   * setting. A request Extra Usage would pay for still stops unless
+   * `allowExtraUsage` is set.
    */
   longContext?: boolean
   /**

@@ -33,7 +33,7 @@ This approach is not original. It is the same one [`pi-claude-bridge`](https://g
 
 ## What works, and what does not
 
-**Works.** Streaming text and reasoning; **tool calls**, including multi-round conversations; token usage with cache reads and writes; finish reasons; model listing and resolution; reasoning effort; and the one-million-token window as an opt-in.
+**Works.** Streaming text and reasoning; **tool calls**, including multi-round conversations; token usage with cache reads and writes; finish reasons; model listing and resolution; reasoning effort; and the one-million-token window, on by default where it was measured to need no Extra Usage and opt-in elsewhere.
 
 Tools are the interesting part, because the two sides disagree about who blocks. The harness treats a tool round as two calls: `stream()` ends with a `tool-calls` finish, the harness runs the tools, and it calls `stream()` again with the results appended. The CLI treats the same round as one call that never ended: it invokes a tool and its query sits blocked inside that handler.
 
@@ -55,8 +55,10 @@ What a parked round is waiting for is the set of calls the adapter reported to t
 - id: claude-bridge
   name: 'dsh-claude-bridge'
   config:
-    # Ask for the 1M window. Off by default: outside a Max plan it draws extra
-    # usage, which is the exact thing this bridge exists to avoid.
+    # Also ask for the 1M window on Opus 4.6, Sonnet 4.6 and Haiku 5.5, where it
+    # is plan gated, paid by Extra Usage, or unmeasured. Opus 4.6 is free on Max
+    # but not on Pro; Sonnet 4.6 needs Extra Usage. Fable 5.2, Opus 5 to 4.7 and
+    # Sonnet 5 and 5.5 get 1M without this. Fable 5 and Haiku 4.5 stay at 200K.
     longContext: false
     # Run a different claude binary. PATH is not consulted; left unset, the SDK
     # runs the one bundled in its own dependency.
