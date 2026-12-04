@@ -1,0 +1,137 @@
+/**
+ * Turns the raw recordings from record-sdk-stream.mjs into the fixtures committed under tests/fixtures.
+ *
+ * What stays is the wire shape: every field, its type and the order of the messages. What goes is anything that
+ * names the account or the machine: session ids, uuids, request and message ids, timestamps, the plan window's
+ * reset times and utilization, the thinking signature, the working directory and any path under the home
+ * directory. Identifiers become numbered placeholders, one number per distinct value, so two messages that
+ * shared an id still share one. Token counts and costs stay.
+ *
+ * It then scans its own output and exits non-zero if anything that looks like a leak survived.
+ *
+ * Run: node scripts/sanitize-sdk-stream.mjs <rawDir> <outDir> <cwd the recorder used>
+ */
+
+import { readdirSync, readFileSync, realpathSync, writeFileSync, mkdirSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, join } from 'node:path'
+
+const [rawDir, outDir, recordedCwd] = process.argv.slice(2)
+if (rawDir === undefined || outDir === undefined || recordedCwd === undefined) {
+  throw new Error('usage: sanitize-sdk-stream.mjs <rawDir> <outDir> <cwd the recorder used>')
+}
+
+const home = homedir()
+const realCwd = realpathSync(recordedCwd)
+const FIXTURE_HOME = '/home/fixture'
+const FIXTURE_CWD = '/tmp/fixture-cwd'
+const FIXTURE_TIME = '2000-01-01T00:00:00.000Z'
+const FIXTURE_EPOCH_SECONDS = 4_102_444_800
+
+const SDK_PACKAGE = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'node_modules/@anthropic-ai/claude-agent-sdk/package.json'), 'utf8'))
+
+const PATHS = [
+  [realCwd, FIXTURE_CWD],
+  [recordedCwd, FIXTURE_CWD],
+  [realCwd.replaceAll('/', '-'), FIXTURE_CWD.replaceAll('/', '-')],
+  [home, FIXTURE_HOME],
+]
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
+const PREFIXED_IDS = [/\btoolu_[A-Za-z0-9]{16,}\b/g, /\bmsg_[A-Za-z0-9]{16,}\b/g, /\breq_[A-Za-z0-9]{16,}\b/g]
+const ISO_TIME = /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\b/g
+
+const replaced = {
+  signature: 'fixture-signature',
+  messaging_socket_path: '/tmp/cc-socks/fixture.sock',
+  resetsAt: FIXTURE_EPOCH_SECONDS,
+  overageResetsAt: FIXTURE_EPOCH_SECONDS,
+  utilization: 0.25,
+}
+
+const sanitizerFor = () => {
+  const seen = new Map()
+  const counts = new Map()
+  const placeholder = (kind, value, make) => {
+    const key = `${kind}:${value}`
+    if (!seen.has(key)) {
+      const n = (counts.get(kind) ?? 0) + 1
+      counts.set(kind, n)
+      seen.set(key, make(n))
+    }
+    return seen.get(key)
+  }
+  const text = value => {
+    let out = value
+    for (const [from, to] of PATHS) out = out.replaceAll(from, to)
+    out = out.replace(UUID, uuid => placeholder('uuid', uuid.toLowerCase(), n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`))
+    for (const pattern of PREFIXED_IDS) {
+      out = out.replace(pattern, id => placeholder(id.split('_')[0], id, n => `${id.split('_')[0]}_fixture_${n}`))
+    }
+    return out.replace(ISO_TIME, FIXTURE_TIME)
+  }
+  const walk = (value, key) => {
+    if (key !== undefined && Object.hasOwn(replaced, key) && typeof value === typeof replaced[key]) return replaced[key]
+    if (typeof value === 'string') return text(value)
+    if (Array.isArray(value)) return value.map(item => walk(item))
+    if (typeof value === 'object' && value !== null) {
+      return Object.fromEntries(Object.entries(value).map(([name, inner]) => [text(name), walk(inner, name)]))
+    }
+    return value
+  }
+  return entry => walk(entry)
+}
+
+const fixtureLine = (entry, sanitize) => {
+  switch (entry.kind) {
+    case 'query':
+      return sanitize({ kind: 'query', model: entry.model, effort: entry.effort, thinkingDisplay: entry.thinkingDisplay })
+    case 'sdk':
+    case 'mcp':
+    case 'mcp-result':
+    case 'end':
+    case 'chunks': {
+      return sanitize(Object.fromEntries(Object.entries(entry).filter(([name]) => name !== 'at')))
+    }
+    default:
+      return undefined
+  }
+}
+
+const LEAKS = [
+  ['the home directory', new RegExp(home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')],
+  ['the account name', new RegExp(`\\b${basename(home).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i')],
+  ['a path under /Users or /home that is not the fixture home', /\/(?:Users|home)\/(?!fixture\b)[^\s"/]+/],
+  ['the recording directory', /sdkfx|\/private\/tmp/],
+  ['an email address', /[\w.+-]+@[\w-]+\.[\w.-]+/],
+  ['an API key or token', /sk-ant-[\w-]+|Bearer\s+\S+|oauth\S*token/i],
+  ['an organization or account id', /\b(?:org|acct|user)_[0-9a-zA-Z]{8,}|organization_?id|account_?uuid/i],
+  ['a uuid that is not a placeholder', /\b(?!00000000-0000-4000-8000-)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i],
+  ['a prefixed id that is not a placeholder', /\b(?:toolu|msg|req)_(?!fixture_)[A-Za-z0-9]{16,}\b/],
+  ['a timestamp that is not the fixture time', /\b(?!2000-01-01T00:00:00\.000Z)\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/],
+]
+
+mkdirSync(outDir, { recursive: true })
+let leaks = 0
+for (const file of readdirSync(rawDir).filter(name => name.endsWith('.raw.jsonl')).sort()) {
+  const scenario = file.replace(/\.raw\.jsonl$/, '')
+  const sanitize = sanitizerFor()
+  const entries = readFileSync(join(rawDir, file), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  const init = entries.find(entry => entry.kind === 'sdk' && entry.message.subtype === 'init')
+  if (init === undefined) throw new Error(`${scenario}: no system init message was recorded`)
+  if (init.message.claude_code_version !== SDK_PACKAGE.claudeCodeVersion) {
+    throw new Error(`${scenario}: recorded with CLI ${String(init.message.claude_code_version)}, but SDK ${SDK_PACKAGE.version} bundles ${SDK_PACKAGE.claudeCodeVersion}`)
+  }
+  const header = { kind: 'recording', scenario, sdk: SDK_PACKAGE.version, cli: SDK_PACKAGE.claudeCodeVersion }
+  const lines = [header, ...entries.map(entry => fixtureLine(entry, sanitize)).filter(line => line !== undefined)]
+  const body = `${lines.map(line => JSON.stringify(line)).join('\n')}\n`
+  for (const [what, pattern] of LEAKS) {
+    const hit = pattern.exec(body)
+    if (hit !== null) {
+      leaks += 1
+      process.stderr.write(`${scenario}: output still holds ${what}: ${hit[0]}\n`)
+    }
+  }
+  writeFileSync(join(outDir, `${scenario}.jsonl`), body)
+  process.stdout.write(`${scenario}: ${lines.length} lines, ${body.length} bytes\n`)
+}
+if (leaks > 0) process.exitCode = 1
