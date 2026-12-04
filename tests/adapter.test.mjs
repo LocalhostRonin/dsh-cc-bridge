@@ -2461,6 +2461,38 @@ test('the usage of a round survives a takeover, whether the earlier call or the 
   }
 })
 
+test('the usage the earlier call read before a takeover ahead of the round\'s first tool block reaches the host', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
+  const handlerA = callTool(parked.client, 'alpha', 'toolu_A')
+  const handlerB = callTool(parked.client, 'alpha', 'toolu_B')
+  const resume = (...results) => adapter.stream(baseOptions({
+    tools: parked.tools, messages: [...parked.history, ...results],
+  }))
+  const earlier = resume(answer('toolu_A', 'answer-A'))[Symbol.asyncIterator]()
+  const heard = earlier.next().catch(error => error)
+  assert.equal(await outcomeOf(handlerA), 'answer-A')
+  parked.round.fake.push({ type: 'message_start', message: { usage: {
+    input_tokens: 120, output_tokens: 1, cache_read_input_tokens: 40, cache_creation_input_tokens: 10,
+  } } })
+  await new Promise(resolve => setImmediate(resolve)) // the earlier call has read message_start and no block has begun
+
+  const newest = collect(resume(answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')))
+  assert.equal(await outcomeOf(handlerB), 'answer-B')
+  for (const event of [
+    ...toolBlock('toolu_C', 0), { type: 'message_delta', usage: { output_tokens: 25 } }, { type: 'message_stop' },
+  ]) parked.round.fake.push(event)
+
+  const reached = await within(newest)
+  assert.equal(reached.error, undefined)
+  assert.deepEqual(reached.chunks.map(entry => entry.type), roundChunkTypes(1))
+  assert.deepEqual(reached.chunks.find(entry => entry.type === 'usage').usage, {
+    inputTokens: 120, outputTokens: 25, cacheReadTokens: 40, cacheWriteTokens: 10,
+  }, 'the usage read before the takeover never reached the host')
+  assert.equal((await within(heard)).code, 'STREAM_CLOSED')
+  await adapter.dispose()
+})
+
 test('a resume that takes the child once a round\'s first tool call started replays the text that came before it', async () => {
   calls.length = 0
   const adapter = new ClaudeBridgeAdapter({})
