@@ -1987,8 +1987,7 @@ test('calls that overlap on one key: the last to arrive keeps the key, the older
   await eventually(() => calls.length === 2, 'the newest call never started its query')
   assert.equal(calls[1].othersAlive, 0, 'the old child had ended when the newest call started')
   assert.deepEqual(liveOverlap(), ['third'], 'the newest call keeps its query')
-  endAborted()
-  assert.equal(await within(arrivals.first), 'stop', 'the call that was generating ends with the child')
+  assert.equal(await within(arrivals.first), 'STREAM_CLOSED', 'the call that was generating, displaced by a newer one, ends typed without waiting for its child')
   assert.equal(await within(arrivals.second), 'STREAM_CLOSED', 'the call a newer one displaced before it began reading')
 
   const winner = calls.find(call => call.prompt.includes('\nthird\n'))
@@ -2027,10 +2026,9 @@ test('dispose after calls overlapped on one key leaves no query running, and end
 
   await within(adapter.dispose())
   await eventually(() => liveOverlap().length === 0, 'a query outlived dispose')
-  endAborted()
   assert.deepEqual(
     await within(Promise.all([arrivals.first, arrivals.second, arrivals.third])),
-    ['stop', 'STREAM_CLOSED', 'stop'],
+    ['STREAM_CLOSED', 'STREAM_CLOSED', 'STREAM_CLOSED'],
   )
 })
 
@@ -2043,8 +2041,7 @@ test('dispose while a call waits on the session it displaced starts no query for
 
   await within(adapter.dispose())
   await eventually(() => liveOverlap().length === 0, 'a query outlived dispose')
-  endAborted()
-  assert.deepEqual(await within(Promise.all([first, second])), ['stop', 'STREAM_CLOSED'])
+  assert.deepEqual(await within(Promise.all([first, second])), ['STREAM_CLOSED', 'STREAM_CLOSED'])
 })
 
 /**
@@ -2256,9 +2253,8 @@ test('a call that arrives while another waits for the old child to end starts no
   await eventually(() => calls.length === 2, 'the newest call never started its query')
   assert.equal(calls[1].othersAlive, 0, 'the old child had ended when the new one started')
   assert.deepEqual(liveOverlap(), ['third'])
-  endAborted()
   assert.equal(await within(second), 'STREAM_CLOSED')
-  assert.equal(await within(first), 'stop')
+  assert.equal(await within(first), 'STREAM_CLOSED')
 
   calls[1].fake.pushText('answer')
   calls[1].fake.end()
@@ -2348,10 +2344,9 @@ test('dispose ends a generating stream as well as a parked round, and neither is
   )
   assert.equal(await outcomeOf(dispatched), ENDED)
 
-  // The child dies, so the stream that was reading it wakes up and winds down.
-  live.fake.end()
   const wound = await within(generating)
-  assert.equal(wound.error, undefined)
+  assert.equal(wound.error.code, 'STREAM_CLOSED', 'the stream was cut off, not finished')
+  assert.equal(wound.chunks.some(chunk => chunk.type === 'finish'), false)
   assert.deepEqual(wound.chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['partial'])
   assert.deepEqual([parkedInterrupts.count, liveInterrupts.count], [1, 1], 'each child was ended once')
   assert.equal(abortListeners(turn.signal), 0, 'nothing is left on the signal')
@@ -2374,6 +2369,41 @@ test('a new stream call on a session id whose stream is still generating ends th
   old.fake.end()
   await within(first)
   await finishFresh(next)
+})
+
+test('a fresh prompt on a key whose call is generating ends that call with STREAM_CLOSED after the chunks it streamed, though its child never ends', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const tools = [TOOL('alpha')]
+  const older = collect(adapter.stream(baseOptions({ tools })))
+  const old = calls.at(-1)
+  old.fake.push({ type: 'content_block_start', index: 0, content_block: { type: 'text' } })
+  old.fake.push({ type: 'content_block_delta', index: 0, delta: { text: 'partial' } })
+  await eventually(() => old.fake.queue.length === 0, 'the first stream never read what the child said')
+
+  const newer = collect(adapter.stream(baseOptions({ tools, messages: [ask('go'), ask('again')] })))
+
+  const cut = await within(older)
+  assert.deepEqual(cut.chunks.map(chunk => chunk.type), ['block-start', 'text-delta'], 'what it streamed, with no finish after it')
+  assert.equal(cut.error?.code, 'STREAM_CLOSED')
+  assert.equal(old.fake.done, false, 'its child had not ended: the call did not wait for it')
+  await finishFresh(newer)
+  await adapter.dispose()
+})
+
+test('a close that lands while the consumer is suspended between chunks ends the call with STREAM_CLOSED on its next pull, though the child has ended since', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const stream = adapter.stream(baseOptions({ tools: [TOOL('alpha')] }))[Symbol.asyncIterator]()
+  const opening = stream.next()
+  const round = calls.at(-1)
+  round.fake.push({ type: 'content_block_start', index: 0, content_block: { type: 'text' } })
+  round.fake.push({ type: 'content_block_delta', index: 0, delta: { text: 'partial' } })
+  assert.equal((await within(opening)).value.type, 'block-start')
+  assert.equal((await within(stream.next())).value.type, 'text-delta')
+
+  await within(adapter.dispose())
+  round.fake.end()
+
+  await assert.rejects(within(stream.next()), { code: 'STREAM_CLOSED' })
 })
 
 test('a result is delivered once per announced call: a repeat is ignored and an id nothing announced answers no handler', async () => {

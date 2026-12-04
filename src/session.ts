@@ -102,7 +102,7 @@ export class BridgeSession {
   }
 
   async read(reading: Reading): Promise<IteratorResult<unknown> | undefined> {
-    if (!this.holds(reading)) return undefined
+    if (!this.holds(reading) || this.state.kind === 'closed') return undefined
     this.pull ??= reading.iterator.next()
     return reading.wait(this.pull)
   }
@@ -134,6 +134,7 @@ export class BridgeSession {
   async close(): Promise<void> {
     this.unwatchCancel()
     this.state = { kind: 'closed' }
+    this.reading?.supersede()
     for (const [id, waiter] of this.waiting) {
       waiter(ended())
       this.waiting.delete(id)

@@ -20,7 +20,9 @@
  * while it waited starts no query and ends STREAM_CLOSED. A resume that takes a
  * child an earlier call still reads supersedes that call too: it ends
  * STREAM_CLOSED (never a round end of its own), and its signal no longer ends
- * the child.
+ * the child. A call still reading a stored query when it is interrupted before
+ * its child ended (a newer call, a dispose) is cut off: it never finishes with a
+ * stop, which would read as a finished turn.
  *
  *   npm test                                       FC_RUNS_DEFAULT runs on FC_SEED_DEFAULT
  *   FC_RUNS=60000 node --experimental-test-module-mocks --test tests/interleavings.test.mjs
@@ -72,6 +74,7 @@ class ScriptedChild {
     this.interrupts = 0
     this.hangs = false
     this.held = []
+    this.onInterrupt = () => {}
   }
 
   push(message) {
@@ -94,6 +97,7 @@ class ScriptedChild {
 
   interrupt() {
     this.interrupts += 1
+    this.onInterrupt()
     if (!this.hangs) return Promise.resolve()
     return new Promise(resolve => { this.held.push(resolve) })
   }
@@ -181,8 +185,9 @@ class World {
     const child = new ScriptedChild()
     const query = {
       number: this.queries.length + 1, prompt, options, child, tag: options.systemPrompt.append, aborted: false,
-      stored: options.mcpServers !== undefined, announced: [], dispatched: new Set(), expected: new Set(),
+      stored: options.mcpServers !== undefined, announced: [], dispatched: new Set(), expected: new Set(), cutOff: undefined,
     }
+    child.onInterrupt = () => this.noteInterrupt(query)
     options.abortController.signal.addEventListener('abort', () => { query.aborted = true; child.end() })
     this.queries.push(query)
     const owner = this.calls.find(call => call.tag === query.tag)
@@ -191,6 +196,12 @@ class World {
     this.log(`query#${query.number} started by ${query.tag}${query.stored ? ' (stored)' : ''}`)
     if (query.stored) this.checkStart(query, owner)
     return child
+  }
+
+  /** The first interrupt of a stored query whose child has not ended cuts off the call still reading it. */
+  noteInterrupt(query) {
+    const reader = query.holder
+    if (query.stored && query.child.interrupts === 1 && !query.child.finished && this.reads(reader)) query.cutOff = reader
   }
 
   /** A stored query starts only for a call offered the tool server, the newest on its key, and once the key's old child is gone. */
@@ -517,11 +528,22 @@ class World {
     }
   }
 
+  /** A call cut off while it read its child never reports that child's answer as complete, whatever else ends it. */
+  checkCutOff() {
+    for (const query of this.queries) {
+      const call = query.cutOff
+      if (call !== undefined && finishedWith(call, 'stop')) {
+        throw this.violation(`${call.tag} finished stop after query#${query.number} was interrupted under it before its child ended`)
+      }
+    }
+  }
+
   checkQuiescent() {
     this.checkAlive()
     this.checkHold()
     this.check()
     this.checkSupersededResumes()
+    this.checkCutOff()
     for (const query of this.reaping.splice(0)) {
       if (this.isLive(query)) throw this.violation(`query#${query.number} is still running after the signal of ${query.holder.tag} was aborted`)
     }
@@ -550,6 +572,7 @@ class World {
 
   checkCalls() {
     this.checkSupersededResumes()
+    this.checkCutOff()
     for (const call of this.calls) {
       const started = this.queries.filter(query => query.tag === call.tag)
       const closed = call.error?.code === STREAM_CLOSED
@@ -676,6 +699,7 @@ class World {
       'a call that arrived while the old child was closing': this.calls.some(call => call.claimed && call.closingBefore),
       'a call that waited for the old child and then started': this.calls.some(call => call.claimed && call.closingBefore && started(call)),
       'a call superseded while it waited': this.calls.some(call => call.claimed && !started(call) && call.error?.code === STREAM_CLOSED),
+      'a call cut off while it read its child': this.queries.some(query => query.cutOff !== undefined),
     }
   }
 

@@ -450,3 +450,31 @@ test('a reader superseded after its read resolved cannot accept the message, and
   assert.equal(session.accept(newest), true)
   assert.equal(child.nexts, 1)
 })
+
+test('closing the session ends the read a reader is waiting on at once, without waiting for the child to end', async () => {
+  const child = scriptedChild()
+  const session = sessionOver(child)
+  const reading = session.startReading()
+  const pending = session.read(reading)
+
+  const closing = session.close()
+
+  assert.equal(await within(pending), undefined, 'the child has said nothing and has not ended, and the read must still end')
+  await within(closing)
+  assert.equal(child.nexts, 1)
+})
+
+test('a reader between reads when its session closes gets nothing more from the child', async () => {
+  const child = scriptedChild()
+  const session = sessionOver(child)
+  const reading = session.startReading()
+  const first = session.read(reading)
+  child.say('one')
+  assert.deepEqual(await within(first), { done: false, value: 'one' })
+  assert.equal(session.accept(reading), true)
+
+  await within(session.close())
+
+  assert.equal(await within(session.read(reading)), undefined, 'a closed session hands out nothing')
+  assert.equal(child.nexts, 1, 'the closed child was not pulled again')
+})
