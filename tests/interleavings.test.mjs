@@ -19,12 +19,15 @@
  * Calls on one key may overlap: the newest wins. A call a newer one superseded
  * while it waited starts no query and ends STREAM_CLOSED. A resume that takes a
  * child an earlier call still reads supersedes that call too: it ends
- * STREAM_CLOSED (never a round end of its own), and its signal no longer ends
- * the child. A call still reading a stored query when it is interrupted before
- * its child ended (a newer call, a dispose) is cut off: it never finishes with a
- * stop, which would read as a finished turn. So is a call whose signal aborts
- * while it waits on its child: it ends with the signal's reason (or
- * STREAM_CLOSED when a newer call or a dispose took it first), never a stop.
+ * STREAM_CLOSED, and its signal no longer ends the child. The one round end it
+ * may still report is a tool round whose last message the child had already
+ * handed over when the resume landed: that round's end is the earlier call's,
+ * and the resume reads on after it. A call still reading a stored query when it
+ * is interrupted before its child ended (a newer call, a dispose) is cut off: it
+ * never finishes with a stop, which would read as a finished turn. So is a call
+ * whose signal aborts while it waits on its child: it ends with the signal's
+ * reason (or STREAM_CLOSED when a newer call or a dispose took it first), never
+ * a stop.
  *
  *   npm test                                       FC_RUNS_DEFAULT runs on FC_SEED_DEFAULT
  *   FC_RUNS=60000 node --experimental-test-module-mocks --test tests/interleavings.test.mjs
@@ -77,12 +80,15 @@ class ScriptedChild {
     this.hangs = false
     this.held = []
     this.onInterrupt = () => {}
+    this.onHandOut = () => {}
   }
 
   push(message) {
     const waiter = this.waiting.shift()
-    if (waiter !== undefined) waiter.resolve({ value: message, done: false })
-    else this.queue.push(message)
+    if (waiter !== undefined) {
+      this.onHandOut(message)
+      waiter.resolve({ value: message, done: false })
+    } else this.queue.push(message)
   }
 
   event(event) { this.push({ type: 'stream_event', event }) }
@@ -111,7 +117,11 @@ class ScriptedChild {
   [Symbol.asyncIterator]() {
     return {
       next: () => {
-        if (this.queue.length > 0) return Promise.resolve({ value: this.queue.shift(), done: false })
+        if (this.queue.length > 0) {
+          const message = this.queue.shift()
+          this.onHandOut(message)
+          return Promise.resolve({ value: message, done: false })
+        }
         if (this.failure !== undefined) return Promise.reject(this.failure)
         if (this.finished) return Promise.resolve({ value: undefined, done: true })
         return new Promise((resolve, reject) => { this.waiting.push({ resolve, reject }) })
@@ -187,9 +197,10 @@ class World {
     const child = new ScriptedChild()
     const query = {
       number: this.queries.length + 1, prompt, options, child, tag: options.systemPrompt.append, aborted: false,
-      stored: options.mcpServers !== undefined, announced: [], dispatched: new Set(), expected: new Set(), cutOff: undefined,
+      stored: options.mcpServers !== undefined, announced: [], rounds: [], dispatched: new Set(), expected: new Set(), cutOff: undefined,
     }
     child.onInterrupt = () => this.noteInterrupt(query)
+    child.onHandOut = message => this.noteHandOut(query, message)
     options.abortController.signal.addEventListener('abort', () => { query.aborted = true; child.end() })
     this.queries.push(query)
     const owner = this.calls.find(call => call.tag === query.tag)
@@ -198,6 +209,12 @@ class World {
     this.log(`query#${query.number} started by ${query.tag}${query.stored ? ' (stored)' : ''}`)
     if (query.stored) this.checkStart(query, owner)
     return child
+  }
+
+  /** The child has said a round's last message: the adapter holds it from here, whichever call goes on to read it. */
+  noteHandOut(query, message) {
+    const round = query.rounds.find(entry => entry.end === message.event)
+    if (round !== undefined) round.handedOut = true
   }
 
   /** The first interrupt of a stored query whose child has not ended cuts off the call still reading it. */
@@ -405,7 +422,10 @@ class World {
     if (query === undefined || !answered.some(id => query.expected.has(id))) return
     for (const id of answered) query.expected.delete(id)
     const reading = query.holder
-    if (this.reads(reading)) reading.supersededBy = call
+    if (this.reads(reading)) {
+      reading.supersededBy = call
+      reading.endedBeforeTakeover = new Set(query.rounds.filter(round => round.handedOut).flatMap(round => round.ids))
+    }
     this.log(`${call.tag} resumes query#${query.number}${reading.supersededBy === call ? `, superseding ${reading.tag}, which still reads it` : ''}`)
     query.holder = call
     call.expectResume = true
@@ -466,7 +486,9 @@ class World {
       query.child.event({ type: 'content_block_delta', index, delta: { partial_json: '{}' } })
       query.child.event({ type: 'content_block_stop', index })
     })
-    query.child.event({ type: 'message_stop' })
+    const end = { type: 'message_stop' }
+    query.rounds.push({ ids, end, handedOut: false })
+    query.child.event(end)
     query.announced.push(...ids)
   }
 
@@ -538,8 +560,13 @@ class World {
   /**
    * A resume that took a child an earlier call still read has superseded that call. Once the world settles the
    * earlier call has ended with STREAM_CLOSED (or its own signal's reason if that fired first): not still
-   * reading, and never a stop that reads as a finished turn. A superseded call may not report a round end,
-   * even one it saw tool calls for, because the call that took over the child owns that round.
+   * reading, and never a stop that reads as a finished turn. A superseded call reports a round end only when
+   * the child had already handed the adapter that round's last message at the takeover (the end then has one
+   * owner, the earlier call, which may still be yielding its chunks): it finishes tool-calls, and every tool
+   * call it reported belongs to such a round. A call that had not been handed its round end never reports one,
+   * because the call that took over the child owns that round. The World sees the child hand the message over,
+   * not which call accepted it, so a takeover between hand-out and accept is not told apart here: the adapter
+   * tests pin that side.
    */
   checkSupersededResumes() {
     for (const call of this.calls) {
@@ -549,7 +576,9 @@ class World {
       if (!call.settled) throw this.violation(`${call.tag} still reads ${where} after ${newer.tag} resumed it and superseded ${call.tag}`)
       const { signal } = this.signals[call.spec.signal]
       const closed = call.error?.code === STREAM_CLOSED || (signal.aborted && call.error === signal.reason)
-      if (!closed) throw this.violation(`${call.tag} ${this.outcomeOf(call)} after ${newer.tag} resumed ${where} and superseded it, not ${STREAM_CLOSED}`)
+      const reported = finishedWith(call, 'tool-calls') && call.toolCalls.length > 0
+        && call.toolCalls.every(id => call.endedBeforeTakeover.has(id))
+      if (!closed && !reported) throw this.violation(`${call.tag} ${this.outcomeOf(call)} after ${newer.tag} resumed ${where} and superseded it, not ${STREAM_CLOSED}`)
     }
   }
 

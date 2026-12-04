@@ -2186,6 +2186,47 @@ test('a superseded resume that the host abandons leaves the child to the newest 
   assert.equal(chunks.at(-1).reason.kind, 'stop')
 })
 
+test('a resume that takes the child after an earlier call took its round\'s end leaves that call to report the round, and reads on after it', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
+  const handlerA = callTool(parked.client, 'alpha', 'toolu_A')
+  const handlerB = callTool(parked.client, 'alpha', 'toolu_B')
+  const resume = (signal, ...results) => adapter.stream(baseOptions({
+    tools: parked.tools, signal, messages: [...parked.history, ...results],
+  }))
+  const earlierSignal = new AbortController()
+  const earlier = resume(earlierSignal.signal, answer('toolu_A', 'answer-A'))[Symbol.asyncIterator]()
+  const heard = earlier.next()
+  assert.equal(await outcomeOf(handlerA), 'answer-A')
+
+  parked.round.fake.pushToolCalls([{ id: 'toolu_C', name: 'alpha' }])
+  const chunks = []
+  let chunk = (await within(heard)).value
+  // The earlier call has the round's last message once it yields usage; the finish chunk is still to come.
+  while (chunk.type !== 'usage') {
+    chunks.push(chunk)
+    chunk = (await within(earlier.next())).value
+  }
+  const newest = collect(resume(new AbortController().signal, answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')))
+  assert.equal(await outcomeOf(handlerB), 'answer-B')
+
+  assert.deepEqual((await within(earlier.next())).value, { type: 'finish', reason: { kind: 'tool-calls' } }, 'the earlier call reports the round it had read to its end')
+  assert.equal((await within(earlier.next())).done, true)
+  earlierSignal.abort()
+  assert.deepEqual([parked.round.fake.interrupted, parked.round.aborted], [false, false], 'the earlier call\'s signal ended the newest call\'s child')
+
+  parked.round.fake.pushText('N')
+  parked.round.fake.end()
+  const reached = await within(newest)
+  assert.equal(reached.error, undefined)
+  assert.deepEqual(textOf(reached.chunks), ['N'], 'the newest call reads on after the round end the earlier call took')
+  assert.equal(reached.chunks.some(entry => entry.type === 'tool-call-delta'), false)
+  assert.equal(reached.chunks.at(-1).reason.kind, 'stop')
+  assert.deepEqual(chunks.map(entry => entry.type), ['block-start', 'tool-call-delta', 'block-end'])
+  assert.equal(calls.length, 1, 'neither resume started a query')
+  await adapter.dispose()
+})
+
 test('a parked call superseded before the host pulled its end leaves its signal inert over the newest resume', async () => {
   const adapter = new ClaudeBridgeAdapter({})
   const tools = [TOOL('alpha')]
