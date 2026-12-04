@@ -418,6 +418,9 @@ const sessionOver = child => {
   return session
 }
 
+const BEAT = 'beat'
+const isBeat = message => message === BEAT
+
 test('a session with no child hands out no reading, and one whose child was closed under a reader still lets it hold', async () => {
   assert.equal(new BridgeSession().startReading(), undefined)
 
@@ -515,7 +518,7 @@ test('a parked session whose child ends or dies while nothing reads it stops bei
     const child = scriptedChild()
     const session = sessionOver(child)
     session.expect(['toolu_1'])
-    session.watchParked()
+    session.watchParked(isBeat)
     assert.equal(session.resumable, true, 'a silent child is waiting for the results')
 
     end(child)
@@ -531,7 +534,7 @@ test('a message the child sends while parked is kept for the reader from the sam
   const child = scriptedChild()
   const session = sessionOver(child)
   session.expect(['toolu_1'])
-  session.watchParked()
+  session.watchParked(isBeat)
 
   child.say('early')
   await Promise.resolve()
@@ -551,7 +554,7 @@ test('a child that ends after a reader took over is that reader\'s to report, no
   const child = scriptedChild()
   const session = sessionOver(child)
   session.expect(['toolu_1'])
-  session.watchParked()
+  session.watchParked(isBeat)
 
   const reading = session.startReading()
   const pending = session.read(reading)
@@ -563,11 +566,82 @@ test('a child that ends after a reader took over is that reader\'s to report, no
 })
 
 test('a session with no child, or one that was closed, watches nothing', async () => {
-  new BridgeSession().watchParked()
+  new BridgeSession().watchParked(isBeat)
 
   const child = scriptedChild()
   const session = sessionOver(child)
   await within(session.close())
-  session.watchParked()
+  session.watchParked(isBeat)
   assert.equal(child.nexts, 0)
+})
+
+test('a parked session keeps watching past heartbeats and finds the end that follows them', async () => {
+  const endings = [['ends', child => child.end()], ['dies', child => child.fail(new Error('Claude Code process terminated by signal SIGKILL'))]]
+  for (const [way, end] of endings) {
+    const child = scriptedChild()
+    const session = sessionOver(child)
+    session.expect(['toolu_1'])
+    session.watchParked(isBeat)
+
+    child.say(BEAT)
+    await Promise.resolve()
+    child.say(BEAT)
+    await Promise.resolve()
+    assert.equal(session.resumable, true, 'heartbeats are not an end')
+    assert.equal(child.nexts, 3, 'the watch looked again after each heartbeat')
+
+    end(child)
+    await Promise.resolve()
+
+    assert.equal(session.resumable, false, `a child that ${way} after its heartbeats is found`)
+    assert.equal(child.nexts, 3)
+  }
+})
+
+test('a parked session stops watching at the first message that is not a heartbeat, and leaves it for the reader', async () => {
+  const child = scriptedChild()
+  const session = sessionOver(child)
+  session.expect(['toolu_1'])
+  session.watchParked(isBeat)
+
+  child.say(BEAT)
+  await Promise.resolve()
+  child.say('early')
+  await Promise.resolve()
+  child.say(BEAT)
+  child.end()
+  await Promise.resolve()
+  assert.equal(child.nexts, 2, 'the watch pulled no further than the message the reader must see')
+
+  const reading = session.startReading()
+  assert.deepEqual(await within(session.read(reading)), { done: false, value: 'early' })
+  assert.equal(session.accept(reading), true)
+  assert.equal(child.nexts, 2)
+  assert.deepEqual(await within(session.read(reading)), { done: false, value: BEAT })
+  assert.equal(session.resumable, true, 'the end behind a message is the reader\'s to find')
+})
+
+test('a reader that starts while the watch holds a heartbeat gets that heartbeat from the same pull, and the watch looks no further', async () => {
+  const child = scriptedChild()
+  const session = sessionOver(child)
+  session.expect(['toolu_1'])
+  session.watchParked(isBeat)
+
+  child.say(BEAT)
+  const reading = session.startReading()
+  await Promise.resolve()
+  assert.equal(child.nexts, 1, 'the reader owns the pull from here on, so the watch does not look again')
+  assert.deepEqual(await within(session.read(reading)), { done: false, value: BEAT })
+  assert.equal(child.nexts, 1)
+})
+
+test('a session closed while the watch holds a heartbeat does not look at its child again', async () => {
+  const child = scriptedChild()
+  const session = sessionOver(child)
+  session.expect(['toolu_1'])
+  session.watchParked(isBeat)
+
+  child.say(BEAT)
+  await within(session.close())
+  assert.equal(child.nexts, 1)
 })

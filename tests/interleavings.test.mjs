@@ -54,10 +54,13 @@
  * starts a fresh query instead of ending a stop with no query started.
  *
  * A parked child can also end with nothing reading it: it exits, or crashes, and the SDK holds that end until the
- * next read. When the child has handed over nothing since its round's last message, the adapter finds the end at once,
- * so the host's next request starts a query of its own instead of ending a stop (or the crash) on a dead child. The
- * lapse move ends a parked child that way and resumes some turns later; the guard counts the resumes that started a
- * query after each kind of end. A child that spoke after its round ended is the reader's to report, as before.
+ * next read. When the child has handed over nothing since its round's last message but heartbeats (the CLI sends a
+ * tool_progress message every 30 s while a tool runs), the adapter finds the end at once, so the host's next request
+ * starts a query of its own instead of ending a stop (or the crash) on a dead child. The lapse move ends a parked child
+ * that way and resumes some turns later, and the beat move gives the child a heartbeat first: it settles the world, as
+ * the CLI's heartbeats and its end are never in one microtask burst. The guard counts the resumes that started a query
+ * after each kind of end, with and without heartbeats. A child that spoke anything else after its round ended is the
+ * reader's to report, as before.
  * A scenario's `abortEnds` is how an aborted child shows it: its read ends done, or rejects with the SDK's AbortError
  * as sdk.mjs does. A call whose signal fired ends with the signal's reason either way.
  */
@@ -232,7 +235,7 @@ class World {
     const query = {
       number: this.queries.length + 1, prompt, options, child, tag: options.systemPrompt.append, aborted: false,
       stored: options.mcpServers !== undefined, announced: [], rounds: [], dispatched: new Set(), expected: new Set(), cutOff: undefined,
-      script: undefined, handed: { start: false, block: false }, quiet: false,
+      script: undefined, handed: { start: false, block: false }, quiet: false, beats: 0,
     }
     child.onInterrupt = () => this.noteInterrupt(query)
     child.onHandOut = message => this.noteHandOut(query, message)
@@ -261,12 +264,13 @@ class World {
     else if (type === 'message_stop') query.handed = { start: false, block: false }
     const round = query.rounds.find(entry => entry.end === message.event)
     if (round !== undefined) round.handedOut = true
-    query.quiet = round !== undefined
+    if (round !== undefined) query.beats = 0
+    query.quiet = round !== undefined || (query.quiet && message.type === 'tool_progress')
   }
 
   /**
-   * A parked child that ended while nothing read it, having handed over nothing since its round's last message:
-   * the adapter's read of that silence came back done or rejected, so the session is not resumable.
+   * A parked child that ended while nothing read it, having handed over nothing since its round's last message but
+   * heartbeats: the adapter's reads of that silence came back done or rejected, so the session is not resumable.
    */
   endedWhileParked(query) {
     const { child } = query
@@ -405,6 +409,10 @@ class World {
         const lapsing = lapsable[step.which % lapsable.length]
         return [`lapse on ${lapsing.key}: the child ${step.which % 2 === 0 ? 'exits' : 'crashes'}, the host resumes`, () => this.lapse(lapsing, step)]
       })(),
+      beat: lapsable.length === 0 ? undefined : (() => {
+        const beating = lapsable[step.which % lapsable.length]
+        return [`child heartbeats -> query#${beating.query.number}`, () => this.beat(beating.query)]
+      })(),
       text: quiet === undefined ? undefined : [`child text -> query#${quiet.number}`, () => this.text(quiet)],
       exit: heard === undefined ? undefined : [`child exits -> query#${heard.number}`, () => heard.child.end()],
       crash: heard === undefined ? undefined : [`child crashes -> query#${heard.number}`, () => heard.child.crash(CRASH)],
@@ -537,6 +545,7 @@ class World {
     if (query === undefined || !answered.some(id => query.expected.has(id))) return
     if (this.endedWhileParked(query)) {
       call.afterEnd = query.child.failure === undefined ? 'exit' : 'crash'
+      call.afterBeats = query.beats > 0
       this.log(`${call.tag} finds query#${query.number} ended while parked`)
       return
     }
@@ -709,12 +718,23 @@ class World {
    * the request starts a query instead of resuming the dead one.
    */
   async lapse({ key, query, ids }, step) {
+    for (let beats = 0; beats < LAPSE_BEATS[step.stop % LAPSE_BEATS.length]; beats += 1) await this.beat(query)
     if (step.which % 2 === 0) query.child.end()
     else query.child.crash(CRASH)
     await turns(step.which >> 1)
     this.answer(key, step.failed, ids[0])
     const signal = this.signals.map((_, index) => (step.signal + index) % SIGNAL_COUNT).find(index => !this.signals[index].signal.aborted) ?? step.signal
     this.call({ key, mode: 'tools', model: MODEL_NAMES[step.model], signal, stopAfter: stopAfterOf(step) })
+  }
+
+  /** The CLI's liveness message for a running tool; the adapter's watch looks past it and the world settles before the next step. */
+  async beat(query) {
+    query.beats += 1
+    query.child.push({
+      type: 'tool_progress', tool_use_id: 'tu', tool_name: 'mcp__harness-tools__alpha', parent_tool_use_id: null,
+      elapsed_time_seconds: 30 * query.beats, heartbeat: true, uuid: 'u', session_id: 's',
+    })
+    await settle()
   }
 
   limit(query) {
@@ -1073,6 +1093,8 @@ class World {
       'a resume in the tick after the signal of the call reading the parked child fired': this.resumedAfterAbort,
       'a resume of a parked round whose child had exited, that started a query': this.calls.some(call => call.afterEnd === 'exit' && started(call)),
       'a resume of a parked round whose child had crashed, that started a query': this.calls.some(call => call.afterEnd === 'crash' && started(call)),
+      'a resume of a parked round whose child sent heartbeats and exited, that started a query': this.calls.some(call => call.afterEnd === 'exit' && call.afterBeats && started(call)),
+      'a resume of a parked round whose child sent heartbeats and crashed, that started a query': this.calls.some(call => call.afterEnd === 'crash' && call.afterBeats && started(call)),
     }
   }
 
@@ -1089,7 +1111,7 @@ class World {
 const PAUSES = fc.constantFrom('settle', 0, 1, 2, 4)
 
 const MOVE_WEIGHTS = {
-  call: 32, resume: 14, toolUse: 22, advance: 5, takeover: 60, retake: 12, lapse: 22, dispatch: 11, answer: 10, text: 4, say: 22, toolless: 3,
+  call: 32, resume: 14, toolUse: 22, advance: 5, takeover: 60, retake: 12, lapse: 32, beat: 8, dispatch: 11, answer: 10, text: 4, say: 22, toolless: 3,
   detached: 3, exit: 3, hang: 4, release: 5, abort: 6, limit: 2, develop: 1, dispose: 1, crash: 1, failure: 1,
 }
 
@@ -1110,6 +1132,9 @@ const SCENARIO = fc.record({
   abortEnds: fc.constantFrom('end', 'reject'),
   steps: fc.array(STEP, { minLength: 1, maxLength: 40, size: 'max' }),
 })
+
+/** How many heartbeats a lapse's child sends before it ends; the step's `stop` picks one. */
+const LAPSE_BEATS = [0, 1, 1, 2]
 
 /** Where in the child's round a takeover lands the newest resume; the step's `stop` picks one. */
 const TAKEOVER_PLACES = ['before the child said anything', 'after message_start', 'between tool blocks', 'as the child says message_stop', 'as the child crashes']

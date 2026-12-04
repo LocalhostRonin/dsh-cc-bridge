@@ -2760,6 +2760,85 @@ test('a message the child sends while its round is parked reaches the resume who
   await adapter.dispose()
 })
 
+/** What the CLI sends every 30 s while a tool call runs, which is the whole time a round is parked. */
+const HEARTBEAT = {
+  type: 'tool_progress', tool_use_id: 'toolu_A', tool_name: 'mcp__harness-tools__alpha', parent_tool_use_id: null,
+  elapsed_time_seconds: 30, heartbeat: true, uuid: 'beat', session_id: 'session',
+}
+
+const letPass = () => new Promise(resolve => setImmediate(resolve))
+
+for (const [way, end] of CHILD_ENDINGS) {
+  test(`a resume of a round whose child sent heartbeats and then ${way} while it was parked starts a fresh query`, async () => {
+    const adapter = new ClaudeBridgeAdapter({})
+    const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
+    for (let beat = 0; beat < 3; beat += 1) {
+      parked.round.fake.pushMessage(HEARTBEAT)
+      await letPass()
+    }
+    end(parked.round.fake)
+    await letPass()
+
+    const resumed = collect(adapter.stream(baseOptions({
+      tools: parked.tools,
+      messages: [...parked.history, answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')],
+    })))
+    await queriesStarted(2)
+    assert.equal(calls.length, 2, 'the resume started no query')
+    assert.equal(parked.round.fake.interrupted, true, 'the dead session was closed')
+    assert.match(calls[1].prompt, /<tool_result id="toolu_A" status="ok">\nanswer-A\n<\/tool_result>/)
+    assert.match(calls[1].prompt, /<tool_result id="toolu_B" status="ok">\nanswer-B\n<\/tool_result>/)
+    calls[1].fake.pushText('fresh')
+    calls[1].fake.end()
+    const { chunks, error } = await within(resumed)
+    assert.equal(error, undefined, error?.message)
+    assert.deepEqual(textOf(chunks), ['fresh'])
+    assert.equal(chunks.at(-1).reason.kind, 'stop')
+    await adapter.dispose()
+  })
+}
+
+test('heartbeats while a round is parked do not keep a resume from its child, and none of them reaches the host', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+  parked.round.fake.pushMessage(HEARTBEAT)
+  await letPass()
+  parked.round.fake.pushMessage(HEARTBEAT)
+  await letPass()
+
+  const resumed = collect(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [...parked.history, answer('toolu_A', 'answer-A')],
+  })))
+  await letPass()
+  parked.round.fake.pushMessage(HEARTBEAT)
+  parked.round.fake.pushText('done')
+  parked.round.fake.end()
+  const { chunks, error } = await within(resumed)
+  assert.equal(error, undefined, error?.message)
+  assert.deepEqual(chunks.map(chunk => chunk.type), ['block-start', 'text-delta', 'block-end', 'usage', 'finish'])
+  assert.deepEqual(textOf(chunks), ['done'])
+  assert.equal(calls.length, 1, 'a child that sent heartbeats is still resumed, not replaced')
+  await adapter.dispose()
+})
+
+test('a rate-limit stop the child sends among its heartbeats while parked is still the resume\'s to report', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+  parked.round.fake.pushMessage(HEARTBEAT)
+  await letPass()
+  parked.round.fake.pushMessage(rateLimit(STOPPING_REPORTS(nowSeconds() + HOUR).exhausted))
+  await letPass()
+
+  const { error } = await within(collect(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [...parked.history, answer('toolu_A', 'answer-A')],
+  }))))
+  assert.equal(error?.code, QUOTA_EXCEEDED_CODE, 'the watch looked past the heartbeat and kept the stop for the reader')
+  assert.equal(calls.length, 1)
+  await adapter.dispose()
+})
+
 /** What the SDK's iterator rejects with when its abort controller fires; the class is the SDK's `AbortError`, which the module mock hides. */
 class SdkAbortError extends Error {}
 

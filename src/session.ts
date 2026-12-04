@@ -161,13 +161,16 @@ export class BridgeSession {
     return !this.gone && this.awaitingResults
   }
 
-  watchParked(): void {
+  watchParked(isHeartbeat: (message: unknown) => boolean): void {
     if (this.iterator === undefined) return
     const watch = this.iterator.next()
     this.pull = watch
     this.watched = watch
     const exited = (): void => { if (this.watched === watch) this.gone = true }
-    watch.then(step => { if (step.done === true) exited() }, exited)
+    watch.then(step => {
+      if (step.done === true) exited()
+      else if (this.watched === watch && isHeartbeat(step.value)) this.watchParked(isHeartbeat)
+    }, exited)
   }
 
   kill(): void {

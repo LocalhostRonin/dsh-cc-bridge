@@ -108,6 +108,9 @@ const usageFrom = (raw: Record<string, unknown> | undefined): TokenUsage => {
   }
 }
 
+const isHeartbeat = (message: unknown): boolean =>
+  typeof message === 'object' && message !== null && (message as Record<string, unknown>)['type'] === 'tool_progress'
+
 const closedStream = (): LlmError => new LlmError('the CLI query was already closed', 'STREAM_CLOSED')
 
 const needsFreshQuery = (message: RequestMessage): boolean =>
@@ -407,7 +410,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
           session.expect(round.announced)
           round.clear()
           parked = true
-          session.watchParked()
+          session.watchParked(isHeartbeat)
           yield { type: 'usage', usage }
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
           return
