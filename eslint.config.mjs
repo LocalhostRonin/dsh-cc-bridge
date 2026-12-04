@@ -75,7 +75,7 @@ export default defineConfig(
     },
   },
   {
-    files: ['tests/**/*.mjs', 'lint/**/*.mjs'],
+    files: ['tests/**/*.mjs', 'lint/**/*.mjs', 'scripts/**/*.mjs'],
     extends: [js.configs.recommended],
     languageOptions: {
       globals: {

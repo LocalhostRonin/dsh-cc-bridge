@@ -79,13 +79,18 @@ The variables that would move the child onto a different account, `ANTHROPIC_API
 ## Development
 
 ```sh
-npm run check   # typecheck
-npm run lint    # type-aware lint
-npm test        # the gate suite
-npm run build   # emit lib/
+npm run check              # typecheck
+npm run lint               # type-aware lint
+npm test                   # the gate suite
+npm run build              # emit lib/
+npm run coverage           # the suite under coverage; fails below coverage-floor.json
+npm run coverage:raise     # raise coverage-floor.json to what the suite measures
+npm run coverage:ratchet -- <rev>   # fail if coverage-floor.json is lower than it was at <rev>
 ```
 
 The suite covers the orderings the two sides can arrive in, which is where every real defect here has been. The adapter tests replace the CLI but not its tool calls: a genuine MCP client drives the server the adapter builds, through the same handler and the same tool-use id pairing the CLI uses.
+
+Coverage of `src/` is held to a floor: `coverage-floor.json` records covered and total counts for lines, branches and functions, overall and per file. `npm run coverage` fails when any of them is below it, or when a source file that was measured is no longer loaded by a test. The floor only rises: `coverage:raise` keeps the higher of the old floor and the measurement, and `coverage:ratchet` fails a commit whose floor is lower than the one at the revision it is held against. `src/config.ts` is type-only, so it is listed as unmeasured; listing another file there is refused by the ratchet.
 
 `src/` has no comments beyond the exported config docs, because comments go stale: what one would say is pinned in a test whose name states it, and `npm run lint` fails any comment not listed in `lint/comment-allowlist.json`.
 

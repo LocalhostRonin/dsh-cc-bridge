@@ -61,7 +61,10 @@
     "check": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint . --max-warnings 0",
     "prepack": "npm run lint && npm run check && npm run test && npm run build",
-    "test": "node --test tests/session.test.mjs tests/models.test.mjs tests/billing.test.mjs tests/failure.test.mjs tests/tools.test.mjs tests/lint.test.mjs && node --experimental-test-module-mocks --test tests/adapter.test.mjs"
+    "test": "node --experimental-test-module-mocks --test tests/*.test.mjs",
+    "coverage": "node scripts/coverage.mjs",
+    "coverage:raise": "node scripts/coverage.mjs --raise",
+    "coverage:ratchet": "node scripts/coverage.mjs --ratchet"
   },
   "repository": {
     "type": "git",
