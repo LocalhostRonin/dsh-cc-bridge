@@ -203,6 +203,8 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
 
     const claim = this.sessions.claim(key)
     if (existing !== undefined) await this.sessions.drop(key, existing)
+    const closing = this.sessions.pendingClose(key)
+    if (closing !== undefined) await closing
     if (!this.sessions.redeem(key, claim)) throw closedStream()
     yield * this.consume(key, await this.begin(key, options, tools), options, store)
   }

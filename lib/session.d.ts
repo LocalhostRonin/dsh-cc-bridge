@@ -20,10 +20,12 @@ export declare class BridgeSession {
 export declare class SessionStore {
     private readonly sessions;
     private readonly newest;
+    private readonly closing;
     get(key: string): BridgeSession | undefined;
     claim(key: string): symbol;
     redeem(key: string, claim: symbol): boolean;
     open(key: string): BridgeSession;
+    pendingClose(key: string): Promise<void> | undefined;
     drop(key: string, session?: BridgeSession): Promise<void>;
     closeAll(): Promise<void>;
 }

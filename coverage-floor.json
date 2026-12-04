@@ -1,13 +1,13 @@
 {
   "overall": {
-    "lines": { "covered": 891, "total": 891 },
-    "branches": { "covered": 436, "total": 439 },
-    "functions": { "covered": 87, "total": 87 }
+    "lines": { "covered": 908, "total": 908 },
+    "branches": { "covered": 439, "total": 442 },
+    "functions": { "covered": 88, "total": 88 }
   },
   "files": {
     "src/adapter.ts": {
-      "lines": { "covered": 422, "total": 422 },
-      "branches": { "covered": 221, "total": 224 },
+      "lines": { "covered": 424, "total": 424 },
+      "branches": { "covered": 223, "total": 226 },
       "functions": { "covered": 34, "total": 34 }
     },
     "src/billing.ts": {
@@ -31,9 +31,9 @@
       "functions": { "covered": 6, "total": 6 }
     },
     "src/session.ts": {
-      "lines": { "covered": 148, "total": 148 },
-      "branches": { "covered": 49, "total": 49 },
-      "functions": { "covered": 22, "total": 22 }
+      "lines": { "covered": 163, "total": 163 },
+      "branches": { "covered": 50, "total": 50 },
+      "functions": { "covered": 23, "total": 23 }
     },
     "src/tools.ts": {
       "lines": { "covered": 62, "total": 62 },

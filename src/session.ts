@@ -110,6 +110,7 @@ export class BridgeSession {
 export class SessionStore {
   private readonly sessions = new Map<string, BridgeSession>()
   private readonly newest = new Map<string, symbol>()
+  private readonly closing = new Map<string, Promise<void>>()
 
   get(key: string): BridgeSession | undefined {
     return this.sessions.get(key)
@@ -133,12 +134,26 @@ export class SessionStore {
     return session
   }
 
+  pendingClose(key: string): Promise<void> | undefined {
+    return this.closing.get(key)
+  }
+
   async drop(key: string, session?: BridgeSession): Promise<void> {
     const held = this.sessions.get(key)
     const target = session ?? held
     if (target === undefined) return
-    if (held === target) this.sessions.delete(key)
-    await target.close()
+    if (held !== target) {
+      await target.close()
+      return
+    }
+    this.sessions.delete(key)
+    const ending = target.close()
+    this.closing.set(key, ending)
+    try {
+      await ending
+    } finally {
+      if (this.closing.get(key) === ending) this.closing.delete(key)
+    }
   }
 
   async closeAll(): Promise<void> {

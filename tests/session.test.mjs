@@ -227,6 +227,38 @@ test('a claim is good only while it is the newest for its key and until it is re
   assert.equal(store.redeem('T', store.claim('T')), true, 'the store takes claims again after closeAll')
 })
 
+test('a key reports the close in flight on it until the dropped session has ended, and a stale drop does not hold the key', async () => {
+  const store = new SessionStore()
+  assert.equal(store.pendingClose('S'), undefined, 'nothing is closing on a key nobody dropped')
+
+  const session = store.open('S')
+  let release
+  session.interrupt = () => new Promise(resolve => { release = resolve })
+
+  const dropping = store.drop('S')
+  const pending = store.pendingClose('S')
+  assert.notEqual(pending, undefined, 'the close is reported as soon as the drop starts')
+  let ended = false
+  const watching = pending.then(() => { ended = true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(store.get('S'), undefined, 'the key is empty at once')
+  assert.equal(ended, false, 'the dropped session is still being interrupted')
+
+  release()
+  await within(Promise.all([dropping, watching]))
+  assert.equal(store.pendingClose('S'), undefined, 'nothing is closing once the session has ended')
+
+  const stale = new BridgeSession()
+  let releaseStale
+  stale.interrupt = () => new Promise(resolve => { releaseStale = resolve })
+  const live = store.open('S')
+  const staleDrop = store.drop('S', stale)
+  assert.equal(store.pendingClose('S'), undefined, 'a stale session ending is not the key being closed')
+  assert.equal(store.get('S'), live, 'the live session keeps the key')
+  releaseStale()
+  await within(staleDrop)
+})
+
 test('closeAll answers every parked handler of a session, the dispatched call and the one the child has yet to ask for', async () => {
   const store = new SessionStore()
   const session = store.open('S')

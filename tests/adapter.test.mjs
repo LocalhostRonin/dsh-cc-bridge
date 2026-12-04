@@ -86,14 +86,17 @@ class FakeQuery {
   }
 }
 
-/** Every query the adapter started, in order, with the options it passed. */
+/**
+ * Every query the adapter started, in order, with the options it passed and how
+ * many earlier queries had not been aborted when it started.
+ */
 const calls = []
 
 mock.module('@anthropic-ai/claude-agent-sdk', {
   namedExports: {
     query: ({ prompt, options }) => {
       const fake = new FakeQuery()
-      const record = { prompt, options, fake, aborted: false }
+      const record = { prompt, options, fake, aborted: false, othersAlive: calls.filter(call => !call.aborted).length }
       options.abortController?.signal.addEventListener('abort', () => { record.aborted = true })
       calls.push(record)
       return fake
@@ -1981,7 +1984,8 @@ test('calls that overlap on one key: the last to arrive keeps the key, the older
   const adapter = new ClaudeBridgeAdapter({})
   const arrivals = await overlap(adapter)
 
-  await eventually(() => liveOverlap().length <= 1, 'the displaced queries were never stopped')
+  await eventually(() => calls.length === 2, 'the newest call never started its query')
+  assert.equal(calls[1].othersAlive, 0, 'the old child had ended when the newest call started')
   assert.deepEqual(liveOverlap(), ['third'], 'the newest call keeps its query')
   endAborted()
   assert.equal(await within(arrivals.first), 'stop', 'the call that was generating ends with the child')
@@ -2003,7 +2007,8 @@ test('calls that overlap on a key holding a parked round: its handler is answere
   const third = after('third')
 
   assert.equal(await outcomeOf(dispatched), ENDED, 'the call the parked child was blocked on is answered')
-  await eventually(() => liveOverlap().length <= 1, 'the displaced queries were never stopped')
+  await eventually(() => calls.length === 2, 'the newest call never started its query')
+  assert.equal(calls[1].othersAlive, 0, 'the old child had ended when the newest call started')
   assert.deepEqual(liveOverlap(), ['third'], 'the newest call keeps its query')
   endAborted()
   assert.equal(await within(second), 'STREAM_CLOSED')
@@ -2018,7 +2023,7 @@ test('calls that overlap on a key holding a parked round: its handler is answere
 test('dispose after calls overlapped on one key leaves no query running, and ends the call that kept the key', async () => {
   const adapter = new ClaudeBridgeAdapter({})
   const arrivals = await overlap(adapter)
-  await eventually(() => liveOverlap().length <= 1, 'the displaced queries were never stopped')
+  await eventually(() => calls.length === 2, 'the newest call never started its query')
 
   await within(adapter.dispose())
   await eventually(() => liveOverlap().length === 0, 'a query outlived dispose')
@@ -2040,6 +2045,82 @@ test('dispose while a call waits on the session it displaced starts no query for
   await eventually(() => liveOverlap().length === 0, 'a query outlived dispose')
   endAborted()
   assert.deepEqual(await within(Promise.all([first, second])), ['stop', 'STREAM_CLOSED'])
+})
+
+/** Make the child answer its interrupt only when the returned function is called. */
+const holdInterrupt = fake => {
+  let release
+  const answered = new Promise(resolve => { release = resolve })
+  fake.interrupt = async () => {
+    fake.interrupted = true
+    await answered
+  }
+  return release
+}
+
+test('a call that arrives while another waits for the old child to end starts no query until that child is aborted', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const tools = [TOOL('alpha')]
+  const first = endOf(adapter.stream(baseOptions({ tools, messages: [ask('first')] })))
+  await new Promise(resolve => setImmediate(resolve))
+  const release = holdInterrupt(calls[0].fake)
+
+  const second = endOf(adapter.stream(baseOptions({ tools, messages: [ask('second')] })))
+  await eventually(() => calls[0].fake.interrupted, 'the old child was never interrupted')
+  const third = endOf(adapter.stream(baseOptions({ tools, messages: [ask('third')] })))
+
+  await queriesStarted(2, 100)
+  assert.equal(calls.length, 1, 'a query started while the old child was still being interrupted')
+  assert.equal(calls[0].aborted, false)
+
+  release()
+  await eventually(() => calls.length === 2, 'the newest call never started its query')
+  assert.equal(calls[1].othersAlive, 0, 'the old child had ended when the new one started')
+  assert.deepEqual(liveOverlap(), ['third'])
+  endAborted()
+  assert.equal(await within(second), 'STREAM_CLOSED')
+  assert.equal(await within(first), 'stop')
+
+  calls[1].fake.pushText('answer')
+  calls[1].fake.end()
+  assert.equal(await within(third), 'stop')
+  assert.equal(adapter.sessions.newest.size, 0, 'no claim is left once the calls have settled')
+  await adapter.dispose()
+})
+
+test('a call that arrives while a cancelled parked round is still being interrupted waits for that child to end before it starts', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const controller = new AbortController()
+  const parked = await parkRound(adapter, ['toolu_A'], { signal: controller.signal })
+  const release = holdInterrupt(parked.round.fake)
+
+  controller.abort()
+  await eventually(() => parked.round.fake.interrupted, 'the cancelled round was never interrupted')
+  const next = endOf(adapter.stream(baseOptions({ tools: parked.tools, messages: [ask('next')] })))
+
+  await queriesStarted(2, 100)
+  assert.equal(calls.length, 1, 'a query started while the cancelled round was still being interrupted')
+
+  release()
+  await eventually(() => calls.length === 2, 'the call never started its query')
+  assert.equal(calls[1].othersAlive, 0, 'the cancelled child had ended when the new one started')
+  calls[1].fake.pushText('answer')
+  calls[1].fake.end()
+  assert.equal(await within(next), 'stop')
+  assert.equal(adapter.sessions.newest.size, 0)
+  await adapter.dispose()
+})
+
+test('a call on a key with no session claims it and spends the claim when its query starts', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const call = endOf(adapter.stream(baseOptions({ tools: [TOOL('alpha')], messages: [ask('first')] })))
+
+  await eventually(() => calls.length === 1, 'the call never started its query')
+  assert.equal(adapter.sessions.newest.size, 0, 'the claim was spent')
+  calls[0].fake.pushText('answer')
+  calls[0].fake.end()
+  assert.equal(await within(call), 'stop')
+  await adapter.dispose()
 })
 
 test('dispose ends a parked round once: the child is stopped, both handlers answered, the signal left clean', async () => {
