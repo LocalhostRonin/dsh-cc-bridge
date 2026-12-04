@@ -113,11 +113,16 @@ const isHeartbeat = (message: unknown): boolean =>
 
 const closedStream = (): LlmError => new LlmError('the CLI query was already closed', 'STREAM_CLOSED')
 
+const TOOL_USE_FIELD_CONSEQUENCE = {
+  id: 'its call cannot be paired with a result',
+  name: 'the host cannot tell which tool to run',
+}
+
 const toolUseField = (block: Record<string, unknown>, field: 'id' | 'name'): string => {
   const value = block[field]
   if (typeof value === 'string' && value !== '') return value
   throw new LlmError(
-    `Claude Code streamed a tool_use block without a usable ${field}, so its call cannot be paired with a result.`,
+    `Claude Code streamed a tool_use block without a usable ${field}, so ${TOOL_USE_FIELD_CONSEQUENCE[field]}.`,
     'INVALID_TOOL_USE',
   )
 }

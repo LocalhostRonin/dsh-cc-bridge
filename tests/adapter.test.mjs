@@ -3299,6 +3299,22 @@ for (const [name, block, field, afterGoodCall] of MALFORMED_TOOL_USES) {
   })
 }
 
+for (const [name, block] of [['no id', { name: GOOD_NAME }], ['no name', { id: 'toolu_B' }]]) {
+  test(`a tool_use block with ${name} on a turn that offered no tools still ends as an empty stop with the child closed`, async () => {
+    const adapter = new ClaudeBridgeAdapter({})
+    const ended = await runTurn(adapter, fake => {
+      fake.push({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', ...block } })
+      fake.push({ type: 'content_block_stop', index: 0 })
+      fake.push({ type: 'message_stop' })
+    })
+
+    assertFinished(ended)
+    assert.deepEqual(ended.chunks.filter(chunk => chunk.type === 'block-start'), [], 'the block was never read, so no call was announced')
+    assert.equal(ended.round.aborted, true, 'the child was closed')
+    await adapter.dispose()
+  })
+}
+
 test('a turn that reports no usage reports zero, and a usage report that states some counts keeps what it was not told', async () => {
   const usageOf = async say => (await runTurn(new ClaudeBridgeAdapter({}), say)).chunks.find(chunk => chunk.type === 'usage').usage
 
