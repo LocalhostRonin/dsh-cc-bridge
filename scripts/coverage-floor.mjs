@@ -3,7 +3,8 @@
  * comparing two floors. Pure functions; scripts/coverage.mjs does the running and the reading.
  *
  * A metric is a pair of counts, { covered, total }, compared as a fraction without division. A fraction of
- * zero over zero counts as complete, so a floor entry cannot be emptied to 0/0 to hide a drop.
+ * zero over zero counts as complete, so a floor entry cannot be emptied to 0/0 to hide a drop. Every floor
+ * is validated before it is compared, because a malformed entry compares as "not below" in both directions.
  */
 
 export const METRICS = ['lines', 'branches', 'functions']
@@ -21,6 +22,9 @@ const LCOV_FIELDS = {
   FNH: ['functions', 'covered'],
   FNF: ['functions', 'total'],
 }
+
+const COMMITTED_FLOOR = 'coverage-floor.json'
+const BASE_FLOOR = `base ${COMMITTED_FLOOR}`
 
 const complete = metric => (metric.total === 0 ? { covered: 1, total: 1 } : metric)
 
@@ -41,6 +45,34 @@ const sorted = names => [...names].sort()
 const byPath = entries => Object.fromEntries(sorted(Object.keys(entries)).map(path => [path, entries[path]]))
 
 const each = make => Object.fromEntries(METRICS.map(metric => [metric, make(metric)]))
+
+const isRecord = value => typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const hasExactly = (record, keys) => isRecord(record) && Object.keys(record).length === keys.length && keys.every(key => key in record)
+
+const isCount = value => Number.isSafeInteger(value) && value >= 0
+
+const describe = value => JSON.stringify(value) ?? 'nothing'
+
+const metricProblems = (label, where, metrics) => hasExactly(metrics, METRICS)
+  ? METRICS
+    .filter(metric => !(hasExactly(metrics[metric], ['covered', 'total'])
+      && isCount(metrics[metric].covered) && isCount(metrics[metric].total) && metrics[metric].covered <= metrics[metric].total))
+    .map(metric => `${label} ${where} ${metric}: expected { covered, total } as non-negative integers with covered <= total, got ${describe(metrics[metric])}`)
+  : [`${label} ${where}: expected exactly ${METRICS.join(', ')}, got ${describe(metrics)}`]
+
+const validateFloor = (floor, label) => {
+  if (!isRecord(floor)) return [`${label}: expected an object, got ${describe(floor)}`]
+  return [
+    ...metricProblems(label, 'overall', floor.overall),
+    ...isRecord(floor.files)
+      ? Object.entries(floor.files).flatMap(([path, metrics]) => metricProblems(label, path, metrics))
+      : [`${label} files: expected an object keyed by path, got ${describe(floor.files)}`],
+    ...Array.isArray(floor.unmeasured) && floor.unmeasured.every(path => typeof path === 'string')
+      ? []
+      : [`${label} unmeasured: expected an array of paths, got ${describe(floor.unmeasured)}`],
+  ]
+}
 
 export const parseLcov = text => {
   const files = {}
@@ -85,23 +117,29 @@ const regressions = (floor, measured) => [
   ...Object.keys(measured.files).filter(path => path in floor.files).flatMap(path => drops(path, measured.files[path], floor.files[path], 'is below the floor')),
 ]
 
-export const check = (floor, measured, sourceFiles) => [
-  ...regressions(floor, measured),
-  ...sourceFiles.flatMap(path => {
-    const listed = floor.unmeasured.includes(path)
-    if (!(path in measured.files)) {
-      return listed ? [] : [`${path} is loaded by no test and is not listed as unmeasured`]
-    }
-    return [
-      ...path in floor.files ? [] : [`${path} is measured but has no floor entry; run npm run coverage:raise`],
-      ...listed ? [`${path} is listed as unmeasured but is measured now; run npm run coverage:raise`] : [],
-    ]
-  }),
-  ...Object.keys(floor.files).filter(path => !sourceFiles.includes(path)).map(path => `${path} has a floor entry but is not a source file; run npm run coverage:raise`),
-  ...floor.unmeasured.filter(path => !sourceFiles.includes(path)).map(path => `${path} is listed as unmeasured but is not a source file; edit coverage-floor.json`),
-]
+export const check = (floor, measured, sourceFiles) => {
+  const invalid = validateFloor(floor, COMMITTED_FLOOR)
+  if (invalid.length > 0) return invalid
+  return [
+    ...regressions(floor, measured),
+    ...sourceFiles.flatMap(path => {
+      const listed = floor.unmeasured.includes(path)
+      if (!(path in measured.files)) {
+        return listed ? [] : [`${path} is loaded by no test and is not listed as unmeasured`]
+      }
+      return [
+        ...path in floor.files ? [] : [`${path} is measured but has no floor entry; run npm run coverage:raise`],
+        ...listed ? [`${path} is listed as unmeasured but is measured now; run npm run coverage:raise`] : [],
+      ]
+    }),
+    ...Object.keys(floor.files).filter(path => !sourceFiles.includes(path)).map(path => `${path} has a floor entry but is not a source file; run npm run coverage:raise`),
+    ...floor.unmeasured.filter(path => !sourceFiles.includes(path)).map(path => `${path} is listed as unmeasured but is not a source file; edit coverage-floor.json`),
+  ]
+}
 
 export const raise = (floor, measured, sourceFiles) => {
+  const invalid = validateFloor(floor, COMMITTED_FLOOR)
+  if (invalid.length > 0) return { failures: invalid }
   const failures = [
     ...regressions(floor, measured),
     ...sourceFiles
@@ -123,10 +161,14 @@ export const raise = (floor, measured, sourceFiles) => {
   }
 }
 
-export const ratchet = (base, next, sourceFiles) => [
-  ...drops('overall', next.overall, base.overall, 'dropped below the base floor'),
-  ...Object.keys(base.files).filter(path => sourceFiles.includes(path)).flatMap(path => path in next.files
-    ? drops(path, next.files[path], base.files[path], 'dropped below the base floor')
-    : [`${path} lost its floor entry`]),
-  ...next.unmeasured.filter(path => !base.unmeasured.includes(path)).map(path => `${path} became unmeasured`),
-]
+export const ratchet = (base, next, sourceFiles) => {
+  const invalid = [...validateFloor(base, BASE_FLOOR), ...validateFloor(next, COMMITTED_FLOOR)]
+  if (invalid.length > 0) return invalid
+  return [
+    ...drops('overall', next.overall, base.overall, 'dropped below the base floor'),
+    ...Object.keys(base.files).filter(path => sourceFiles.includes(path)).flatMap(path => path in next.files
+      ? drops(path, next.files[path], base.files[path], 'dropped below the base floor')
+      : [`${path} lost its floor entry`]),
+    ...next.unmeasured.filter(path => !base.unmeasured.includes(path)).map(path => `${path} became unmeasured`),
+  ]
+}

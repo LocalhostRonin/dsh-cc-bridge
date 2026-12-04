@@ -182,6 +182,84 @@ test('zero over zero counts as complete: emptying an entry is no drop for the ra
   assert.deepEqual(check(emptied, measuredAtFloor(), SOURCES), ['src/b.ts lines: 30/40 (75.00%) is below the floor 0/0 (100.00%)'])
 })
 
+const MALFORMED_COUNTS = {
+  'an empty entry': {},
+  'null counts': { covered: null, total: null },
+  'a missing count': { covered: 90 },
+  'sign-flipped counts': { covered: -90, total: -100 },
+  'a negative count': { covered: 0, total: -1 },
+  'covered above total': { covered: 101, total: 100 },
+  'a fraction': { covered: 90.5, total: 100 },
+  'string counts': { covered: '90', total: '100' },
+  'counts past the safe integers': { covered: 1e308, total: 1e308 },
+  'an extra key': { covered: 90, total: 100, spare: 1 },
+  'a bare number': 90,
+}
+
+const COMMITTED = 'coverage-floor.json'
+
+test('a floor entry that is not non-negative integer counts with covered <= total is refused by check, raise and ratchet', () => {
+  for (const [name, entry] of Object.entries(MALFORMED_COUNTS)) {
+    const overall = floor()
+    overall.overall.lines = entry
+    const perFile = floor()
+    perFile.files['src/b.ts'].functions = entry
+    const want = (where, label = COMMITTED) => new RegExp(`^${label.replaceAll('.', '\\.')} ${where}: expected \\{ covered, total \\} as non-negative integers with covered <= total, got `)
+
+    for (const [bad, where] of [[overall, 'overall lines'], [perFile, 'src/b\\.ts functions']]) {
+      const failures = check(bad, measuredAtFloor(), SOURCES)
+      assert.equal(failures.length, 1, `check, ${name}: ${failures}`)
+      assert.match(failures[0], want(where), `check, ${name}`)
+      const raised = raise(bad, measuredAtFloor(), SOURCES)
+      assert.equal(raised.floor, undefined, `raise, ${name}`)
+      assert.equal(raised.failures.length, 1, `raise, ${name}: ${raised.failures}`)
+      assert.match(raised.failures[0], want(where), `raise, ${name}`)
+      const asNext = ratchet(floor(), bad, SOURCES)
+      assert.equal(asNext.length, 1, `ratchet next, ${name}: ${asNext}`)
+      assert.match(asNext[0], want(where), `ratchet next, ${name}`)
+      const asBase = ratchet(bad, floor(), SOURCES)
+      assert.equal(asBase.length, 1, `ratchet base, ${name}: ${asBase}`)
+      assert.match(asBase[0], want(where, `base ${COMMITTED}`), `ratchet base, ${name}`)
+    }
+  }
+})
+
+test('a floor with every entry emptied cannot hold a drop, so a measurement below the old floor is no longer excused', () => {
+  const emptied = floor()
+  for (const metric of ['lines', 'branches', 'functions']) {
+    emptied.overall[metric] = {}
+    emptied.files['src/b.ts'][metric] = {}
+  }
+  const dropped = measuredAtFloor()
+  dropped.files['src/b.ts'].lines = { covered: 20, total: 40 }
+  dropped.overall.lines = { covered: 80, total: 100 }
+  const failures = check(emptied, dropped, SOURCES)
+  assert.equal(failures.length, 6)
+  assert.ok(failures.every(failure => /^coverage-floor\.json (overall|src\/b\.ts) (lines|branches|functions): expected /.test(failure)), failures.join('\n'))
+  assert.equal(ratchet(floor(), emptied, SOURCES).length, 6)
+})
+
+test('a floor missing a metric, an entry, or its lists, or with an unknown metric, is refused and named', () => {
+  const noMetric = floor()
+  delete noMetric.files['src/a.ts'].branches
+  assert.deepEqual(check(noMetric, measuredAtFloor(), SOURCES), [
+    'coverage-floor.json src/a.ts: expected exactly lines, branches, functions, got {"lines":{"covered":60,"total":60},"functions":{"covered":6,"total":6}}',
+  ])
+  const extraMetric = floor()
+  extraMetric.overall.statements = { covered: 1, total: 1 }
+  assert.match(check(extraMetric, measuredAtFloor(), SOURCES)[0], /^coverage-floor\.json overall: expected exactly lines, branches, functions, got /)
+  const noOverall = floor()
+  delete noOverall.overall
+  assert.deepEqual(check(noOverall, measuredAtFloor(), SOURCES), ['coverage-floor.json overall: expected exactly lines, branches, functions, got nothing'])
+  const noFiles = floor()
+  noFiles.files = null
+  assert.deepEqual(check(noFiles, measuredAtFloor(), SOURCES), ['coverage-floor.json files: expected an object keyed by path, got null'])
+  const badList = floor()
+  badList.unmeasured = ['src/c.ts', 3]
+  assert.deepEqual(check(badList, measuredAtFloor(), SOURCES), ['coverage-floor.json unmeasured: expected an array of paths, got ["src/c.ts",3]'])
+  assert.deepEqual(ratchet(null, floor(), SOURCES), ['base coverage-floor.json: expected an object, got null'])
+})
+
 test('a lost floor entry fails the ratchet only while the file still exists', () => {
   const lost = floor()
   delete lost.files['src/b.ts']
@@ -237,6 +315,13 @@ test('the ratchet command refuses a lowered floor and accepts the committed one'
     const refused = ratchetAt('HEAD')
     assert.equal(refused.status, 1)
     assert.match(refused.stderr, /src\/a\.ts branches: 29\/30 \(96\.67%\) dropped below the base floor 30\/30 \(100\.00%\)/)
+
+    const emptiedText = formatFloor(lowered).replace(/"lines": \{ "covered": 60, "total": 60 \}/g, '"lines": {}')
+    assert.match(emptiedText, /"lines": \{\}/)
+    writeFileSync(join(dir, 'coverage-floor.json'), emptiedText)
+    const malformed = ratchetAt('HEAD')
+    assert.equal(malformed.status, 1)
+    assert.match(malformed.stderr, /coverage: coverage-floor\.json overall lines: expected \{ covered, total \} as non-negative integers with covered <= total, got \{\}/)
 
     const unknown = ratchetAt('no-such-rev')
     assert.equal(unknown.status, 1)
