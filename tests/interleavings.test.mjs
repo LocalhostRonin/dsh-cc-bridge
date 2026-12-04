@@ -872,7 +872,6 @@ class World {
     }
   }
 
-  /** A call its signal aborted while it waited on its child ends with that signal's reason, or STREAM_CLOSED if it was cut off first. */
   /** A call that found its parked child ended starts a query of its own or fails; it never finishes a turn the child did not speak. */
   checkNoStopOnEndedChild() {
     for (const call of this.calls) {
@@ -883,6 +882,7 @@ class World {
     }
   }
 
+  /** A call its signal aborted while it waited on its child ends with that signal's reason, or STREAM_CLOSED if it was cut off first. */
   checkAbortedWhileWaiting() {
     for (const call of this.calls) {
       if (!call.abortedWhileWaiting || call.abandoned || !call.settled) continue
