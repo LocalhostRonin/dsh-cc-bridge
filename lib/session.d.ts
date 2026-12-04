@@ -26,6 +26,7 @@ export declare class Round {
 }
 export declare class BridgeSession {
     private state;
+    private killed;
     private reading;
     private pull;
     private readonly waiting;
@@ -45,6 +46,8 @@ export declare class BridgeSession {
     read(reading: Reading): Promise<IteratorResult<unknown> | undefined>;
     accept(reading: Reading): boolean;
     get awaitingResults(): boolean;
+    get resumable(): boolean;
+    kill(): void;
     watchCancel(signal: AbortSignal | undefined, onCancel: () => void): void;
     unwatchCancel(): void;
     close(): Promise<void>;

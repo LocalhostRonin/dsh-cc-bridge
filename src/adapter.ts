@@ -191,7 +191,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     }
 
     const existing = this.sessions.get(key)
-    if (existing !== undefined && existing.awaitingResults) {
+    if (existing !== undefined && existing.resumable) {
       const results = resultsFor(options.messages, existing.expected)
       if (results.size > 0) {
         existing.unwatchCancel()
@@ -270,7 +270,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     const { round } = session
     let parked = false
     const onAbort = (): void => {
-      if (session.holds(reading)) session.abort?.()
+      if (session.holds(reading)) session.kill()
     }
     options.signal?.addEventListener('abort', onAbort, { once: true })
 
@@ -279,7 +279,12 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
       else round.restart()
       while (true) {
         options.signal?.throwIfAborted()
-        const step = await session.read(reading)
+        let step: IteratorResult<unknown> | undefined
+        try {
+          step = await session.read(reading)
+        } catch (error) {
+          throw session.holds(reading) ? error : closedStream()
+        }
         if (step === undefined || !session.accept(reading)) throw closedStream()
         if (step.done === true) break
         const message = step.value as Record<string, unknown>

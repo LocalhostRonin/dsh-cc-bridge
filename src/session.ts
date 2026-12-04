@@ -85,6 +85,7 @@ export class Round {
 
 export class BridgeSession {
   private state: State = { kind: 'open' }
+  private killed = false
   private reading: Reading | undefined
   private pull: Promise<IteratorResult<unknown>> | undefined
   private readonly waiting = new Map<string, Waiter>()
@@ -152,6 +153,15 @@ export class BridgeSession {
 
   get awaitingResults(): boolean {
     return this.expected.size > 0 || this.waiting.size > 0 || this.outstanding.size > 0
+  }
+
+  get resumable(): boolean {
+    return !this.killed && this.awaitingResults
+  }
+
+  kill(): void {
+    this.killed = true
+    this.abort?.()
   }
 
   watchCancel(signal: AbortSignal | undefined, onCancel: () => void): void {

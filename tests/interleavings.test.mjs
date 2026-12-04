@@ -46,12 +46,12 @@
  * the flows the invariants guard: a property that never meets a parked round or
  * a held close proves nothing. The takeover move lands a resume on a child an
  * earlier call still reads at a place the step names (see TAKEOVER_PLACES), and
- * the guard counts the runs that reached each place.
- *
- * Known gap: the takeover move skips a child that crashed. A call that read the
- * crash before a resume took the child ends with the crash, and
- * checkSupersededResumes accepts only STREAM_CLOSED or a reported round. Two
- * plain resumes after a crash reach that, too rarely for a run to meet it.
+ * the guard counts the runs that reached each place. One place is the instant
+ * the child crashes: the call that reads it ends STREAM_CLOSED when a newer
+ * resume took the child, and the newest call reports the crash. The retake move
+ * resumes in the tick after the signal of the call reading a parked child fired:
+ * the abort has killed the child, the call has not yet dropped it, and the resume
+ * starts a fresh query instead of ending a stop with no query started.
  */
 
 import { test, mock } from 'node:test'
@@ -186,6 +186,7 @@ class World {
     this.newest = new Map()
     this.disposals = []
     this.abortedParked = false
+    this.resumedAfterAbort = false
     this.found = undefined
     this.serial = 0
   }
@@ -292,7 +293,7 @@ class World {
   takeable() {
     return KEYS.flatMap(key => {
       const query = this.queries.find(entry => entry.stored && this.keyOf(entry) === key && this.isLive(entry))
-      if (query === undefined || query.child.finished || query.child.failure !== undefined || query.child.queue.length > 0) return []
+      if (query === undefined || query.child.finished || query.child.queue.length > 0) return []
       const history = this.historyOf(key)
       const tail = history.slice(history.findLastIndex(message => message.role === 'assistant') + 1)
       if (tail.some(message => message.role !== 'tool' && message.role !== 'developer')) return []
@@ -353,6 +354,10 @@ class World {
       takeover: takeable.length === 0 ? undefined : (() => {
         const taking = takeable[step.which % takeable.length]
         return [`takeover on ${taking.key}, ${TAKEOVER_PLACES[step.stop % TAKEOVER_PLACES.length]}`, () => this.takeOver(taking, step, count)]
+      })(),
+      retake: takeable.length === 0 ? undefined : (() => {
+        const retaking = takeable[step.which % takeable.length]
+        return [`retake on ${retaking.key}`, () => this.retake(retaking, step)]
       })(),
       text: quiet === undefined ? undefined : [`child text -> query#${quiet.number}`, () => this.text(quiet)],
       exit: heard === undefined ? undefined : [`child exits -> query#${heard.number}`, () => heard.child.end()],
@@ -482,6 +487,7 @@ class World {
     if (this.reads(reading)) {
       reading.supersededBy = call
       reading.supersededAt = query.handed.block ? 'mid-round' : query.handed.start ? 'after-start' : 'between rounds'
+      reading.supersededOnCrash = query.child.failure !== undefined
       reading.endedBeforeTakeover = new Set(query.rounds.filter(round => round.handedOut).flatMap(round => round.ids))
     }
     this.log(`${call.tag} resumes query#${query.number}${reading.supersededBy === call ? `, superseding ${reading.tag}, which still reads it` : ''}`)
@@ -603,12 +609,40 @@ class World {
       this.call(spec(unaborted(0)))
       ;[, open] = ids
     }
-    this.speak(query, count, [0, 1, 2, Infinity][place])
-    await settle()
-    if (place === TAKEOVER_PLACES.length - 1) this.advance(query, count)
+    if (place === CRASH_PLACE) {
+      query.child.crash(CRASH)
+      await turns(step.which % 2)
+    } else {
+      if (query.child.failure === undefined) this.speak(query, count, [0, 1, 2, Infinity][place])
+      await settle()
+      if (place === STOP_PLACE && query.child.failure === undefined) this.advance(query, count)
+    }
     this.answer(key, step.failed, open)
     this.call(spec(unaborted(1), stopAfterOf(step)))
     await settle()
+  }
+
+  /**
+   * The host's Stop reaches the call reading a parked child, and its next request, which answers a call of that
+   * round, follows in the same tick. The abort has killed the child; the call that read it has not yet learned so
+   * and still holds the session. A parked round with no call reading it first gets one: the host answers one call
+   * of the round and calls again.
+   */
+  retake({ key, query, ids }, step) {
+    const unaborted = offset => this.signals.map((_, index) => (step.signal + offset + index) % SIGNAL_COUNT)
+      .find(index => !this.signals[index].signal.aborted) ?? step.signal
+    const spec = signal => ({ key, mode: 'tools', model: MODEL_NAMES[step.model], signal, stopAfter: stopAfterOf(step) })
+    let [open] = ids
+    if (!this.reads(query.holder)) {
+      this.answer(key, step.failed, open)
+      this.call(spec(unaborted(0)))
+      ;[, open] = ids
+    }
+    this.abort(query.holder.spec.signal)
+    this.answer(key, step.failed, open)
+    const signal = unaborted(1)
+    this.resumedAfterAbort ||= !this.signals[signal].signal.aborted
+    this.call(spec(signal))
   }
 
   limit(query) {
@@ -952,6 +986,8 @@ class World {
       'a takeover after message_start, before the first tool block': takenOver.some(call => call.supersededAt === 'after-start'),
       'a takeover after the child handed over message_stop, before the earlier call accepted it': takenOver.some(call => (
         finishedWith(call.supersededBy, 'tool-calls') && call.supersededBy.toolCalls.some(id => call.endedBeforeTakeover.has(id)))),
+      'a takeover of a child that had crashed, while an earlier call still read it': takenOver.some(call => call.supersededOnCrash),
+      'a resume in the tick after the signal of the call reading the parked child fired': this.resumedAfterAbort,
     }
   }
 
@@ -968,7 +1004,7 @@ class World {
 const PAUSES = fc.constantFrom('settle', 0, 1, 2, 4)
 
 const MOVE_WEIGHTS = {
-  call: 18, resume: 14, toolUse: 18, advance: 5, takeover: 44, dispatch: 11, answer: 10, text: 4, say: 14, toolless: 3, detached: 3,
+  call: 30, resume: 14, toolUse: 18, advance: 5, takeover: 60, retake: 12, dispatch: 11, answer: 10, text: 4, say: 14, toolless: 3, detached: 3,
   exit: 3, hang: 4, release: 5, abort: 6, limit: 2, develop: 1, dispose: 1, crash: 1, failure: 1,
 }
 
@@ -990,7 +1026,9 @@ const SCENARIO = fc.record({
 })
 
 /** Where in the child's round a takeover lands the newest resume; the step's `stop` picks one. */
-const TAKEOVER_PLACES = ['before the child said anything', 'after message_start', 'between tool blocks', 'as the child says message_stop']
+const TAKEOVER_PLACES = ['before the child said anything', 'after message_start', 'between tool blocks', 'as the child says message_stop', 'as the child crashes']
+const STOP_PLACE = 3
+const CRASH_PLACE = 4
 
 test('no interleaving of child events, harness calls and teardown breaks the bridge', { timeout: Math.max(120_000, RUNS * 10) }, async () => {
   const reachedRuns = {}

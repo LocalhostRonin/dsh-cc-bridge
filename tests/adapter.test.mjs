@@ -34,13 +34,14 @@ class FakeQuery {
     this.queue = []
     this.pending = []
     this.done = false
+    this.failure = undefined
     this.interrupted = false
   }
 
   /** One SDK message of any type, as the CLI streams it. */
   pushMessage(message) {
     const waiter = this.pending.shift()
-    if (waiter) waiter({ value: message, done: false })
+    if (waiter) waiter.resolve({ value: message, done: false })
     else this.queue.push(message)
   }
 
@@ -74,7 +75,13 @@ class FakeQuery {
 
   end() {
     this.done = true
-    for (const waiter of this.pending.splice(0)) waiter({ value: undefined, done: true })
+    for (const waiter of this.pending.splice(0)) waiter.resolve({ value: undefined, done: true })
+  }
+
+  /** The child dies: the read in flight and every read after it rejects with `error`. */
+  crash(error) {
+    this.failure = error
+    for (const waiter of this.pending.splice(0)) waiter.reject(error)
   }
 
   async interrupt() { this.interrupted = true }
@@ -83,8 +90,9 @@ class FakeQuery {
     return {
       next: () => {
         if (this.queue.length > 0) return Promise.resolve({ value: this.queue.shift(), done: false })
+        if (this.failure !== undefined) return Promise.reject(this.failure)
         if (this.done) return Promise.resolve({ value: undefined, done: true })
-        return new Promise(resolve => { this.pending.push(resolve) })
+        return new Promise((resolve, reject) => { this.pending.push({ resolve, reject }) })
       },
       return: () => Promise.resolve({ value: undefined, done: true }),
     }
@@ -2586,6 +2594,75 @@ test('a message the child sends as a resume supersedes the call waiting for it r
     seen.some(({ superseded, newest }) => superseded === 0 && newest.join() === 'M,N'),
     `no delay hit the window where the earlier call is superseded after its read resolved: ${JSON.stringify(seen)}`,
   )
+})
+
+test('a resume that arrives in the tick after the signal of the resume reading the child fired starts a fresh query', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
+  const resume = (signal, ...results) => collect(adapter.stream(baseOptions({
+    tools: parked.tools, signal, messages: [...parked.history, ...results],
+  })))
+  const earlier = new AbortController()
+  const first = resume(earlier.signal, answer('toolu_A', 'answer-A'))
+
+  // The abort kills the child at once; the call reading it learns that a few turns later, and drops the session then.
+  earlier.abort()
+  parked.round.fake.end()
+  const second = resume(new AbortController().signal, answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B'))
+
+  await queriesStarted(2)
+  assert.equal(calls.length, 2, 'the resume took the child the abort had killed')
+  assert.equal(parked.round.aborted, true)
+  assert.match(calls[1].prompt, /<tool_result id="toolu_B" status="ok">\nanswer-B\n<\/tool_result>/)
+  calls[1].fake.pushText('fresh')
+  calls[1].fake.end()
+  const { chunks, error } = await within(second)
+  assert.equal(error, undefined)
+  assert.deepEqual(textOf(chunks), ['fresh'])
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+  const ended = (await within(first)).error
+  assert.ok(ended === earlier.signal.reason || ended?.code === 'STREAM_CLOSED', 'the call whose signal fired ends with the reason or STREAM_CLOSED, never a stop')
+  await adapter.dispose()
+})
+
+test('a resume that takes the child after an earlier call read its crash ends that call STREAM_CLOSED, at every timing', async () => {
+  const turns = async count => { for (let turn = 0; turn < count; turn += 1) await Promise.resolve() }
+  const crash = new Error('the child crashed')
+  const seen = []
+  // The earlier call's read rejects a turn after it starts. Until the call checks that it still reads the child, the
+  // takeover can land at any turn after that, and the crash is the newest call's to report. Later, the earlier call
+  // has dropped the session and the next resume starts a query of its own.
+  for (let delay = 0; delay <= 8; delay += 1) {
+    const adapter = new ClaudeBridgeAdapter({})
+    const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
+    parked.round.fake.crash(crash)
+    const startedBefore = calls.length
+    const resume = (...results) => adapter.stream(baseOptions({
+      tools: parked.tools, messages: [...parked.history, ...results],
+    }))
+    const earlier = collect(resume(answer('toolu_A', 'answer-A')))
+    await turns(delay)
+    const newest = collect(resume(answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')))
+    await queriesStarted(startedBefore + 1, 20)
+    const resumed = calls.length === startedBefore
+    if (!resumed) {
+      calls.at(-1).fake.pushText('fresh')
+      calls.at(-1).fake.end()
+    }
+
+    const superseded = await within(earlier)
+    const reached = await within(newest)
+    seen.push({ delay, resumed })
+    if (resumed) {
+      assert.equal(superseded.error?.code, 'STREAM_CLOSED', `delay ${delay}`)
+      assert.equal(reached.error, crash, `delay ${delay}: the newest call reports the crash`)
+    } else {
+      assert.equal(superseded.error, crash, `delay ${delay}`)
+      assert.equal(reached.error, undefined, `delay ${delay}`)
+    }
+    await adapter.dispose()
+  }
+  assert.ok(seen.some(({ resumed }) => resumed), `no delay took the child from the earlier call: ${JSON.stringify(seen)}`)
 })
 
 /** Make the child answer its interrupt only when the returned function is called. */

@@ -64,6 +64,34 @@ test('awaitingResults is true from the announcement alone', () => {
   assert.equal(session.outstanding.size, 0)
 })
 
+test('kill() aborts the child at once and a killed session is no longer resumable', () => {
+  const session = new BridgeSession()
+  let aborts = 0
+  session.abort = () => { aborts += 1 }
+  session.expect(['toolu_1'])
+  assert.equal(session.resumable, true, 'a live child with its round open takes the results')
+
+  session.kill()
+  assert.equal(aborts, 1)
+  assert.equal(session.awaitingResults, true, 'the round is still open: only the child is gone')
+  assert.equal(session.resumable, false, 'results for a dead child start a fresh query')
+})
+
+test('a session with no round open is not resumable', () => {
+  const session = new BridgeSession()
+  assert.equal(session.resumable, false)
+  session.expect(['toolu_1'])
+  session.deliver('toolu_1', RESULT('one'))
+  assert.equal(session.resumable, false, 'every announced call answered')
+})
+
+test('kill() on a session whose child has no abort route only marks it', () => {
+  const session = new BridgeSession()
+  session.expect(['toolu_1'])
+  session.kill()
+  assert.equal(session.resumable, false)
+})
+
 test('a round stays open until every announced call is answered', async () => {
   const session = new BridgeSession()
   session.expect(['toolu_1', 'toolu_2'])
