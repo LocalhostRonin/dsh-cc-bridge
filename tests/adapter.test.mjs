@@ -10,7 +10,7 @@
  * Run with: node --experimental-test-module-mocks --test tests/adapter.test.mjs
  */
 
-import { test, mock } from 'node:test'
+import { test as nodeTest, beforeEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { getEventListeners } from 'node:events'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -18,6 +18,15 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import {
   QUOTA_EXCEEDED_CODE, ToolCallId, createAssistantMessage, createToolResultMessage, resolveRetryPolicy,
 } from '@deepseek-ai/dsh-llm'
+
+/**
+ * Every test runs under a bound. node:test has none by default, and most awaits
+ * here sit on a fake the bridge is meant to drain, so a bridge that strands one
+ * would stall the whole run instead of failing a test. Each test takes
+ * milliseconds against a correct bridge.
+ */
+const TEST_TIMEOUT_MS = 3000
+const test = (name, body) => nodeTest(name, { timeout: TEST_TIMEOUT_MS }, body)
 
 /** One fake CLI query: a stream the test pushes events into, plus its teardown. */
 class FakeQuery {
@@ -213,7 +222,7 @@ const parkRound = async (adapter, ids, extra = {}) => {
   const first = drain(adapter.stream(baseOptions({ tools, ...extra })))
   const round = calls.at(-1)
   round.fake.pushToolCalls(ids.map(id => ({ id, name: 'alpha' })))
-  await first
+  await within(first)
   return {
     tools,
     round,
@@ -222,15 +231,20 @@ const parkRound = async (adapter, ids, extra = {}) => {
   }
 }
 
-/** Answer the query the adapter started last, and let its stream finish. */
+/**
+ * Answer the query the adapter started last, and let its stream finish. The
+ * parked round's query is already in `calls`, so a fresh one makes two: without
+ * the check a slow start would feed the old child and strand `next` on the new.
+ */
 const finishFresh = async next => {
+  assert.ok(calls.length >= 2, 'the fresh query was never started')
   const fresh = calls.at(-1)
   fresh.fake.pushText('fresh')
   fresh.fake.end()
-  await next
+  await within(next)
 }
 
-test.beforeEach(() => { calls.length = 0 })
+beforeEach(() => { calls.length = 0 })
 
 test('both results of a parallel tool round are delivered, including the undispatched one', async () => {
   const adapter = new ClaudeBridgeAdapter({})
