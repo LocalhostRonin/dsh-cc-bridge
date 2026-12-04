@@ -19,16 +19,17 @@
  * Calls on one key may overlap: the newest wins. A call a newer one superseded
  * while it waited starts no query and ends STREAM_CLOSED. A resume that takes a
  * child an earlier call still reads supersedes that call too: it ends
- * STREAM_CLOSED, and its signal no longer ends the child. The one round end it
- * may still report is a tool round whose last message the child had already
- * handed over when the resume landed, and the resume reads on after it. If the
- * call had not yet accepted that message, the shipped adapter turns it away and
- * no call reports the round (see checkSupersededResumes). A call still reading
- * a stored query when it is interrupted before its child ended (a newer call, a
- * dispose) is cut off: it never finishes with a stop, which would read as a
- * finished turn. So is a call whose signal aborts while it waits on its child:
- * it ends with the signal's reason (or STREAM_CLOSED when a newer call or a
- * dispose took it first), never a stop.
+ * STREAM_CLOSED, and its signal no longer ends the child. A tool round whose
+ * last message the child has handed over reaches the host through exactly one
+ * call, whichever calls had read it when a resume took the child (see
+ * checkNoRoundLost). The earlier call reports it when it had accepted that last
+ * message, and the resume then reads on after it. Otherwise the resume reports
+ * the whole round, the blocks the earlier call had read included. A call still
+ * reading a stored query when it is interrupted before its child ended (a newer
+ * call, a dispose) is cut off: it never finishes with a stop, which would read
+ * as a finished turn. So is a call whose signal aborts while it waits on its
+ * child: it ends with the signal's reason (or STREAM_CLOSED when a newer call or
+ * a dispose took it first), never a stop.
  *
  *   npm test                                       FC_RUNS_DEFAULT runs on FC_SEED_DEFAULT
  *   FC_RUNS=60000 node --experimental-test-module-mocks --test tests/interleavings.test.mjs
@@ -37,7 +38,8 @@
  * A failure is reported shrunk, with the moves its steps resolved to (a skipped
  * step leaves no line). The test also fails when the generator stops reaching
  * the flows the invariants guard: a property that never meets a parked round or
- * a held close proves nothing.
+ * a held close proves nothing. A flow the generator reaches too rarely for that
+ * guard is run as a fixed scenario first (TAKEOVER_MID_ROUND).
  */
 
 import { test, mock } from 'node:test'
@@ -564,11 +566,9 @@ class World {
    * reading, and never a stop that reads as a finished turn. A superseded call reports a round end only when
    * the child had already handed the adapter that round's last message at the takeover: it finishes tool-calls,
    * and every tool call it reported belongs to such a round. A call that had not been handed its round end never
-   * reports one. Nothing here requires any call to report a round. The World sees the child hand the message
-   * over, not which call accepted it, so a takeover between hand-out and accept passes either way: the earlier
-   * call reports the round, or it is turned away. The shipped adapter turns it away at accept, and the resume
-   * reads that last message without having seen the round's blocks, so it finishes no round either: no call
-   * ends the round with tool-calls. The adapter test of a takeover in that gap pins only the turn-away.
+   * reports one. The World sees the child hand the message over, not which call accepted it, so for a takeover
+   * between hand-out and accept either the earlier call reports the round, having accepted it first, or it is
+   * turned away and the resume reports it. That exactly one of them does is checkNoRoundLost's to say.
    */
   checkSupersededResumes() {
     for (const call of this.calls) {
@@ -581,6 +581,51 @@ class World {
       const reported = finishedWith(call, 'tool-calls') && call.toolCalls.length > 0
         && call.toolCalls.every(id => call.endedBeforeTakeover.has(id))
       if (!closed && !reported) throw this.violation(`${call.tag} ${this.outcomeOf(call)} after ${newer.tag} resumed ${where} and superseded it, not ${STREAM_CLOSED}`)
+    }
+  }
+
+  /**
+   * A round end the child handed the adapter reaches the host through exactly one call: the call that read it, or
+   * the resume that took the child before that call accepted it. Rounds on a query that has since been told to end
+   * are left out, and so are those on a query a call read that the host walked away from: the host cannot be told
+   * what it stopped listening to. A round no call reports leaves the CLI waiting on a tool result for good; one
+   * two calls report reaches the host twice.
+   */
+  checkNoRoundLost() {
+    for (const query of this.queries) {
+      if (!query.stored || !this.isLive(query)) continue
+      const readers = this.calls.filter(call => call.tag === query.tag || call.resumed === query)
+      if (readers.some(call => call.abandoned)) continue
+      for (const round of query.rounds) {
+        if (!round.handedOut) continue
+        const reporting = readers.filter(call => finishedWith(call, 'tool-calls') && round.ids.every(id => call.toolCalls.includes(id)))
+        if (reporting.length === 1) continue
+        const through = reporting.length === 0 ? 'no call' : reporting.map(call => call.tag).join(' and ')
+        throw this.violation(`round ${round.ids.join(', ')} of query#${query.number} was handed to the adapter and reached the host through ${through}`)
+      }
+    }
+  }
+
+  /**
+   * What a call reports is a sequence of whole blocks, however many calls read the child before it: the host
+   * assembles a tool call from the start, the argument deltas and the end of one block, so a call that picks a
+   * round up midway has to report the blocks the call before it had read as well.
+   */
+  checkBlocksFormed() {
+    for (const call of this.calls) {
+      let open
+      for (const chunk of call.chunks) {
+        const bad = what => this.violation(`${call.tag} reported ${chunk.type} for block ${chunk.index} ${what}`)
+        if (chunk.type === 'block-start') {
+          if (open !== undefined) throw bad(`while block ${open} was still open`)
+          open = chunk.index
+        } else if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta' || chunk.type === 'tool-call-delta' || chunk.type === 'block-end') {
+          if (open !== chunk.index) throw bad(open === undefined ? 'with no block open' : `while block ${open} was open`)
+          if (chunk.type === 'block-end') open = undefined
+        } else if (open !== undefined && (chunk.type === 'usage' || chunk.type === 'finish')) {
+          throw bad(`while block ${open} was still open`)
+        }
+      }
     }
   }
 
@@ -610,6 +655,8 @@ class World {
     this.checkHold()
     this.check()
     this.checkSupersededResumes()
+    this.checkNoRoundLost()
+    this.checkBlocksFormed()
     this.checkCutOff()
     for (const query of this.reaping.splice(0)) {
       if (this.isLive(query)) throw this.violation(`query#${query.number} is still running after the signal of ${query.holder.tag} was aborted`)
@@ -806,6 +853,28 @@ const SCENARIO = fc.record({
   steps: fc.array(STEP, { minLength: 1, maxLength: 40, size: 'max' }),
 })
 
+const pinned = (kind, pause, which = 0) => ({ kind, key: 1, signal: 0, model: 0, which, stop: 0, failed: false, pause })
+
+/**
+ * A resume that takes the child between the blocks of a round and its last message. Random steps land there
+ * about once in a thousand runs, too rarely for a reach guard, so the shrunk scenario that found it runs first:
+ * the second round's blocks go to one call and its message_stop to the next, and a round that reaches no call
+ * leaves the CLI waiting on a tool result for good.
+ */
+const TAKEOVER_MID_ROUND = {
+  hold: 'opus',
+  ending: 'abort',
+  steps: [
+    pinned('call', 'settle'),
+    pinned('toolUse', 'settle', 1),
+    pinned('answer', 'settle'),
+    pinned('call', 'settle'),
+    pinned('toolUse', 0),
+    pinned('answer', 4),
+    pinned('call', 'settle'),
+  ],
+}
+
 test('no interleaving of child events, harness calls and teardown breaks the bridge', { timeout: Math.max(120_000, RUNS * 10) }, async () => {
   const reachedRuns = {}
   await fc.assert(fc.asyncProperty(SCENARIO, async scenario => {
@@ -826,7 +895,7 @@ test('no interleaving of child events, harness calls and teardown breaks the bri
     } finally {
       await world.cleanup()
     }
-  }), { seed: SEED, numRuns: RUNS })
+  }), { seed: SEED, numRuns: RUNS, examples: [[TAKEOVER_MID_ROUND]] })
 
   if (RUNS < COVERAGE_MIN_RUNS) return
   for (const [flow, count] of Object.entries(reachedRuns)) {

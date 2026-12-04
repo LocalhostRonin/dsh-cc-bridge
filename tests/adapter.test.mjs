@@ -2232,7 +2232,62 @@ test('a resume that takes the child after an earlier call took its round\'s end 
   await adapter.dispose()
 })
 
-test('a resume that takes the child after it handed over a round\'s last message and before the earlier call accepted it turns that call away', async () => {
+/** The three events of one tool_use block, as the CLI streams them. */
+const toolBlock = (id, index) => [
+  { type: 'content_block_start', index, content_block: { type: 'tool_use', id, name: 'mcp__harness-tools__alpha' } },
+  { type: 'content_block_delta', index, delta: { partial_json: '{}' } },
+  { type: 'content_block_stop', index },
+]
+
+const textBlock = (text, index) => [
+  { type: 'content_block_start', index, content_block: { type: 'text' } },
+  { type: 'content_block_delta', index, delta: { text } },
+  { type: 'content_block_stop', index },
+]
+
+/**
+ * Park a round, let an earlier resume read `read` chunks of the next round's events in `before`, land the
+ * newest resume, and then say `after`. The earlier call is returned suspended at its last chunk.
+ */
+const takeOverMidRound = async (adapter, { before, read, after }) => {
+  const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
+  const handlerA = callTool(parked.client, 'alpha', 'toolu_A')
+  const handlerB = callTool(parked.client, 'alpha', 'toolu_B')
+  const resume = (...results) => adapter.stream(baseOptions({
+    tools: parked.tools, messages: [...parked.history, ...results],
+  }))
+  const earlier = resume(answer('toolu_A', 'answer-A'))[Symbol.asyncIterator]()
+  const heard = earlier.next()
+  assert.equal(await outcomeOf(handlerA), 'answer-A')
+
+  for (const event of before) parked.round.fake.push(event)
+  const reported = [(await within(heard)).value]
+  while (reported.length < read) reported.push((await within(earlier.next())).value)
+  const newest = collect(resume(answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')))
+  assert.equal(await outcomeOf(handlerB), 'answer-B')
+  for (const event of after) parked.round.fake.push(event)
+  return { parked, earlier, reported, newest }
+}
+
+/** Resume with the answers to the round `ids` the newest call reported; they have to reach the handlers the CLI parked. */
+const answerRound = async (adapter, parked, ids) => {
+  const handlers = ids.map(id => callTool(parked.client, 'alpha', id))
+  const history = [
+    ...parked.history, answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B'),
+    calledTools(ids.map(id => ({ id, name: 'alpha' }))),
+  ]
+  const resumed = collect(adapter.stream(baseOptions({
+    tools: parked.tools, messages: [...history, ...ids.map(id => answer(id, `answer-${id}`))],
+  })))
+  for (const [position, handler] of handlers.entries()) {
+    assert.equal(await outcomeOf(handler), `answer-${ids[position]}`, 'the host\'s answer to a reported call never reached the CLI')
+  }
+  return { resumed }
+}
+
+const roundChunkTypes = count => [...Array(count).fill(['block-start', 'tool-call-delta', 'block-end']).flat(), 'usage', 'finish']
+
+test('a resume that takes the child after it handed over a round\'s last message and before the earlier call accepted it delivers that round', async () => {
   const landings = {
     'before the earlier call\'s read of the message resolves': land => land(),
     'after the earlier call\'s read of the message resolved': land => queueMicrotask(land),
@@ -2261,17 +2316,171 @@ test('a resume that takes the child after it handed over a round\'s last message
     const newest = new Promise(resolve => land(() => resolve(collect(resume(answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B'))))))
     assert.equal(await outcomeOf(handlerB), 'answer-B', where)
 
-    // Neither call reports the round end in this gap; that is not asserted here.
     assert.equal((await within(read)).code, 'STREAM_CLOSED', `${where}: the earlier call was not turned away from the round end it was handed`)
-    parked.round.fake.pushText('N')
-    parked.round.fake.end()
     const reached = await within(newest)
     assert.equal(reached.error, undefined, where)
-    assert.deepEqual(textOf(reached.chunks), ['N'], `${where}: the newest call read something the earlier call had`)
-    assert.equal(reached.chunks.some(entry => entry.type === 'tool-call-delta'), false, where)
+    assert.deepEqual(reached.chunks.map(entry => entry.type), roundChunkTypes(1), `${where}: the newest call did not deliver the round`)
+    assert.deepEqual(reached.chunks.slice(0, 3), reported, `${where}: the newest call did not replay what the earlier call had reported`)
+    assert.deepEqual(reached.chunks.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } }, where)
+    assert.equal(reached.chunks[2].block.id, 'toolu_C', where)
+
+    const { resumed } = await answerRound(adapter, parked, ['toolu_C'])
+    parked.round.fake.pushText('N')
+    parked.round.fake.end()
+    const after = await within(resumed)
+    assert.equal(after.error, undefined, where)
+    assert.deepEqual(textOf(after.chunks), ['N'], `${where}: the round was read twice`)
+    assert.equal(after.chunks.some(entry => entry.type === 'tool-call-delta'), false, where)
     assert.equal(calls.length, 1, `${where}: a resume started a query`)
     await adapter.dispose()
   }
+})
+
+test('a resume that takes the child in the middle of a tool round delivers the whole round, whichever chunk the earlier call reached', async () => {
+  const cases = {
+    'after the first block started': { ids: ['toolu_C'], before: toolBlock('toolu_C', 0).slice(0, 1), read: 1 },
+    'after the first block\'s arguments': { ids: ['toolu_C'], before: toolBlock('toolu_C', 0).slice(0, 2), read: 2 },
+    'after the first block ended': { ids: ['toolu_C'], before: toolBlock('toolu_C', 0), read: 3 },
+    'between two blocks': { ids: ['toolu_C', 'toolu_D'], before: [...toolBlock('toolu_C', 0), toolBlock('toolu_D', 1)[0]], read: 4 },
+  }
+  for (const [where, { ids, before, read }] of Object.entries(cases)) {
+    calls.length = 0
+    const adapter = new ClaudeBridgeAdapter({})
+    const rest = ids.flatMap((id, index) => toolBlock(id, index)).slice(before.length)
+    const { parked, earlier, reported, newest } = await takeOverMidRound(adapter, {
+      before, read, after: [...rest, { type: 'message_stop' }],
+    })
+
+    const reached = await within(newest)
+    assert.equal(reached.error, undefined, where)
+    assert.deepEqual(reached.chunks.map(entry => entry.type), roundChunkTypes(ids.length), `${where}: the newest call did not deliver the round`)
+    assert.deepEqual(reached.chunks.slice(0, read), reported, `${where}: the newest call did not replay what the earlier call had reported`)
+    assert.deepEqual(
+      reached.chunks.filter(entry => entry.type === 'block-end').map(entry => entry.block.id), ids,
+      `${where}: the newest call did not report every call of the round`,
+    )
+    assert.deepEqual(reached.chunks.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } }, where)
+    assert.equal((await within(earlier.next().catch(error => error))).code, 'STREAM_CLOSED', `${where}: the earlier call was not turned away`)
+
+    const { resumed } = await answerRound(adapter, parked, ids)
+    parked.round.fake.pushText('N')
+    parked.round.fake.end()
+    const after = await within(resumed)
+    assert.equal(after.error, undefined, where)
+    assert.deepEqual(textOf(after.chunks), ['N'], `${where}: the round was read twice`)
+    assert.equal(calls.length, 1, `${where}: a resume started a query`)
+    await adapter.dispose()
+  }
+})
+
+test('a resume that takes the child in the middle of a text block, before any tool call, reports only the blocks it reads whole', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const { parked, earlier, reported, newest } = await takeOverMidRound(adapter, {
+    before: textBlock('seen', 0).slice(0, 1), read: 1, after: [],
+  })
+  for (const event of [...textBlock('lost', 0).slice(1), ...textBlock('N', 0), { type: 'message_stop' }]) parked.round.fake.push(event)
+  parked.round.fake.end()
+
+  const reached = await within(newest)
+  assert.equal(reached.error, undefined)
+  assert.deepEqual(reported.map(entry => entry.type), ['block-start'])
+  assert.deepEqual(reached.chunks.map(entry => entry.type), ['block-start', 'text-delta', 'block-end', 'usage', 'finish'], 'the newest call reported a block it never saw start')
+  assert.deepEqual(textOf(reached.chunks), ['N'])
+  assert.equal((await within(earlier.next().catch(error => error))).code, 'STREAM_CLOSED')
+  assert.equal(calls.length, 1)
+  await adapter.dispose()
+})
+
+test('a resume after one that left a text block half read replays only what that resume read whole', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A', 'toolu_B', 'toolu_X'])
+  const handlers = ['toolu_A', 'toolu_B', 'toolu_X'].map(id => callTool(parked.client, 'alpha', id))
+  const resume = (...results) => adapter.stream(baseOptions({
+    tools: parked.tools, messages: [...parked.history, ...results],
+  }))
+  const first = resume(answer('toolu_A', 'answer-A'))[Symbol.asyncIterator]()
+  const heard = first.next()
+  assert.equal(await outcomeOf(handlers[0]), 'answer-A')
+  parked.round.fake.push(textBlock('seen', 0)[0])
+  assert.equal((await within(heard)).value.type, 'block-start')
+
+  const second = collect(resume(answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')))
+  assert.equal(await outcomeOf(handlers[1]), 'answer-B')
+  for (const event of [...textBlock('lost', 0).slice(1), ...toolBlock('toolu_C', 1).slice(0, 2)]) parked.round.fake.push(event)
+  await new Promise(resolve => setImmediate(resolve)) // the second call has read the tool block's start and arguments
+
+  const third = collect(resume(answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B'), answer('toolu_X', 'answer-X')))
+  assert.equal(await outcomeOf(handlers[2]), 'answer-X')
+  for (const event of [...toolBlock('toolu_C', 1).slice(2), { type: 'message_stop' }]) parked.round.fake.push(event)
+
+  const reached = await within(third)
+  assert.equal(reached.error, undefined)
+  assert.deepEqual(reached.chunks.map(entry => entry.type), roundChunkTypes(1), 'the last call replayed a block its predecessor never finished')
+  assert.equal((await within(second)).error?.code, 'STREAM_CLOSED')
+  assert.equal((await within(first.next().catch(error => error))).code, 'STREAM_CLOSED')
+  await adapter.dispose()
+})
+
+test('a superseded call the host pulls after the newest call began the next block leaves that block alone', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const { parked, earlier, newest } = await takeOverMidRound(adapter, {
+    before: toolBlock('toolu_C', 0), read: 3, after: toolBlock('toolu_D', 1).slice(0, 1),
+  })
+  await new Promise(resolve => setImmediate(resolve)) // the newest call has read the next block's start
+  assert.equal((await within(earlier.next().catch(error => error))).code, 'STREAM_CLOSED')
+  for (const event of [...toolBlock('toolu_D', 1).slice(1), { type: 'message_stop' }]) parked.round.fake.push(event)
+
+  const reached = await within(newest)
+  assert.equal(reached.error, undefined)
+  assert.deepEqual(reached.chunks.map(entry => entry.type), roundChunkTypes(2), 'the superseded call disturbed the newest call\'s block')
+  assert.deepEqual(reached.chunks.filter(entry => entry.type === 'block-end').map(entry => entry.block.id), ['toolu_C', 'toolu_D'])
+  await adapter.dispose()
+})
+
+test('the usage of a round survives a takeover, whether the earlier call or the newest read its message_delta', async () => {
+  const start = { type: 'message_start', message: { usage: {
+    input_tokens: 120, output_tokens: 1, cache_read_input_tokens: 40, cache_creation_input_tokens: 10,
+  } } }
+  const counted = { type: 'message_delta', usage: { output_tokens: 25 } }
+  const cases = {
+    'a message_delta the earlier call read': { before: [start, ...toolBlock('toolu_C', 0), counted], read: 3, after: [] },
+    'a message_delta the newest call read': { before: [start, ...toolBlock('toolu_C', 0).slice(0, 1)], read: 1, after: [...toolBlock('toolu_C', 0).slice(1), counted] },
+  }
+  for (const [where, { before, read, after }] of Object.entries(cases)) {
+    calls.length = 0
+    const adapter = new ClaudeBridgeAdapter({})
+    const { earlier, newest } = await takeOverMidRound(adapter, { before, read, after: [...after, { type: 'message_stop' }] })
+
+    const reached = await within(newest)
+    assert.equal(reached.error, undefined, where)
+    assert.deepEqual(reached.chunks.find(entry => entry.type === 'usage').usage, {
+      inputTokens: 120, outputTokens: 25, cacheReadTokens: 40, cacheWriteTokens: 10,
+    }, `${where}: the newest call reported usage it had not read`)
+    assert.equal((await within(earlier.next().catch(error => error))).code, 'STREAM_CLOSED', where)
+    await adapter.dispose()
+  }
+})
+
+test('a resume that takes the child once a round\'s first tool call started replays the text that came before it', async () => {
+  calls.length = 0
+  const adapter = new ClaudeBridgeAdapter({})
+  const { parked, earlier, reported, newest } = await takeOverMidRound(adapter, {
+    before: [...textBlock('looking', 0), toolBlock('toolu_C', 1)[0]], read: 4,
+    after: [...toolBlock('toolu_C', 1).slice(1), { type: 'message_stop' }],
+  })
+
+  const reached = await within(newest)
+  assert.equal(reached.error, undefined)
+  assert.deepEqual(
+    reached.chunks.map(entry => entry.type),
+    ['block-start', 'text-delta', 'block-end', 'block-start', 'tool-call-delta', 'block-end', 'usage', 'finish'],
+  )
+  assert.deepEqual(reached.chunks.slice(0, 4), reported)
+  assert.deepEqual(textOf(reached.chunks), ['looking'])
+  assert.equal((await within(earlier.next().catch(error => error))).code, 'STREAM_CLOSED')
+  assert.equal(calls.length, 1)
+  assert.equal(parked.round.aborted, false)
+  await adapter.dispose()
 })
 
 test('a parked call superseded before the host pulled its end leaves its signal inert over the newest resume', async () => {

@@ -1,4 +1,5 @@
 
+import type { StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { McpResult } from './tools.ts'
 
 type Waiter = (result: McpResult) => void
@@ -47,6 +48,41 @@ export class Reading {
   }
 }
 
+export class Round {
+  usage: TokenUsage | undefined
+  index: number | undefined
+  kind: 'text' | 'reasoning' | 'tool-call' | undefined
+  call: { id: string; name: string } | undefined
+  parts: string[] = []
+  sawToolCall = false
+  announced: string[] = []
+  surfaced: StreamChunk[] = []
+
+  surface(chunk: StreamChunk): StreamChunk {
+    this.surfaced.push(chunk)
+    return chunk
+  }
+
+  closeBlock(): void {
+    this.parts.length = 0
+    this.index = undefined
+    this.kind = undefined
+    this.call = undefined
+  }
+
+  restart(): void {
+    this.closeBlock()
+    this.surfaced = []
+  }
+
+  clear(): void {
+    this.usage = undefined
+    this.sawToolCall = false
+    this.announced = []
+    this.restart()
+  }
+}
+
 export class BridgeSession {
   private state: State = { kind: 'open' }
   private reading: Reading | undefined
@@ -55,6 +91,7 @@ export class BridgeSession {
   private readonly delivered = new Map<string, McpResult>()
   readonly outstanding = new Set<string>()
   readonly expected = new Set<string>()
+  readonly round = new Round()
 
   iterator: AsyncIterator<unknown> | undefined
   interrupt: (() => Promise<void>) | undefined

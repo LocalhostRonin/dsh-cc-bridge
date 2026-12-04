@@ -267,20 +267,16 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     const reading = session.startReading()
     if (reading === undefined) throw closedStream()
 
-    let usage: TokenUsage | undefined
-    let index: number | undefined
-    let kind: 'text' | 'reasoning' | 'tool-call' | undefined
-    let call: { id: string; name: string } | undefined
-    const parts: string[] = []
-    let sawToolCall = false
+    const { round } = session
     let parked = false
-    const announced: string[] = []
     const onAbort = (): void => {
       if (session.holds(reading)) session.abort?.()
     }
     options.signal?.addEventListener('abort', onAbort, { once: true })
 
     try {
+      if (round.sawToolCall) yield * [...round.surfaced]
+      else round.restart()
       while (true) {
         options.signal?.throwIfAborted()
         const step = await session.read(reading)
@@ -310,76 +306,78 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
 
         if (event['type'] === 'content_block_start') {
           const block = event['content_block'] as Record<string, unknown> | undefined
-          index = Number(event['index'] ?? 0)
-          parts.length = 0
+          const index = Number(event['index'] ?? 0)
+          round.index = index
+          round.parts.length = 0
           if (block?.['type'] === 'tool_use') {
-            sawToolCall = true
-            if (!store) { index = undefined; continue }
-            kind = 'tool-call'
+            round.sawToolCall = true
+            if (!store) { round.index = undefined; continue }
             const reported = String(block['name'] ?? '')
-            call = { id: String(block['id'] ?? ''), name: session.toolNames?.(reported) ?? reported }
-            announced.push(call.id)
-            yield { type: 'block-start', index, blockType: 'tool-call' }
+            const call = { id: String(block['id'] ?? ''), name: session.toolNames?.(reported) ?? reported }
+            round.kind = 'tool-call'
+            round.call = call
+            round.announced.push(call.id)
+            yield round.surface({ type: 'block-start', index, blockType: 'tool-call' })
           } else {
-            kind = block?.['type'] === 'thinking' ? 'reasoning' : 'text'
-            yield { type: 'block-start', index, blockType: kind }
+            const kind = block?.['type'] === 'thinking' ? 'reasoning' : 'text'
+            round.kind = kind
+            yield round.surface({ type: 'block-start', index, blockType: kind })
           }
           continue
         }
 
-        if (event['type'] === 'content_block_delta' && index !== undefined) {
+        if (event['type'] === 'content_block_delta' && round.index !== undefined) {
+          const { index, kind, call } = round
           const delta = event['delta'] as Record<string, unknown> | undefined
           if (kind === 'tool-call' && call !== undefined) {
             const partial = typeof delta?.['partial_json'] === 'string' ? delta['partial_json'] : ''
             if (!partial) continue
-            parts.push(partial)
-            yield {
+            round.parts.push(partial)
+            yield round.surface({
               type: 'tool-call-delta',
               index,
               id: call.id as never,
               name: call.name,
               argumentsDelta: partial,
-            }
+            })
             continue
           }
           const text = typeof delta?.['text'] === 'string'
             ? delta['text']
             : typeof delta?.['thinking'] === 'string' ? delta['thinking'] : ''
           if (!text) continue
-          parts.push(text)
-          yield kind === 'reasoning'
+          round.parts.push(text)
+          yield round.surface(kind === 'reasoning'
             ? { type: 'reasoning-delta', index, text }
-            : { type: 'text-delta', index, text }
+            : { type: 'text-delta', index, text })
           continue
         }
 
-        if (event['type'] === 'content_block_stop' && index !== undefined) {
-          const assembled = parts.join('')
+        if (event['type'] === 'content_block_stop' && round.index !== undefined) {
+          const { index, kind, call } = round
+          const assembled = round.parts.join('')
+          round.closeBlock()
           if (kind === 'tool-call' && call !== undefined) {
-            yield {
+            yield round.surface({
               type: 'block-end',
               index,
               block: { type: 'tool-call', id: call.id as never, name: call.name, arguments: assembled || '{}' },
-            }
+            })
           } else {
-            yield {
+            yield round.surface({
               type: 'block-end',
               index,
               block: kind === 'reasoning'
                 ? { type: 'reasoning', text: assembled }
                 : { type: 'text', text: assembled },
-            }
+            })
           }
-          parts.length = 0
-          index = undefined
-          kind = undefined
-          call = undefined
           continue
         }
 
         if (event['type'] === 'message_start') {
           const inner = event['message'] as Record<string, unknown> | undefined
-          usage = usageFrom(inner?.['usage'] as Record<string, unknown> | undefined)
+          round.usage = usageFrom(inner?.['usage'] as Record<string, unknown> | undefined)
           continue
         }
 
@@ -387,7 +385,8 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
           const raw = event['usage'] as Record<string, unknown> | undefined
           if (raw !== undefined) {
             const measured = usageFrom(raw)
-            usage = {
+            const { usage } = round
+            round.usage = {
               inputTokens: measured.inputTokens || (usage?.inputTokens ?? 0),
               outputTokens: measured.outputTokens || (usage?.outputTokens ?? 0),
               cacheReadTokens: measured.cacheReadTokens || usage?.cacheReadTokens,
@@ -397,11 +396,13 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
           continue
         }
 
-        if (event['type'] === 'message_stop' && sawToolCall) {
+        if (event['type'] === 'message_stop' && round.sawToolCall) {
           if (!store) break
-          session.expect(announced)
+          const usage = round.usage ?? { inputTokens: 0, outputTokens: 0 }
+          session.expect(round.announced)
+          round.clear()
           parked = true
-          yield { type: 'usage', usage: usage ?? { inputTokens: 0, outputTokens: 0 } }
+          yield { type: 'usage', usage }
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
           return
         }
@@ -418,7 +419,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     }
 
     options.signal?.throwIfAborted()
-    yield { type: 'usage', usage: usage ?? { inputTokens: 0, outputTokens: 0 } }
+    yield { type: 'usage', usage: round.usage ?? { inputTokens: 0, outputTokens: 0 } }
     yield { type: 'finish', reason: { kind: 'stop' } }
   }
 
