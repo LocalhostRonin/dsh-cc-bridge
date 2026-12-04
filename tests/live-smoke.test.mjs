@@ -20,7 +20,8 @@ const OPT_IN_HINT = /BRIDGE_LIVE_SMOKE=1 npm run smoke:live/
 const SPAWN_TIMEOUT_MS = 3_000
 
 // Spawned without --experimental-test-module-mocks and with a scrubbed env: if the env guard ever broke, the
-// script's second refusal still stops it before run() can import the SDK. Nothing from process.env is forwarded.
+// script's second refusal still stops it before run() can import the SDK. Credential and config variables never reach
+// the child; only PATH does, plus a non-1 BRIDGE_LIVE_SMOKE when a test supplies it.
 const runWith = value => {
   const env = { PATH: process.env.PATH }
   if (value !== undefined) env.BRIDGE_LIVE_SMOKE = value
