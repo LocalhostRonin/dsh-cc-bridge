@@ -14,7 +14,8 @@ const timersModule = `/^(${timersModules.join('|').replaceAll('/', '\\/')})$/`
 // `globalThis['setTimeout']`) are caught. The timers modules are caught by static import and re-export
 // (no-restricted-imports below), by import() with a literal specifier (dynamicTimersImport), and by a literal
 // timers module name handed to any call (timersNameArgument: require, createRequire(...)(...)). createRequire
-// and getBuiltinModule are banned by name, and AbortSignal.timeout by its literal spellings (abortSignalTimeout).
+// and getBuiltinModule are banned by name, and AbortSignal.timeout by its literal spellings (abortSignalTimeout);
+// a name written as an identifier, a string key or a template-literal key counts as the same spelling.
 // Still open: import() with a specifier assembled at run time, a timer reached through another API (a callback
 // API wrapped by util.promisify, say), and AbortSignal.timeout through an alias or a computed key that is not a
 // literal.
@@ -37,11 +38,11 @@ const timersNameArgument = {
 }
 
 const moduleLoaders = {
-  selector: ':matches(Identifier[name=/^(createRequire|getBuiltinModule)$/], MemberExpression[computed=true] > Literal[value=/^(createRequire|getBuiltinModule)$/])',
+  selector: ':matches(Identifier[name=/^(createRequire|getBuiltinModule)$/], MemberExpression[computed=true] > Literal[value=/^(createRequire|getBuiltinModule)$/], MemberExpression[computed=true] > TemplateLiteral > TemplateElement[value.raw=/^(createRequire|getBuiltinModule)$/])',
   message: timerMessage,
 }
 
-const abortSignal = ':matches(Identifier[name=AbortSignal], MemberExpression[property.name=AbortSignal][computed=false], MemberExpression[property.value=AbortSignal][computed=true])'
+const abortSignal = ':matches(Identifier[name=AbortSignal], MemberExpression[property.name=AbortSignal][computed=false], MemberExpression[property.value=AbortSignal][computed=true], MemberExpression[computed=true][property.quasis.0.value.raw=AbortSignal])'
 const abortSignalTimeout = {
   selector: `MemberExpression:matches([computed=false][property.name=timeout], [computed=true][property.value=timeout], [computed=true][property.quasis.0.value.raw=timeout]) > ${abortSignal}.object`,
   message: timerMessage,
