@@ -1641,7 +1641,7 @@ test('the child starts with no built-in tools, no settings read from disk and on
   }, 'the preset would otherwise read the user\'s own instruction files')
 })
 
-test('the child\'s environment drops every variable that would redirect authentication, deleting rather than blanking them, and carries the harness\'s two decisions', async () => {
+test('the child\'s environment drops every variable that would redirect authentication, deleting rather than blanking them, and carries the harness\'s three decisions', async () => {
   const redirects = [
     'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX',
   ]
@@ -1649,6 +1649,7 @@ test('the child\'s environment drops every variable that would redirect authenti
   const savedDecisions = {
     ENABLE_CLAUDEAI_MCP_SERVERS: process.env.ENABLE_CLAUDEAI_MCP_SERVERS,
     DISABLE_AUTO_COMPACT: process.env.DISABLE_AUTO_COMPACT,
+    CLAUDE_CODE_DISABLE_TERMINAL_TITLE: process.env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE,
   }
   const restore = values => {
     for (const [name, value] of Object.entries(values)) {
@@ -1659,6 +1660,7 @@ test('the child\'s environment drops every variable that would redirect authenti
   for (const name of redirects) process.env[name] = 'from-a-dotenv'
   process.env.ENABLE_CLAUDEAI_MCP_SERVERS = '1'
   process.env.DISABLE_AUTO_COMPACT = '0'
+  process.env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE = '0'
   try {
     const { round } = await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushText('ok'))
     const { env } = round.options
@@ -1668,6 +1670,7 @@ test('the child\'s environment drops every variable that would redirect authenti
     }
     assert.equal(env.ENABLE_CLAUDEAI_MCP_SERVERS, '0', 'the child discovers its own connected MCP servers')
     assert.equal(env.DISABLE_AUTO_COMPACT, '1', 'the child compacts on its own instead of leaving it to the profile')
+    assert.equal(env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE, '1', 'the child makes a second request per query, on the same model as the turn, only to title its session')
     assert.equal(env.PATH, process.env.PATH, 'the rest of the environment is inherited')
   } finally {
     restore(saved)

@@ -15,7 +15,11 @@ import {
 } from './billing.ts'
 import { errorResultOf } from './failure.ts'
 
-const CHILD_ENV = { ENABLE_CLAUDEAI_MCP_SERVERS: '0', DISABLE_AUTO_COMPACT: '1' }
+const CHILD_ENV = {
+  ENABLE_CLAUDEAI_MCP_SERVERS: '0',
+  DISABLE_AUTO_COMPACT: '1',
+  CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
+}
 
 const AUTH_REDIRECTS = [
   'ANTHROPIC_API_KEY',
