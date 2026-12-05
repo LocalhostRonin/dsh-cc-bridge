@@ -1407,13 +1407,15 @@ test('a billed stop whose overage window resets first names and holds until the 
 
 /**
  * What a failed result must show: an error with the harness code, the CLI's own
- * words and no finish chunk, so the turn does not end as a silent empty stop,
- * and the child closed like any other failure.
+ * words (a RegExp they match, or the exact message as a string) and no finish
+ * chunk, so the turn does not end as a silent empty stop, and the child closed
+ * like any other failure.
  */
 const assertFailed = ({ chunks, error, round }, code, words) => {
   assert.ok(error, 'the turn failed instead of ending as an empty stop')
   assert.equal(error.code, code)
-  assert.match(error.message, words)
+  if (typeof words === 'string') assert.equal(error.message, words)
+  else assert.match(error.message, words)
   assert.equal(chunks.filter(chunk => chunk.type === 'finish').length, 0, 'no finish chunk after the failure')
   assert.equal(round.aborted, true, 'the child was closed')
 }
@@ -3322,6 +3324,30 @@ test('a tool result of media reaches the handler as text that names them, its ow
   await resumed
 })
 
+test('empty text blocks in a tool result leave no blank line in the text the handler gets, and an all-empty result is "(no output)"', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const ids = ['toolu_A', 'toolu_B', 'toolu_C', 'toolu_D']
+  const parked = await parkRound(adapter, ids)
+  const dispatched = ids.map(id => callTool(parked.client, 'alpha', id))
+  const resumed = drain(adapter.stream(baseOptions({
+    tools: parked.tools,
+    messages: [
+      ...parked.history,
+      returned('toolu_A', [words('c'), words(''), words('d')]),
+      returned('toolu_B', [words(''), words('a')]),
+      returned('toolu_C', [words('a'), words('')], true),
+      returned('toolu_D', [words(''), words('')]),
+    ],
+  })))
+
+  const answered = await Promise.all(dispatched.map(call => within(call)))
+  assert.deepEqual(answered.map(result => result.content[0].text), ['c\nd', 'a', 'a', '(no output)'])
+  assert.equal(answered[2].isError, true, 'the error flag still reaches the handler')
+  parked.round.fake.pushText('done')
+  parked.round.fake.end()
+  await resumed
+})
+
 test('a call that names no session shares one session across a tool round', async () => {
   const adapter = new ClaudeBridgeAdapter({})
   const tools = [TOOL('alpha')]
@@ -3470,6 +3496,11 @@ test('a tool name is the SDK name without the harness-tools prefix; a name that 
 
 const GOOD_NAME = 'mcp__harness-tools__alpha'
 
+const TOOL_USE_MESSAGES = {
+  id: 'Claude Code streamed a tool_use block without a usable id, so its call cannot be paired with a result.',
+  name: 'Claude Code streamed a tool_use block without a usable name, so the host cannot tell which tool to run.',
+}
+
 /** One row per way a tool_use block can arrive without a usable id or name: the block, the field it lacks, and whether a good call came before it. */
 const MALFORMED_TOOL_USES = [
   ['an id that is missing', { name: GOOD_NAME }, 'id', false],
@@ -3478,6 +3509,7 @@ const MALFORMED_TOOL_USES = [
   ['a name that is missing', { id: 'toolu_B' }, 'name', false],
   ['a name that is empty', { id: 'toolu_B', name: '' }, 'name', false],
   ['a name that is null', { id: 'toolu_B', name: null }, 'name', false],
+  ['a name that is a number', { id: 'toolu_B', name: 7 }, 'name', false],
   ['an id that is missing after a well-formed call', { name: GOOD_NAME }, 'id', true],
 ]
 
@@ -3491,7 +3523,11 @@ for (const [name, block, field, afterGoodCall] of MALFORMED_TOOL_USES) {
       fake.push({ type: 'message_stop' })
     }, { tools: [TOOL('alpha')] })
 
-    assertFailed(failed, 'INVALID_TOOL_USE', new RegExp(`without a usable ${field},`))
+    assertFailed(failed, 'INVALID_TOOL_USE', TOOL_USE_MESSAGES[field])
+    // The exact message is edited along with its wording; this keeps the rule that the block's values never reach it.
+    for (const value of Object.values(block).filter(value => value !== '')) {
+      assert.ok(!failed.error.message.includes(String(value)), `the message echoes ${JSON.stringify(value)}`)
+    }
     assert.ok(!RETRYABLE.includes('INVALID_TOOL_USE'), 'a malformed tool_use is retried by default')
     assert.equal(
       failed.chunks.filter(chunk => chunk.type === 'block-start').length, afterGoodCall ? 1 : 0,

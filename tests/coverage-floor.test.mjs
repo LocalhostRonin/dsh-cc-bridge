@@ -275,12 +275,7 @@ const MALFORMED_COUNTS = {
   'an extra key': { uncovered: 1, spare: 1 },
   'a half-migrated entry': { uncovered: 2, covered: 98, total: 100 },
   'a bare number': 90,
-  'a legacy entry missing its total': { covered: 90 },
-  'legacy counts with covered above total': { covered: 101, total: 100 },
-  'legacy sign-flipped counts': { covered: -90, total: -100 },
-  'legacy negative counts with covered below total': { covered: -100, total: -90 },
-  'legacy string counts': { covered: '90', total: '100' },
-  'legacy counts with an extra key': { covered: 90, total: 100, spare: 1 },
+  'a legacy covered/total entry': { covered: 90, total: 100 },
 }
 
 const COMMITTED = 'coverage-floor.json'

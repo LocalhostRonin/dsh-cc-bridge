@@ -8,6 +8,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { readFileSync, readdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import ts from 'typescript'
 
 const TEST_TIMEOUT_MS = 10_000
 const test = (name, body) => nodeTest(name, { timeout: TEST_TIMEOUT_MS }, body)
@@ -45,16 +46,65 @@ test('only the exact value 1 opts in', () => {
   }
 })
 
+/** The specifier of every top-level `import ... from`, side-effect `import 'x'` and `export ... from`, in source order. */
+const staticImportsOf = source => ts.createSourceFile('script.mjs', source, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS).statements
+  .filter(statement => (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) && statement.moduleSpecifier !== undefined)
+  .map(statement => statement.moduleSpecifier.text)
+
+/** Every `import(...)` call: its specifier (undefined when it is not a plain string), where it starts, and whether it sits inside `const run`. */
+const dynamicImportsOf = source => {
+  const file = ts.createSourceFile('script.mjs', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+  const found = []
+  const visit = (node, inRun) => {
+    if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+      const [argument] = node.arguments
+      const plain = argument !== undefined && (ts.isStringLiteral(argument) || ts.isNoSubstitutionTemplateLiteral(argument))
+      found.push({ specifier: plain ? argument.text : undefined, start: node.getStart(file), inRun })
+    }
+    ts.forEachChild(node, child => visit(child, inRun))
+  }
+  for (const statement of file.statements) {
+    visit(statement, ts.isVariableStatement(statement) && statement.declarationList.declarations.some(declaration => declaration.name.getText(file) === 'run'))
+  }
+  return found
+}
+
+test('the import scan sees every static and dynamic import form', () => {
+  const sample = `import { fs } from 'node:fs'
+import 'side-effect'
+import {
+  split,
+  names,
+} from "split-package"
+export * from 're-export'
+// import 'commented-out'
+const text = "import 'in-a-string'"
+const run = async () => {
+  await import("double-quoted")
+  await import('single-quoted')
+  await import(\`template\`)
+  await import(computed)
+}
+await import('outside-run')
+`
+  assert.deepEqual(staticImportsOf(sample), ['node:fs', 'side-effect', 'split-package', 're-export'])
+  assert.deepEqual(
+    dynamicImportsOf(sample).map(({ specifier, inRun }) => [specifier, inRun]),
+    [['double-quoted', true], ['single-quoted', true], ['template', true], [undefined, true], ['outside-run', false]],
+  )
+})
+
 test('the script imports nothing but node: modules until the guard has run', () => {
   const source = readFileSync(SCRIPT, 'utf8')
-  const staticImports = [...source.matchAll(/^import .* from '([^']+)'$/gm)].map(match => match[1])
+  const staticImports = staticImportsOf(source)
   assert.ok(staticImports.length > 0)
   assert.deepEqual(staticImports.filter(specifier => !specifier.startsWith('node:')), [])
   const guard = source.indexOf('const refusal = refusalReason()')
   assert.ok(guard > 0)
-  for (const dynamic of source.matchAll(/\bimport\('([^']+)'\)/g)) {
-    const inRun = source.lastIndexOf('const run = async', dynamic.index)
-    assert.ok(inRun > 0 && inRun < dynamic.index && dynamic.index < guard, dynamic[1])
+  const dynamicImports = dynamicImportsOf(source)
+  assert.ok(dynamicImports.length > 0)
+  for (const { specifier, start, inRun } of dynamicImports) {
+    assert.ok(specifier !== undefined && inRun && start < guard, `${specifier ?? 'a computed import'} at ${start}`)
   }
 })
 

@@ -89,10 +89,14 @@ const fixtureLine = (entry, sanitize) => {
 
 const escaped = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
+// Home names that are also words every recording carries ("type":"user", claude-*): a word scan for one hits
+// everything, and the home-directory and /Users|/home patterns still catch the path form.
+const WIRE_WORD_ACCOUNT_NAMES = new Set(['user', 'claude', 'assistant', 'system'])
+
 /** What must not survive in a fixture, as [what it is, pattern] pairs; `home` is the home directory of the machine that recorded. */
 export const leakPatterns = home => [
   ['the home directory', new RegExp(escaped(home), 'i')],
-  ['the account name', new RegExp(`\\b${escaped(basename(home))}\\b`, 'i')],
+  ...(WIRE_WORD_ACCOUNT_NAMES.has(basename(home).toLowerCase()) ? [] : [['the account name', new RegExp(`\\b${escaped(basename(home))}\\b`, 'i')]]),
   ['a path under /Users or /home that is not the fixture home', /\/(?:Users|home)\/(?!fixture\b)[^\s"/]+/],
   ['the recording directory', /sdkfx|\/private\/tmp/],
   ['an email address', /[\w.+-]+@[\w-]+\.[\w.-]+/],

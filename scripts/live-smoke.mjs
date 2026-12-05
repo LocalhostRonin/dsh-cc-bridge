@@ -10,7 +10,8 @@
  *
  * The CLI works in a temporary directory this script creates and removes. The CLI also keeps a session transcript
  * for that directory under your Claude config dir; the script prints where and leaves it alone. The credential
- * file is never read, and printed text has the home and temporary paths replaced.
+ * file is never read, and printed text, an uncaught error's stack included, has the home and temporary paths
+ * replaced.
  */
 
 import { mock } from 'node:test'
@@ -20,6 +21,7 @@ import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'no
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { inspect } from 'node:util'
 
 const FLAG = 'BRIDGE_LIVE_SMOKE'
 const REFUSED = 2
@@ -42,6 +44,12 @@ const CHECKS = {
   plan: `every query ran ${MODEL} on the plan login (apiKeySource none)`,
   billing: 'no billing stop (QUOTA_EXCEEDED)',
 }
+
+const home = homedir()
+// What clean() replaces, in order. run() puts the work directory ahead of the home once it exists, the real path first:
+// on macOS /private/var/... contains /var/....
+const hidden = [[home, '~']]
+const clean = text => hidden.reduce((out, [path, shown]) => out.replaceAll(path, shown), text)
 
 const descendants = () => {
   const listing = spawnSync('ps', ['-A', '-o', 'pid=,ppid=,comm='], { encoding: 'utf8' })
@@ -86,10 +94,6 @@ const refusalReason = () => {
 const run = async () => {
   const { LlmError, QUOTA_EXCEEDED_CODE, ToolCallId, createAssistantMessage, createToolResultMessage } = await import('@deepseek-ai/dsh-llm')
 
-  const workdir = mkdtempSync(join(tmpdir(), WORKDIR_PREFIX))
-  const realWorkdir = realpathSync(workdir)
-  const home = homedir()
-  const clean = text => text.replaceAll(realWorkdir, '<tmp>').replaceAll(workdir, '<tmp>').replaceAll(home, '~')
   const print = text => process.stdout.write(`${clean(text)}\n`)
 
   const results = new Map()
@@ -113,6 +117,11 @@ const run = async () => {
   const ownPackage = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8'))
   const pinned = ownPackage.dependencies['@anthropic-ai/claude-agent-sdk']
   record('pin', sdkPackage.version === pinned, `installed ${sdkPackage.version}, pinned ${pinned}`)
+
+  // Created only after everything that can fail before the try below, so no early error leaves it behind.
+  const workdir = mkdtempSync(join(tmpdir(), WORKDIR_PREFIX))
+  const realWorkdir = realpathSync(workdir)
+  hidden.unshift([realWorkdir, '<tmp>'], [workdir, '<tmp>'])
 
   const inits = []
   let queries = 0
@@ -279,7 +288,12 @@ const run = async () => {
 
 const refusal = refusalReason()
 if (refusal === undefined) {
-  process.exitCode = await run()
+  try {
+    process.exitCode = await run()
+  } catch (error) {
+    process.stderr.write(`live smoke stopped on an error: ${clean(inspect(error))}\n`)
+    process.exitCode = 1
+  }
 } else {
   process.stderr.write(`live smoke refused: ${refusal}\n`)
   process.exitCode = REFUSED

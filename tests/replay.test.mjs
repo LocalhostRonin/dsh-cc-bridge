@@ -20,7 +20,7 @@ import { test as nodeTest, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
@@ -247,10 +247,38 @@ test('no recording holds anything the sanitizer treats as a leak', async () => {
   }
 })
 
+// Sandboxes and CI runners name the home after the account; these are the ones the scan must not mistake for a leak.
+const COMMON_HOMES = ['/home/user', '/home/claude', '/home/assistant', '/home/system', '/home/runner', '/home/node', '/home/ubuntu', '/root', '/Users/runner']
+// Home names that are also words the recordings carry ("type":"user", claude-*), so a word scan for them hits every recording.
+const WIRE_WORD_HOMES = ['user', 'claude', 'assistant', 'system']
+
+const fixtureBodies = () => readdirSync(FIXTURES).filter(name => name.endsWith('.jsonl')).map(file => [file, readFileSync(join(FIXTURES, file), 'utf8')])
+
+test('the recordings pass the leak scan whatever the home of the machine that scans them is called', async () => {
+  const { leakPatterns } = await import('../scripts/sanitize-sdk-stream.mjs')
+  for (const home of COMMON_HOMES) {
+    for (const [file, body] of fixtureBodies()) {
+      for (const [what, pattern] of leakPatterns(home)) assert.ok(!pattern.test(body), `with the home ${home}, ${file} holds ${what}`)
+    }
+  }
+})
+
+test('the scan still catches a real account name and the home path of a wire-word home', async () => {
+  const { leakPatterns } = await import('../scripts/sanitize-sdk-stream.mjs')
+  const caught = (home, text) => leakPatterns(home).some(([, pattern]) => pattern.test(text))
+  assert.ok(caught('/home/alice', 'logged in as alice'))
+  assert.ok(caught('/Users/Alice', 'logged in as alice'))
+  assert.ok(!caught('/home/alice', 'logged in as bob'))
+  const bodies = fixtureBodies()
+  for (const word of WIRE_WORD_HOMES) {
+    assert.ok(bodies.some(([, body]) => new RegExp(`\\b${word}\\b`, 'i').test(body)), `no recording carries the word ${word}, so the scan has no reason to skip it`)
+    assert.ok(caught(`/home/${word}`, `/home/${word}/project/file.txt`), `a path under /home/${word} is no longer caught`)
+    assert.ok(caught(`/home/${word}`, 'a@b.example'), 'the scan lost its other patterns')
+  }
+})
+
 test('the sanitizer writes nothing and exits 1 when any scenario leaks, and names it without echoing it', () => {
-  const scratch = join(ROOT, 'node_modules', '.sanitizer-test')
-  mkdirSync(scratch, { recursive: true })
-  const dir = mkdtempSync(join(scratch, 'run-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-bridge-sanitizer-'))
   const cli = JSON.parse(readFileSync(join(ROOT, 'node_modules/@anthropic-ai/claude-agent-sdk/package.json'), 'utf8')).claudeCodeVersion
   const recording = text => `${JSON.stringify({ kind: 'sdk', at: 0, message: { type: 'system', subtype: 'init', claude_code_version: cli, note: text } })}\n`
   const sanitize = (raw, out) => spawnSync(process.execPath, [SANITIZER, raw, out, ROOT], { encoding: 'utf8' })
