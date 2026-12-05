@@ -73,8 +73,8 @@
  * after the turns the watch needs to take the end, while the call that read the round is still reporting it.
  * Nothing in the world waits on a timer, so a timer or a setImmediate other than settle's that fires during a run fails
  * it: settle's single turn drains the world only while none does. Each is tagged with the run that created it, and the
- * run that created it is the one blamed: one that fires after its run ended fails the run in progress with a message
- * that names the creator and carries its trace, and each test drains what its runs left before it ends.
+ * run that created it is the one blamed: a run fails, with its own trace, when one of its timers fires in a later run
+ * or is still pending when the run ends, however long the timer is.
  * A scenario's `abortEnds` is how an aborted child shows it: its read ends done, or rejects with the SDK's AbortError
  * as sdk.mjs does. A call whose signal fired ends with the signal's reason either way.
  */
@@ -84,7 +84,7 @@ import assert from 'node:assert/strict'
 import { isDeepStrictEqual } from 'node:util'
 import { getEventListeners } from 'node:events'
 import { AsyncLocalStorage, createHook, executionAsyncResource } from 'node:async_hooks'
-import { setTimeout as sleep } from 'node:timers/promises'
+import { clearImmediate } from 'node:timers'
 import fc from 'fast-check'
 import { FakeQuery, HEARTBEAT, failedResult, messageStart, rateLimit, toolBlock } from './support/fake-query.mjs'
 import { TOOL_USE_ID_META, classOf, load, problemsWith } from './support/wire-contract.mjs'
@@ -213,10 +213,15 @@ const strays = []
 /** The Immediates that may fire in a run: settle's. */
 const allowed = new WeakSet()
 const creators = new WeakMap()
+/** Every tagged Timeout and Immediate Node has not yet destroyed, by async id: what a run left pending when it ended. */
+const pending = new Map()
 createHook({
-  init(_id, kind, _trigger, resource) {
-    if (kind === 'Timeout' || kind === 'Immediate') creators.set(resource, running)
+  init(id, kind, _trigger, resource) {
+    if (kind !== 'Timeout' && kind !== 'Immediate') return
+    creators.set(resource, running)
+    if (running !== undefined) pending.set(id, { id, owner: running, kind, resource })
   },
+  destroy(id) { pending.delete(id) },
   before() {
     const resource = executionAsyncResource()
     const kind = resource.constructor?.name
@@ -228,10 +233,27 @@ createHook({
   },
 }).enable()
 
-/** Fail with the first stray's creator named, the creating run's trace attached. */
-const raiseStrays = () => {
-  const [stray] = strays.splice(0)
-  if (stray !== undefined) throw stray.owner.violation?.(stray.message) ?? new Error(stray.message)
+/** Node reports a Timeout or an Immediate destroyed within two Immediate turns of its clear or its firing. */
+const DESTROY_TURNS = 2
+
+/**
+ * End a run: let what it left behind fire or be destroyed, then clear what is still pending so it reaches no later run.
+ * A run that passed fails, naming itself, for a timer that fired after it or one that is still pending; a failed run only drops them.
+ */
+const retire = async (owner, passed) => {
+  running = undefined
+  for (let turn = 0; turn < DESTROY_TURNS; turn += 1) await new Promise(resolve => setImmediate(resolve))
+  const left = [...pending.values()].filter(timer => timer.owner === owner)
+  for (const { id, kind, resource } of left) {
+    if (kind === 'Timeout') clearTimeout(resource)
+    else clearImmediate(resource)
+    pending.delete(id)
+  }
+  const fired = strays.filter(stray => stray.owner === owner)
+  for (const stray of fired) strays.splice(strays.indexOf(stray), 1)
+  if (!passed) return
+  if (fired.length > 0) throw owner.violation(fired[0].message)
+  if (left.length > 0) throw owner.violation(`${owner.label} left a ${left[0].kind} still pending when it ended`)
 }
 
 mock.module('@anthropic-ai/claude-agent-sdk', {
@@ -320,10 +342,7 @@ class World {
   /** Remember the first violation seen where throwing would reach the adapter, not the test; check() raises it. */
   flag(message) { this.found ??= this.violation(message) }
 
-  check() {
-    raiseStrays()
-    if (this.found !== undefined) throw this.found
-  }
+  check() { if (this.found !== undefined) throw this.found }
 
   next() { this.serial += 1; return this.serial }
 
@@ -1293,10 +1312,6 @@ const LAPSE_MURMURS = [0, 2, 2, 3]
 
 /** Where in the child's round a takeover lands the newest resume; the step's `stop` picks one. */
 const TAKEOVER_PLACES = ['before the child said anything', 'after message_start', 'between tool blocks', 'as the child says message_stop', 'as the child crashes']
-
-/** How long a test waits after its last run for a timer that run left behind. */
-const DRAIN_MS = 5
-
 const STOP_PLACE = 3
 const CRASH_PLACE = 4
 const END_PLACE = 5
@@ -1308,6 +1323,7 @@ const WATCH_TURNS = 3
 const play = async scenario => {
   world = new World(scenario.hold, scenario.abortEnds)
   running = world
+  let passed = false
   try {
     for (const step of scenario.steps) {
       const moving = world.apply(step)
@@ -1321,36 +1337,20 @@ const play = async scenario => {
       }
     }
     await world.teardown(scenario.ending)
+    passed = true
     return { world, reached: world.reached() }
   } finally {
     await world.cleanup()
-    running = undefined
+    await retire(world, passed)
   }
 }
-
-/** Do the work, then let what its runs left behind fire; that fails this test and no later one, and a test already failing drops it. */
-const drained = async work => {
-  let result
-  try {
-    result = await work()
-  } catch (error) {
-    await sleep(DRAIN_MS)
-    strays.length = 0
-    throw error
-  }
-  await sleep(DRAIN_MS)
-  try { raiseStrays() } finally { strays.length = 0 }
-  return result
-}
-
-const playAndDrain = scenario => drained(() => play(scenario))
 
 test('no interleaving of child events, harness calls and teardown breaks the bridge', { timeout: Math.max(120_000, RUNS * 10) }, async () => {
   const reachedRuns = {}
-  await drained(() => fc.assert(fc.asyncProperty(SCENARIO, async scenario => {
+  await fc.assert(fc.asyncProperty(SCENARIO, async scenario => {
     const { reached } = await play(scenario)
     for (const [flow, hit] of Object.entries(reached)) reachedRuns[flow] = (reachedRuns[flow] ?? 0) + (hit ? 1 : 0)
-  }), { seed: SEED, numRuns: RUNS }))
+  }), { seed: SEED, numRuns: RUNS })
 
   if (RUNS < COVERAGE_MIN_RUNS) return
   const missed = Object.entries(reachedRuns).filter(([, count]) => count < RUNS * COVERAGE_MIN_FRACTION)
@@ -1373,20 +1373,66 @@ test('the macrotask guard flags a timer and an Immediate that is not settle\'s, 
   }
 })
 
+/** A stand-in for a run that makes timers under its own label. */
+const fakeRun = (label, flag = () => {}) => ({ label, flag, violation: message => new Error(message) })
+
 test('the macrotask guard blames the run that made a timer, not the run it fires in', async () => {
   const flags = []
-  const earlier = { label: 'run 0', flag: message => flags.push(message) }
-  const later = { label: 'run 1', flag: message => flags.push(message) }
+  const earlier = fakeRun('run 0', message => flags.push(message))
+  const later = fakeRun('run 1', message => flags.push(message))
   running = earlier
   const fired = new Promise(resolve => setTimeout(resolve, 0))
   running = later
   try {
     await fired
     assert.deepEqual(flags, [])
-    assert.throws(raiseStrays, /^Error: run 0 left a Timeout that fired after it ended, in run 1: Timeout fired/)
+    await assert.rejects(retire(earlier, true), /^Error: run 0 left a Timeout that fired after it ended, in run 1: Timeout fired/)
   } finally {
     running = undefined
-    strays.length = 0
+  }
+})
+
+test('a run that leaves a timer pending fails, naming itself, however long the timer is, and the next run is clean', async () => {
+  const leaker = fakeRun('run 0')
+  running = leaker
+  setTimeout(() => {}, 60_000)
+  await assert.rejects(retire(leaker, true), /^Error: run 0 left a Timeout still pending when it ended$/)
+  assert.deepEqual([...pending.values()].map(timer => timer.owner.label), [])
+
+  const next = fakeRun('run 1')
+  running = next
+  await retire(next, true)
+  assert.deepEqual(strays, [])
+})
+
+test('a run that leaves an Immediate fails, naming itself', async () => {
+  const leaker = fakeRun('run 0')
+  running = leaker
+  setImmediate(() => {})
+  await assert.rejects(retire(leaker, true), /^Error: run 0 left a Immediate that fired after it ended, in no run: Immediate fired/)
+})
+
+test('a run that already failed drops what it left pending and fails no one else', async () => {
+  const failed = fakeRun('run 0')
+  running = failed
+  setTimeout(() => {}, 20)
+  await retire(failed, false)
+  assert.deepEqual([...pending.values()].map(timer => timer.owner.label), [])
+  await new Promise(resolve => setTimeout(resolve, 40))
+  await retire(fakeRun('run 1'), true)
+  assert.deepEqual(strays, [])
+})
+
+test('play ends its run through retire, so the run that leaves a timer is the one that fails', async () => {
+  const { cleanup } = World.prototype
+  World.prototype.cleanup = function leakingCleanup() {
+    setTimeout(() => {}, 60_000)
+    return cleanup.call(this)
+  }
+  try {
+    await assert.rejects(play({ hold: 'opus', ending: 'abort', abortEnds: 'end', steps: [step('call')] }), /^Error: run \d+ left a Timeout still pending when it ended\n\ntrace:/)
+  } finally {
+    World.prototype.cleanup = cleanup
   }
 })
 
@@ -1431,7 +1477,7 @@ const REGRESSIONS = [
 
 for (const [name, steps, expected] of REGRESSIONS) {
   test(`regression: ${name}`, async () => {
-    const { world: played } = await playAndDrain({ hold: 'opus', ending: 'abort', abortEnds: 'end', steps })
+    const { world: played } = await play({ hold: 'opus', ending: 'abort', abortEnds: 'end', steps })
     assert.deepEqual({
       found: played.calls.filter(call => call.foundReader).length,
       afterEnd: played.calls.filter(call => call.afterEnd !== undefined).map(call => call.afterEnd)[0],
@@ -1463,7 +1509,7 @@ const CLASSES_THE_CHILD_SAYS = [
 ]
 
 test('every message the child says is of a shape the recorded wire shows', async () => {
-  const { world: played } = await playAndDrain({ hold: 'opus', ending: 'abort', abortEnds: 'end', steps: CHILD_SAYS_EVERYTHING })
+  const { world: played } = await play({ hold: 'opus', ending: 'abort', abortEnds: 'end', steps: CHILD_SAYS_EVERYTHING })
   const said = played.queries.flatMap(query => query.child.sent)
   assert.deepEqual([...new Set(said.flatMap(problemsWith))], [])
   assert.deepEqual([...new Set(said.map(classOf))].sort(), CLASSES_THE_CHILD_SAYS, 'the child said something other than CLASSES_THE_CHILD_SAYS: a class that goes missing, or a new one, is not held to the wire')
