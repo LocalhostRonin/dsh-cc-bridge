@@ -63,7 +63,7 @@ export function reasoningFor(model: string): LlmModelReasoningInfo | undefined {
   }
 }
 
-export function cliEffort(model: string, requested: string): string | undefined {
+export function offeredEffort(model: string, requested: string): string | undefined {
   const offered: readonly string[] = MODELS.find(entry => entry.id === model)?.efforts ?? []
   return offered.includes(requested) ? requested : undefined
 }

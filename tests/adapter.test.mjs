@@ -3581,10 +3581,18 @@ test('a tool round that reports no usage parks with zero usage before it finishe
   await adapter.dispose()
 })
 
-test('the child is started without a reasoning effort or a thinking display unless the call asks for one', async () => {
-  const plain = await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushText('ok'))
-  assert.ok(!('effort' in plain.round.options), 'no effort is asked of the CLI')
-  assert.deepEqual(Object.keys(plain.round.options.extraArgs).sort(), ['model', 'strict-mcp-config'], 'and no thinking display')
+test('a call that names no effort starts the CLI with no effort and still asks for summarized thinking, on every kind of model', async () => {
+  for (const model of ['claude-sonnet-5-5', 'claude-haiku-4-5', 'claude-not-in-the-catalogue']) {
+    const { round, error } = await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushText('ok'), { model })
+    assert.equal(error, undefined, model)
+    assert.ok(!('effort' in round.options), `${model}: no effort is asked of the CLI`)
+    assert.deepEqual(
+      Object.keys(round.options.extraArgs).sort(),
+      ['model', 'strict-mcp-config', 'thinking-display'],
+      model,
+    )
+    assert.equal(round.options.extraArgs['thinking-display'], 'summarized', model)
+  }
 })
 
 const EVERY_EFFORT_NAMED = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']

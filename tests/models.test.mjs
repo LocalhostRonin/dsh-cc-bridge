@@ -4,7 +4,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { MODELS, cliEffort, cliModelId, contextWindowFor, reasoningFor } from '../src/models.ts'
+import { MODELS, offeredEffort, cliModelId, contextWindowFor, reasoningFor } from '../src/models.ts'
 
 test('the current Claude models are listed', () => {
   const ids = MODELS.map(entry => entry.id)
@@ -95,17 +95,17 @@ test('each model advertises the levels the CLI sends as named, in Anthropic\'s w
 
 test('a model the catalogue does not know advertises no effort', () => {
   assert.equal(reasoningFor('claude-unknown-9'), undefined)
-  assert.equal(cliEffort('claude-unknown-9', 'high'), undefined)
+  assert.equal(offeredEffort('claude-unknown-9', 'high'), undefined)
 })
 
 test('the CLI is given the level as named when the model advertises it, and never another level for one it does not', () => {
   const asked = [...ALL_FIVE, 'minimal', 'turbo', '']
   for (const [id, { offered }] of Object.entries(MEASURED_ON_CLI_2_1_336)) {
     for (const level of asked) {
-      assert.equal(cliEffort(id, level), offered.includes(level) ? level : undefined, `${id} ${JSON.stringify(level)}`)
+      assert.equal(offeredEffort(id, level), offered.includes(level) ? level : undefined, `${id} ${JSON.stringify(level)}`)
     }
   }
-  assert.equal(cliEffort('claude-opus-4-6', 'xhigh'), undefined, 'not sent as high or max')
-  assert.equal(cliEffort('claude-sonnet-4-6', 'xhigh'), undefined, 'not sent as high or max')
-  assert.equal(cliEffort('claude-opus-5-5', 'minimal'), undefined, 'not sent as low')
+  assert.equal(offeredEffort('claude-opus-4-6', 'xhigh'), undefined, 'not sent as high or max')
+  assert.equal(offeredEffort('claude-sonnet-4-6', 'xhigh'), undefined, 'not sent as high or max')
+  assert.equal(offeredEffort('claude-opus-5-5', 'minimal'), undefined, 'not sent as low')
 })

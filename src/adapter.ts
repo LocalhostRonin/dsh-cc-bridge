@@ -5,7 +5,7 @@ import type {
   ContentBlock, GenerateOptions, LlmModelInfo, LlmProviderInfo,
   LlmResolvedModelInfo, RequestMessage, StreamChunk, TokenUsage, ToolSchema,
 } from '@deepseek-ai/dsh-llm'
-import { MODELS, cliEffort, cliModelId, contextWindowFor, reasoningFor } from './models.ts'
+import { MODELS, offeredEffort, cliModelId, contextWindowFor, reasoningFor } from './models.ts'
 import { createToolServer } from './tools.ts'
 import type { McpResult } from './tools.ts'
 import { BridgeSession, SessionStore } from './session.ts'
@@ -185,7 +185,7 @@ const toolUseField = (block: Record<string, unknown>, field: 'id' | 'name'): str
 const effortFor = (options: GenerateOptions): string | undefined => {
   const requested = options.reasoningEffort
   if (requested === undefined) return undefined
-  const effort = cliEffort(options.model, requested)
+  const effort = offeredEffort(options.model, requested)
   if (effort !== undefined) return effort
   throw new LlmError(
     `provider "${options.provider}" model "${options.model}" does not support reasoning effort "${requested}"`,
@@ -328,7 +328,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         extraArgs: {
           model: cliModelId(options.model, longContext),
           'strict-mcp-config': null,
-          ...(effort === undefined ? {} : { 'thinking-display': 'summarized' }),
+          'thinking-display': 'summarized',
         },
         ...(effort === undefined ? {} : { effort }),
         ...(server === undefined ? {} : { mcpServers: { [server.config.name]: server.config } }),

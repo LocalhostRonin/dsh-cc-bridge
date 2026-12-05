@@ -88,6 +88,6 @@ export type ModelId = (typeof MODELS)[number]['id'];
 export declare function cliModelId(model: string, longContext: boolean): string;
 export declare function contextWindowFor(model: string, longContext: boolean): number;
 export declare function reasoningFor(model: string): LlmModelReasoningInfo | undefined;
-export declare function cliEffort(model: string, requested: string): string | undefined;
+export declare function offeredEffort(model: string, requested: string): string | undefined;
 export {};
 //# sourceMappingURL=models.d.ts.map
