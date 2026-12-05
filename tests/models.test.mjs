@@ -4,7 +4,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { MODELS, cliModelId, contextWindowFor } from '../src/models.ts'
+import { MODELS, cliEffort, cliModelId, contextWindowFor, reasoningFor } from '../src/models.ts'
 
 test('the current Claude models are listed', () => {
   const ids = MODELS.map(entry => entry.id)
@@ -51,9 +51,61 @@ test('a model the catalogue does not know keeps its bare id and 200K', () => {
   assert.equal(contextWindowFor('claude-unknown-9', true), 200_000)
 })
 
-test('every effort the CLI map accepts is advertised, so the harness lets it through', async () => {
-  const { EFFORT, REASONING } = await import('../src/models.ts')
-  assert.deepEqual(REASONING.efforts.map(effort => effort.id), Object.keys(EFFORT))
-  assert.ok(REASONING.efforts.some(effort => effort.id === 'high'))
-  assert.equal(REASONING.defaultEffort, undefined, 'a default would change callers that name no effort')
+/**
+ * Measured on the wire of Claude Code CLI 2.1.336 (Agent SDK 0.3.336): every model asked for each of the five
+ * levels, and the `output_config.effort` of the request that reached the API read back, all HTTP 200.
+ * `offered` are the levels the CLI sends as named; `none` is what it sends when no level is named. The CLI
+ * sends `high` for `xhigh` on Opus 4.6 and Sonnet 4.6 and drops the effort for Haiku 4.5. A CLI whose
+ * defaults or levels change needs this table measured again; the docs disagree with it on defaults only.
+ */
+const ALL_FIVE = ['low', 'medium', 'high', 'xhigh', 'max']
+const WITHOUT_XHIGH = ['low', 'medium', 'high', 'max']
+const MEASURED_ON_CLI_2_1_336 = {
+  'claude-fable-5-2': { offered: ALL_FIVE, none: 'medium' },
+  'claude-opus-5-5': { offered: ALL_FIVE, none: 'medium' },
+  'claude-sonnet-5-5': { offered: ALL_FIVE, none: 'medium' },
+  'claude-haiku-5-5': { offered: ALL_FIVE, none: 'medium' },
+  'claude-opus-5': { offered: ALL_FIVE, none: 'high' },
+  'claude-sonnet-5': { offered: ALL_FIVE, none: 'high' },
+  'claude-fable-5': { offered: ALL_FIVE, none: 'high' },
+  'claude-opus-4-8': { offered: ALL_FIVE, none: 'high' },
+  'claude-opus-4-7': { offered: ALL_FIVE, none: 'xhigh' },
+  'claude-opus-4-6': { offered: WITHOUT_XHIGH, none: 'high' },
+  'claude-sonnet-4-6': { offered: WITHOUT_XHIGH, none: 'high' },
+  'claude-haiku-4-5': { offered: [], none: undefined },
+}
+
+test('every catalogue model has exactly one measured effort row', () => {
+  assert.deepEqual(Object.keys(MEASURED_ON_CLI_2_1_336).sort(), MODELS.map(entry => entry.id).sort())
+})
+
+test('each model advertises the levels the CLI sends as named, in Anthropic\'s words, with the default the CLI uses', () => {
+  for (const [id, { offered, none }] of Object.entries(MEASURED_ON_CLI_2_1_336)) {
+    const reasoning = reasoningFor(id)
+    if (offered.length === 0) {
+      assert.equal(reasoning, undefined, `${id}: the harness rejects an empty list, and the CLI sends no effort to choose`)
+      continue
+    }
+    assert.deepEqual(reasoning.efforts.map(effort => effort.id), offered, `${id}: levels`)
+    assert.deepEqual(reasoning.efforts.map(effort => effort.name), offered, `${id}: each level is shown as its own word`)
+    assert.equal(reasoning.defaultEffort, none, `${id}: default`)
+    assert.ok(offered.includes(none), `${id}: the default is one of the levels`)
+  }
+})
+
+test('a model the catalogue does not know advertises no effort', () => {
+  assert.equal(reasoningFor('claude-unknown-9'), undefined)
+  assert.equal(cliEffort('claude-unknown-9', 'high'), undefined)
+})
+
+test('the CLI is given the level as named when the model advertises it, and never another level for one it does not', () => {
+  const asked = [...ALL_FIVE, 'minimal', 'turbo', '']
+  for (const [id, { offered }] of Object.entries(MEASURED_ON_CLI_2_1_336)) {
+    for (const level of asked) {
+      assert.equal(cliEffort(id, level), offered.includes(level) ? level : undefined, `${id} ${JSON.stringify(level)}`)
+    }
+  }
+  assert.equal(cliEffort('claude-opus-4-6', 'xhigh'), undefined, 'not sent as high or max')
+  assert.equal(cliEffort('claude-sonnet-4-6', 'xhigh'), undefined, 'not sent as high or max')
+  assert.equal(cliEffort('claude-opus-5-5', 'minimal'), undefined, 'not sent as low')
 })

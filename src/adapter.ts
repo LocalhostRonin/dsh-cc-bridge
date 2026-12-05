@@ -5,7 +5,7 @@ import type {
   ContentBlock, GenerateOptions, LlmModelInfo, LlmProviderInfo,
   LlmResolvedModelInfo, RequestMessage, StreamChunk, TokenUsage, ToolSchema,
 } from '@deepseek-ai/dsh-llm'
-import { MODELS, EFFORT, REASONING, cliModelId, contextWindowFor } from './models.ts'
+import { MODELS, cliEffort, cliModelId, contextWindowFor, reasoningFor } from './models.ts'
 import { createToolServer } from './tools.ts'
 import type { McpResult } from './tools.ts'
 import { BridgeSession, SessionStore } from './session.ts'
@@ -182,6 +182,17 @@ const toolUseField = (block: Record<string, unknown>, field: 'id' | 'name'): str
   )
 }
 
+const effortFor = (options: GenerateOptions): string | undefined => {
+  const requested = options.reasoningEffort
+  if (requested === undefined) return undefined
+  const effort = cliEffort(options.model, requested)
+  if (effort !== undefined) return effort
+  throw new LlmError(
+    `provider "${options.provider}" model "${options.model}" does not support reasoning effort "${requested}"`,
+    'UNSUPPORTED_REASONING_EFFORT',
+  )
+}
+
 const needsFreshQuery = (message: RequestMessage): boolean =>
   message.role !== 'tool' && message.role !== 'developer'
 
@@ -238,7 +249,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
       id: model,
       name: known?.name ?? model,
       context: { contextWindow: contextWindowFor(model, this.config.longContext === true) },
-      reasoning: REASONING,
+      reasoning: reasoningFor(model),
     })
   }
 
@@ -285,6 +296,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     key: string, options: GenerateOptions, tools: readonly ToolSchema[],
   ): Promise<BridgeSession> {
     options.signal?.throwIfAborted()
+    const effort = effortFor(options)
     if (this.hold !== undefined) {
       if (Date.now() >= this.hold.until) this.hold = undefined
       else if (this.hold.family === undefined || options.model.includes(this.hold.family)) {
@@ -298,7 +310,6 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     if (server !== undefined) session.toolNames = server.dshName
 
     const longContext = this.config.longContext === true
-    const effort = options.reasoningEffort === undefined ? undefined : EFFORT[options.reasoningEffort]
     const controller = new AbortController()
     const sdk = query({
       prompt: promptFrom(options.messages),
