@@ -72,7 +72,9 @@
  * lands there: the child ends in the same tick as it says its round's last message, and the host's request follows
  * after the turns the watch needs to take the end, while the call that read the round is still reporting it.
  * Nothing in the world waits on a timer, so a timer or a setImmediate other than settle's that fires during a run fails
- * it: settle's single turn drains the world only while none does.
+ * it: settle's single turn drains the world only while none does. Each is tagged with the run that created it, and the
+ * run that created it is the one blamed: one that fires after its run ended fails the run in progress with a message
+ * that names the creator and carries its trace, and each test drains what its runs left before it ends.
  * A scenario's `abortEnds` is how an aborted child shows it: its read ends done, or rejects with the SDK's AbortError
  * as sdk.mjs does. A call whose signal fired ends with the signal's reason either way.
  */
@@ -82,6 +84,7 @@ import assert from 'node:assert/strict'
 import { isDeepStrictEqual } from 'node:util'
 import { getEventListeners } from 'node:events'
 import { AsyncLocalStorage, createHook, executionAsyncResource } from 'node:async_hooks'
+import { setTimeout as sleep } from 'node:timers/promises'
 import fc from 'fast-check'
 import { FakeQuery, HEARTBEAT, failedResult, messageStart, rateLimit, toolBlock } from './support/fake-query.mjs'
 import { TOOL_USE_ID_META, classOf, load, problemsWith } from './support/wire-contract.mjs'
@@ -203,17 +206,33 @@ let world
 /** Which call a query belongs to: the one whose stream() was running when the adapter started it. */
 const owners = new AsyncLocalStorage()
 
-/** The world's one macrotask is settle's setImmediate; the first other timer or Immediate to fire fails the run in progress. */
-const settling = new WeakSet()
+/** The run being played, or the guard's own test; what a timer or an Immediate is tagged with when it is created. */
+let running
+/** A timer or an Immediate that fired while its creator's run was no longer the one being played. */
+const strays = []
+/** The Immediates that may fire in a run: settle's. */
+const allowed = new WeakSet()
+const creators = new WeakMap()
 createHook({
+  init(_id, kind, _trigger, resource) {
+    if (kind === 'Timeout' || kind === 'Immediate') creators.set(resource, running)
+  },
   before() {
     const resource = executionAsyncResource()
     const kind = resource.constructor?.name
-    if (kind === 'Timeout' || (kind === 'Immediate' && !settling.has(resource))) {
-      world?.flag(`${kind} fired in the world, which settle's one turn assumes holds no timer and no other setImmediate`)
-    }
+    const owner = creators.get(resource)
+    if (owner === undefined || allowed.has(resource) || (kind !== 'Timeout' && kind !== 'Immediate')) return
+    const message = `${kind} fired in the world, which settle's one turn assumes holds no timer and no other setImmediate`
+    if (owner === running) owner.flag(message)
+    else strays.push({ owner, message: `${owner.label} left a ${kind} that fired after it ended, in ${running?.label ?? 'no run'}: ${message}` })
   },
 }).enable()
+
+/** Fail with the first stray's creator named, the creating run's trace attached. */
+const raiseStrays = () => {
+  const [stray] = strays.splice(0)
+  if (stray !== undefined) throw stray.owner.violation?.(stray.message) ?? new Error(stray.message)
+}
 
 mock.module('@anthropic-ai/claude-agent-sdk', {
   namedExports: { query: ({ prompt, options }) => world.spawn(prompt, options) },
@@ -257,14 +276,16 @@ const pastSeen = (seen, held) => {
   return held.slice(seen.length)
 }
 
-/** One macrotask turn drains every microtask chain; no timer runs in the world (the hook above fails a run in which one does), so a second turn finds nothing left to do. */
-const settle = () => new Promise(resolve => { settling.add(setImmediate(resolve)) })
+/** One macrotask turn drains every microtask chain; no timer runs in the world (the hook above fails the run that made one), so a second turn finds nothing left to do. */
+const settle = () => new Promise(resolve => { allowed.add(setImmediate(resolve)) })
 const turns = async count => { for (let turn = 0; turn < count; turn += 1) await Promise.resolve() }
 
 /** A step's `stop` of 9 or more makes the host stop reading after 1 or 2 chunks, or once it has read a round's usage chunk. */
 const stopAfterOf = step => (step.stop > 8 ? [1, 2, 'usage'][step.stop - 9] : undefined)
 const stops = ({ spec: { stopAfter }, chunks }) => (stopAfter === 'usage' ? chunks.at(-1)?.type === 'usage' : chunks.length >= (stopAfter ?? Infinity))
 const finishedWith = (call, kind) => call.chunks.some(chunk => chunk.type === 'finish' && chunk.reason.kind === kind)
+
+let runs = 0
 
 class World {
   constructor(hold, abortEnds) {
@@ -286,6 +307,8 @@ class World {
     this.resumedAfterAbort = false
     this.found = undefined
     this.serial = 0
+    runs += 1
+    this.label = `run ${runs}`
   }
 
   log(line) { this.trace.push(line) }
@@ -297,7 +320,10 @@ class World {
   /** Remember the first violation seen where throwing would reach the adapter, not the test; check() raises it. */
   flag(message) { this.found ??= this.violation(message) }
 
-  check() { if (this.found !== undefined) throw this.found }
+  check() {
+    raiseStrays()
+    if (this.found !== undefined) throw this.found
+  }
 
   next() { this.serial += 1; return this.serial }
 
@@ -1267,6 +1293,10 @@ const LAPSE_MURMURS = [0, 2, 2, 3]
 
 /** Where in the child's round a takeover lands the newest resume; the step's `stop` picks one. */
 const TAKEOVER_PLACES = ['before the child said anything', 'after message_start', 'between tool blocks', 'as the child says message_stop', 'as the child crashes']
+
+/** How long a test waits after its last run for a timer that run left behind. */
+const DRAIN_MS = 5
+
 const STOP_PLACE = 3
 const CRASH_PLACE = 4
 const END_PLACE = 5
@@ -1277,6 +1307,7 @@ const WATCH_TURNS = 3
 /** Play one scenario against a fresh world and check every invariant; hands back the world and the flows it reached. */
 const play = async scenario => {
   world = new World(scenario.hold, scenario.abortEnds)
+  running = world
   try {
     for (const step of scenario.steps) {
       const moving = world.apply(step)
@@ -1293,15 +1324,33 @@ const play = async scenario => {
     return { world, reached: world.reached() }
   } finally {
     await world.cleanup()
+    running = undefined
   }
 }
 
+/** Do the work, then let what its runs left behind fire; that fails this test and no later one, and a test already failing drops it. */
+const drained = async work => {
+  let result
+  try {
+    result = await work()
+  } catch (error) {
+    await sleep(DRAIN_MS)
+    strays.length = 0
+    throw error
+  }
+  await sleep(DRAIN_MS)
+  try { raiseStrays() } finally { strays.length = 0 }
+  return result
+}
+
+const playAndDrain = scenario => drained(() => play(scenario))
+
 test('no interleaving of child events, harness calls and teardown breaks the bridge', { timeout: Math.max(120_000, RUNS * 10) }, async () => {
   const reachedRuns = {}
-  await fc.assert(fc.asyncProperty(SCENARIO, async scenario => {
+  await drained(() => fc.assert(fc.asyncProperty(SCENARIO, async scenario => {
     const { reached } = await play(scenario)
     for (const [flow, hit] of Object.entries(reached)) reachedRuns[flow] = (reachedRuns[flow] ?? 0) + (hit ? 1 : 0)
-  }), { seed: SEED, numRuns: RUNS })
+  }), { seed: SEED, numRuns: RUNS }))
 
   if (RUNS < COVERAGE_MIN_RUNS) return
   const missed = Object.entries(reachedRuns).filter(([, count]) => count < RUNS * COVERAGE_MIN_FRACTION)
@@ -1311,15 +1360,33 @@ test('no interleaving of child events, harness calls and teardown breaks the bri
 
 test('the macrotask guard flags a timer and an Immediate that is not settle\'s, and lets settle pass', async () => {
   const flags = []
-  world = { flag: message => flags.push(message) }
+  running = { label: 'the guard test', flag: message => flags.push(message) }
   try {
     await settle()
     assert.deepEqual(flags, [])
     await new Promise(resolve => setTimeout(resolve, 0))
     await new Promise(resolve => setImmediate(resolve))
     assert.deepEqual(flags.map(flag => /^(\w+) fired/.exec(flag)?.[1]), ['Timeout', 'Immediate'])
+    assert.deepEqual(strays, [])
   } finally {
-    world = undefined
+    running = undefined
+  }
+})
+
+test('the macrotask guard blames the run that made a timer, not the run it fires in', async () => {
+  const flags = []
+  const earlier = { label: 'run 0', flag: message => flags.push(message) }
+  const later = { label: 'run 1', flag: message => flags.push(message) }
+  running = earlier
+  const fired = new Promise(resolve => setTimeout(resolve, 0))
+  running = later
+  try {
+    await fired
+    assert.deepEqual(flags, [])
+    assert.throws(raiseStrays, /^Error: run 0 left a Timeout that fired after it ended, in run 1: Timeout fired/)
+  } finally {
+    running = undefined
+    strays.length = 0
   }
 })
 
@@ -1364,7 +1431,7 @@ const REGRESSIONS = [
 
 for (const [name, steps, expected] of REGRESSIONS) {
   test(`regression: ${name}`, async () => {
-    const { world: played } = await play({ hold: 'opus', ending: 'abort', abortEnds: 'end', steps })
+    const { world: played } = await playAndDrain({ hold: 'opus', ending: 'abort', abortEnds: 'end', steps })
     assert.deepEqual({
       found: played.calls.filter(call => call.foundReader).length,
       afterEnd: played.calls.filter(call => call.afterEnd !== undefined).map(call => call.afterEnd)[0],
@@ -1396,7 +1463,7 @@ const CLASSES_THE_CHILD_SAYS = [
 ]
 
 test('every message the child says is of a shape the recorded wire shows', async () => {
-  const { world: played } = await play({ hold: 'opus', ending: 'abort', abortEnds: 'end', steps: CHILD_SAYS_EVERYTHING })
+  const { world: played } = await playAndDrain({ hold: 'opus', ending: 'abort', abortEnds: 'end', steps: CHILD_SAYS_EVERYTHING })
   const said = played.queries.flatMap(query => query.child.sent)
   assert.deepEqual([...new Set(said.flatMap(problemsWith))], [])
   assert.deepEqual([...new Set(said.map(classOf))].sort(), CLASSES_THE_CHILD_SAYS, 'the child said something other than CLASSES_THE_CHILD_SAYS: a class that goes missing, or a new one, is not held to the wire')
