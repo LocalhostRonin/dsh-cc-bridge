@@ -356,8 +356,8 @@ class World {
 
   /**
    * The adapter asks the child for a message. The first ask after the child handed over a round's last message is
-   * the adapter's watch: it has accepted that message, whichever call goes on to report the round, and reads on for
-   * what the child does next. A resume that takes the child reads its pending ask in the watch's place (see predictResume).
+   * the adapter's watch: it has accepted that message and reads on for what the child does next. A resume that takes
+   * the child reads its pending ask in the watch's place (see predictResume).
    */
   noteRead(query) {
     if (!query.roundUnaccepted) return
@@ -959,11 +959,10 @@ class World {
   }
 
   /**
-   * A round end the child handed the adapter reaches the host through exactly one call: the call that read it, or
-   * the resume that took the child before that call accepted it. Rounds on a query that has since been told to end
-   * are left out, and so are those on a query a call read that the host walked away from: the host cannot be told
-   * what it stopped listening to. A round no call reports leaves the CLI waiting on a tool result for good; one
-   * two calls report reaches the host twice.
+   * A round end the child handed the adapter reaches the host through exactly one call: the one that read the query
+   * when the round arrived. Rounds on a query that has since been told to end are left out, and so are those on a
+   * query a call read that the host walked away from: the host cannot be told what it stopped listening to. A round
+   * no call reports leaves the CLI waiting on a tool result for good; one two calls report reaches the host twice.
    */
   checkNoRoundLost() {
     for (const query of this.queries) {
@@ -983,7 +982,7 @@ class World {
     }
   }
 
-  /** The usage the host gets with a round is the one the child gave at that round's message_start, whichever calls read it. */
+  /** The usage the host gets with a round is the one the child gave at that round's message_start. */
   checkRoundUsage(query, round, call) {
     const reported = call.chunks.at(-2)
     if (reported?.type !== 'usage' || !isDeepStrictEqual(reported.usage, round.usage)) {
