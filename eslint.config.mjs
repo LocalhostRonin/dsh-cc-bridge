@@ -10,15 +10,17 @@ const timerMessage = 'Do not time or defer your way out of an ordering race: fix
 const timersModules = ['node:timers', 'timers', 'node:timers/promises', 'timers/promises']
 const timersModule = `/^(${timersModules.join('|').replaceAll('/', '\\/')})$/`
 
-// Matches the name wherever it appears, not only calls, so aliases (`const s = setImmediate`,
-// `globalThis['setTimeout']`) are caught. The timers modules are caught by static import and re-export
-// (no-restricted-imports below), by import() with a literal specifier (dynamicTimersImport), and by a literal
-// timers module name handed to any call (timersNameArgument: require, createRequire(...)(...)). createRequire
-// and getBuiltinModule are banned by name, and AbortSignal.timeout by its literal spellings (abortSignalTimeout);
-// a name written as an identifier, a string key or a template-literal key counts as the same spelling.
-// Still open: import() with a specifier assembled at run time, a timer reached through another API (a callback
-// API wrapped by util.promisify, say), and AbortSignal.timeout through an alias or a computed key that is not a
-// literal.
+// A guard against accidents, not against a determined author. Caught: a banned name written as an identifier
+// (aliases such as `const s = setImmediate` included), as a dot access, or as a string-literal or
+// template-literal (no expressions) key in a computed member access (`globalThis['setTimeout']`). The timers
+// modules are caught by static import and re-export (no-restricted-imports below), by import() with a
+// literal specifier (dynamicTimersImport), and by a literal timers module name handed to any call
+// (timersNameArgument: require, createRequire(...)(...)). createRequire and getBuiltinModule are banned by
+// name, and AbortSignal.timeout by its literal spellings (abortSignalTimeout).
+// Open: a destructuring pattern with a quoted, template-literal or computed key (`const { 'setTimeout': t } =
+// globalThis`, any banned name); a key built at run time (concatenation, a variable); an alias of AbortSignal
+// (`const A = AbortSignal; A.timeout(1)`); import() with a specifier that is not a literal; and a timer
+// reached through another API (a callback API wrapped by util.promisify, say).
 const deferral = (names, outside = '') => {
   const name = `/^(${names.join('|')})$/`
   return {
