@@ -263,6 +263,11 @@ test('the recordings pass the leak scan whatever the home of the machine that sc
   }
 })
 
+test('the wire-word homes the test exercises are the ones the scan skips', async () => {
+  const { WIRE_WORD_ACCOUNT_NAMES } = await import('../scripts/sanitize-sdk-stream.mjs')
+  assert.deepEqual([...WIRE_WORD_HOMES].sort(), [...WIRE_WORD_ACCOUNT_NAMES].sort())
+})
+
 test('the scan still catches a real account name and the home path of a wire-word home', async () => {
   const { leakPatterns } = await import('../scripts/sanitize-sdk-stream.mjs')
   const caught = (home, text) => leakPatterns(home).some(([, pattern]) => pattern.test(text))

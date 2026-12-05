@@ -91,7 +91,7 @@ const escaped = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 // Home names that are also words every recording carries ("type":"user", claude-*): a word scan for one hits
 // everything, and the home-directory and /Users|/home patterns still catch the path form.
-const WIRE_WORD_ACCOUNT_NAMES = new Set(['user', 'claude', 'assistant', 'system'])
+export const WIRE_WORD_ACCOUNT_NAMES = new Set(['user', 'claude', 'assistant', 'system'])
 
 /** What must not survive in a fixture, as [what it is, pattern] pairs; `home` is the home directory of the machine that recorded. */
 export const leakPatterns = home => [

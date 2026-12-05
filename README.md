@@ -47,6 +47,8 @@ What a parked round is waiting for is the set of calls the adapter reported to t
 
 **A named limitation on history.** The CLI owns its own session history, and the faithful way to carry a conversation into it is to write its session file and resume. This build states the turns inline in the prompt instead. The model sees the whole conversation, but the CLI's prefix cache sees a new one each turn: correct, and expensive, in that order. Within a single tool round the query stays open, so that round does reuse the cache.
 
+**Where DSH's instructions go.** The harness's system messages are not handed to Claude as its system prompt. They are wrapped in `<dsh_instructions>` at the head of the prompt, which reaches the CLI as the first user turn, ahead of the conversation. The system prompt stays the CLI's own `claude_code` preset, because a custom system prompt through the CLI risks Extra Usage billing on a plan login. A call that sets the harness's separate `system` option has that text appended to the preset instead.
+
 **Cancelling.** The harness cancels by abandoning the stream, so that is where the child is ended: the abort reaches it directly rather than only through a control request it has to be well enough to answer, and an interrupt that is not acknowledged within five seconds stops being waited on. Otherwise a cancelled turn keeps running to completion, on your plan.
 
 **Concurrency.** Sessions are held per harness session id, but a call that offers no tools never takes one: with no MCP server it cannot park, so it runs detached and cannot evict a round parked under the same id. The shipped session-title provider issues exactly that call, concurrently, under the live turn's own id.
