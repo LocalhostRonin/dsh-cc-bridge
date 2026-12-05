@@ -11,16 +11,20 @@ const timersModules = ['node:timers', 'timers', 'node:timers/promises', 'timers/
 const timersModule = `/^(${timersModules.join('|').replaceAll('/', '\\/')})$/`
 
 // A guard against accidents, not against a determined author. Caught: a banned name written as an identifier
-// (aliases such as `const s = setImmediate` included), as a dot access, or as a string-literal or
-// template-literal (no expressions) key in a computed member access (`globalThis['setTimeout']`). The timers
-// modules are caught by static import and re-export (no-restricted-imports below), by import() with a
-// literal specifier (dynamicTimersImport), and by a literal timers module name handed to any call
+// (aliases such as `const s = setImmediate` included), as a dot access, or as the key of a computed member
+// access written as a string literal or a template literal with no expressions and no escape sequences
+// (`globalThis['setTimeout']`). The timers modules are caught by static import and re-export
+// (no-restricted-imports below), by import() with a string literal or such a template literal as specifier
+// (dynamicTimersImport), and by a timers module name written as such a literal and handed to any call
 // (timersNameArgument: require, createRequire(...)(...)). createRequire and getBuiltinModule are banned by
-// name, and AbortSignal.timeout by its literal spellings (abortSignalTimeout).
+// name, and AbortSignal.timeout when AbortSignal and timeout are each written as an identifier, a dot access,
+// or such a literal key (abortSignalTimeout).
 // Open: a destructuring pattern with a quoted, template-literal or computed key (`const { 'setTimeout': t } =
 // globalThis`, any banned name); a key built at run time (concatenation, a variable); an alias of AbortSignal
-// (`const A = AbortSignal; A.timeout(1)`); import() with a specifier that is not a literal; and a timer
-// reached through another API (a callback API wrapped by util.promisify, say).
+// (`const A = AbortSignal; A.timeout(1)`); import() with a specifier that is not a literal; a timer reached
+// through another API (a callback API wrapped by util.promisify, say); and any other spelling, for example an
+// escape sequence in a template literal, a TypeScript wrapper on a key (`'setTimeout' as const`), or a
+// destructured non-computed key (`const { timeout: to } = AbortSignal`).
 const deferral = (names, outside = '') => {
   const name = `/^(${names.join('|')})$/`
   return {
