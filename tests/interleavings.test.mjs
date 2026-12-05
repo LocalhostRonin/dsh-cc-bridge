@@ -1337,7 +1337,10 @@ const CHILD_SAYS_EVERYTHING = [
   step('failure'),
 ]
 
-/** The classes of message the scenario above makes the child say; a move that says nothing, or a new class, fails the test. */
+/**
+ * The classes of message the scenario above makes the child say; a new class, or one that goes missing, fails the test.
+ * The murmurs also say a rate-limit report and a success result, so the class set alone cannot tell whether limit() or failure() spoke.
+ */
 const CLASSES_THE_CHILD_SAYS = [
   'assistant', 'rate_limit_event', 'result/success', 'stream_event/content_block_delta/input_json_delta',
   'stream_event/content_block_delta/text_delta', 'stream_event/content_block_start/text', 'stream_event/content_block_start/tool_use',
@@ -1348,5 +1351,7 @@ test('every message the child says is of a shape the recorded wire shows', async
   const { world: played } = await play({ hold: 'opus', ending: 'abort', abortEnds: 'end', steps: CHILD_SAYS_EVERYTHING })
   const said = played.queries.flatMap(query => query.child.sent)
   assert.deepEqual([...new Set(said.flatMap(problemsWith))], [])
-  assert.deepEqual([...new Set(said.map(classOf))].sort(), CLASSES_THE_CHILD_SAYS, 'the child said something other than CLASSES_THE_CHILD_SAYS: a move that says nothing here is not held to the wire')
+  assert.deepEqual([...new Set(said.map(classOf))].sort(), CLASSES_THE_CHILD_SAYS, 'the child said something other than CLASSES_THE_CHILD_SAYS: a class that goes missing, or a new one, is not held to the wire')
+  assert.ok(said.some(message => message.type === 'rate_limit_event' && message.rate_limit_info.status === 'rejected'), 'limit() said no rejected rate-limit report: its message is not held to the wire')
+  assert.ok(said.some(message => message.type === 'result' && message.is_error === true && message.result === 'the API failed'), 'failure() said no failed result: its message is not held to the wire')
 })
