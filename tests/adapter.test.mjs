@@ -3927,6 +3927,8 @@ test('b3_in_turn_fresh: after a result the CLI never took, a second round is sti
   assert.equal(second.error, undefined)
   assert.equal(second.chunks.at(-1).reason.kind, 'tool-calls', 'the host is told about the second round')
   assert.equal(parked.round.aborted, true, 'but the query is not left parked')
+  await letPass()
+  assert.equal(parked.round.fake.pending.length, 0, 'and nothing watches the child that was closed')
 
   const dispatched = callTool(parked.client, 'alpha', 'toolu_B')
   const next = collect(adapter.stream(baseOptions({ tools: TOOLS, messages: [...history, assistantOf(second.chunks), answer('toolu_B', 'answer-B')] })))
@@ -4239,6 +4241,20 @@ test('several_out_of_order: an echo of a uuid the adapter did not write changes 
   const next = await nextTurn(adapter, history, closed)
   assert.equal(next.round.options.resume, cliSession(1))
   assert.equal(lines.at(-1), LOG('resume', 'prefix', 6))
+})
+
+test('an echo of a uuid the adapter did not write is not the echo of what it wrote, so the entry is untaken and the record is deleted', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const { parked, history, closing, asked } = await injectedRound(adapter)
+  await within(Promise.all(asked))
+  parked.round.fake.pushReplay('00000000-0000-4000-8000-0000000000ff', TIME_ENTRY)
+  await finishParked(parked, { echo: false })
+  const closed = await within(closing)
+
+  assert.equal(adapter.records.has('S'), false)
+  const next = await nextTurn(adapter, history, closed)
+  assertFresh(next.round)
+  assert.equal(lines.at(-1), LOG('fresh', 'no-record'))
 })
 
 test('abort_with_queue: a host abort while an entry is written and not echoed deletes the record, so the next call is fresh', async () => {
