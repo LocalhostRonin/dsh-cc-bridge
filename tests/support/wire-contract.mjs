@@ -1,9 +1,11 @@
 /**
  * What the recorded SDK streams say about the wire: where they are, how to read them, and which fields
  * the adapter reads from them. Shared by the replay test, which holds the recordings to this contract,
- * and by the FakeQuery conformance test, which holds the fake to it.
+ * by the FakeQuery conformance test, which holds the fake to it, and by the interleavings test, which holds
+ * every message its child sends to it.
  */
 
+import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -58,3 +60,118 @@ export const UNRECORDED = [
 
 export const recordedLines = () => readdirSync(FIXTURES).filter(file => file.endsWith('.jsonl')).sort()
   .flatMap(file => load(file.replace(/\.jsonl$/, '')).map(line => ({ file, line })))
+
+/** The class of a message: what the recordings are grouped by, down to the block and delta type of a stream event. */
+export const classOf = message => {
+  if (message.type === 'stream_event') {
+    const { event } = message
+    const inner = event?.type === 'content_block_start' ? event.content_block?.type
+      : event?.type === 'content_block_delta' ? event.delta?.type
+        : undefined
+    return ['stream_event', event?.type, inner].filter(part => part !== undefined).join('/')
+  }
+  return message.type === 'system' || message.type === 'result' ? `${message.type}/${message.subtype}` : String(message.type)
+}
+
+/** Every key path of a message with the type held there. Arrays are leaves: their elements are not part of the shape. */
+const shapeOf = (value, prefix = '') => Object.entries(value).flatMap(([key, inner]) => {
+  const path = prefix === '' ? key : `${prefix}.${key}`
+  const entry = `${path}:${kindOf(inner)}`
+  return kindOf(inner) === 'object' && Object.keys(inner).length > 0 ? [entry, ...shapeOf(inner, path)] : [entry]
+})
+
+export const streamClassesOf = messages => messages.filter(message => message.type === 'stream_event').map(classOf)
+
+/** The class pairs a run of stream events passes through. A turn begins with `^`, and a message_stop ends it. */
+export const transitionsOf = classes => {
+  let before = '^'
+  return classes.map(kind => {
+    const transition = `${before} -> ${kind}`
+    before = kind === 'stream_event/message_stop' ? '^' : kind
+    return transition
+  })
+}
+
+export const recordings = new Map()
+for (const { file, line } of recordedLines()) {
+  recordings.set(file, [...(recordings.get(file) ?? []), line])
+}
+
+export const recorded = (() => {
+  const shapes = new Map()
+  const always = new Map()
+  const transitions = new Set()
+  for (const lines of recordings.values()) {
+    const messages = lines.filter(line => line.kind === 'sdk').map(line => line.message)
+    for (const message of messages) {
+      const kind = classOf(message)
+      const shape = new Set(shapeOf(message))
+      shapes.set(kind, new Set([...(shapes.get(kind) ?? []), ...shape]))
+      always.set(kind, always.has(kind) ? new Set([...always.get(kind)].filter(entry => shape.has(entry))) : shape)
+    }
+    for (const transition of transitionsOf(streamClassesOf(messages))) transitions.add(transition)
+  }
+  return { shapes, always, transitions }
+})()
+
+const ROOT = join(import.meta.dirname, '..', '..')
+const TYPINGS = readFileSync(join(ROOT, 'node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts'), 'utf8')
+
+export const typingOf = name => {
+  const start = TYPINGS.indexOf(`export declare type ${name} = {`)
+  assert.notEqual(start, -1, `${name} is gone from the SDK typings`)
+  return TYPINGS.slice(start, TYPINGS.indexOf('\n};', start))
+}
+
+/** What the SDK typings say about a message of a class no recording holds: its keys, and its type and subtype. */
+const typingProblems = (message, name) => {
+  const block = typingOf(name)
+  const keys = new Set([...block.matchAll(/^ {4}(\w+)\??:/gm)].map(found => found[1]))
+  const problems = Object.keys(message).filter(key => !keys.has(key)).map(key => `${name} in the SDK typings has no ${key}`)
+  for (const key of ['type', 'subtype']) {
+    if (key in message && !new RegExp(`^ {4}${key}: [^;]*'${message[key]}'`, 'm').test(block)) {
+      problems.push(`${name} in the SDK typings does not allow the ${key} ${message[key]}`)
+    }
+  }
+  return problems
+}
+
+/**
+ * Message classes the helpers send and no recording holds. A recording is of a healthy run (and one HTTP failure),
+ * so these cannot be in it; the SDK typings stand in for the wire.
+ */
+export const UNRECORDED_CLASSES = [
+  { kind: 'result/error_max_turns', typing: 'SDKResultError', reason: 'the CLI ends a query for its own reasons: no recorded run did' },
+  { kind: 'result/error_during_execution', typing: 'SDKResultError', reason: 'the CLI ends a query for its own reasons: no recorded run did' },
+  { kind: 'tool_progress', typing: 'SDKToolProgressMessage', reason: 'sent every 30 s while a tool call runs: the recorded tool calls answered at once' },
+]
+
+/**
+ * Classes the fake sends with only the fields the adapter reads and the tests use, not the sixty a result or
+ * a rate-limit report carries. A stream event, which is most of what the fake sends, must carry every key
+ * that all recorded messages of its class carry.
+ */
+const PARTIAL_BY_DESIGN = ['result/success', 'rate_limit_event']
+
+/** Every way a message can differ from the wire the recordings and typings show: an empty list conforms. */
+export const problemsWith = message => {
+  const kind = classOf(message)
+  const shape = recorded.shapes.get(kind)
+  if (shape === undefined) {
+    const declared = UNRECORDED_CLASSES.find(entry => entry.kind === kind)
+    return declared === undefined
+      ? [`${kind}: no recording holds this class of message, and it is not declared as unrecorded`]
+      : typingProblems(message, declared.typing)
+  }
+  const problems = shapeOf(message).filter(entry => !shape.has(entry)).map(entry => `${kind}: ${entry} is in no recorded message of this class`)
+  if (!PARTIAL_BY_DESIGN.includes(kind)) {
+    const present = new Set(shapeOf(message))
+    for (const entry of recorded.always.get(kind)) if (!present.has(entry)) problems.push(`${kind}: ${entry} is in every recorded message of this class and not in this one`)
+  }
+  for (const { read, source, carries, path, kind: expected } of FIELDS_READ) {
+    if (source === 'sdk' && carries(message) && kindOf(valueAt(message, path)) !== expected) {
+      problems.push(`${kind}: the ${read} is ${kindOf(valueAt(message, path))}, the adapter reads ${expected}`)
+    }
+  }
+  return problems
+}

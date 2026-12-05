@@ -19,7 +19,8 @@
  * message_stop) or all at once, so a call can arrive while an earlier one has
  * read only part of a round. A round has two or three calls: the takeover move
  * needs one still open, so rounds of one call are left to the example tests of
- * adapter.test.mjs.
+ * adapter.test.mjs. The child says only what the builders of tests/support/fake-query.mjs make or the recordings
+ * hold, and the last test here holds every message it says to the recorded wire.
  *
  * Calls on one key may overlap: the newest wins. A call a newer one superseded
  * while it waited starts no query and ends STREAM_CLOSED. A resume that takes a
@@ -84,8 +85,8 @@ import { isDeepStrictEqual } from 'node:util'
 import { getEventListeners } from 'node:events'
 import { createHook, executionAsyncResource } from 'node:async_hooks'
 import fc from 'fast-check'
-import { HEARTBEAT } from './support/fake-query.mjs'
-import { load } from './support/wire-contract.mjs'
+import { FakeQuery, HEARTBEAT, failedResult, messageStart, rateLimit, toolBlock } from './support/fake-query.mjs'
+import { TOOL_USE_ID_META, classOf, load, problemsWith } from './support/wire-contract.mjs'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import {
@@ -135,13 +136,15 @@ class SdkAbortError extends Error {}
 
 const ABORTED = new SdkAbortError('Claude Code process aborted by user')
 
-/** The child a run speaks for: a stream the steps push into, with the counts the invariants read. */
-class ScriptedChild {
+/**
+ * The child a run speaks for: a fake CLI query the steps push into, with the hooks and counts the invariants read.
+ * Its queue, its stream events' envelope and its end are the fake's own; the hooks tell the world when the adapter
+ * reads, takes a message, or sees the stream end. `sent` keeps every message the steps made it say.
+ */
+class ScriptedChild extends FakeQuery {
   constructor() {
-    this.queue = []
-    this.waiting = []
-    this.finished = false
-    this.failure = undefined
+    super()
+    this.sent = []
     this.interrupts = 0
     this.hangs = false
     this.held = []
@@ -151,28 +154,22 @@ class ScriptedChild {
     this.onEndRead = () => {}
   }
 
-  push(message) {
-    const waiter = this.waiting.shift()
-    if (waiter !== undefined) {
-      this.onHandOut(message)
-      waiter.resolve({ value: message, done: false })
-    } else this.queue.push(message)
+  pushMessage(message) {
+    this.sent.push(message)
+    if (this.pending.length > 0) this.onHandOut(message)
+    super.pushMessage(message)
   }
 
-  event(event) { this.push({ type: 'stream_event', event }) }
-
   end() {
-    this.finished = true
-    const reading = this.waiting.splice(0)
-    for (const waiter of reading) waiter.resolve({ value: undefined, done: true })
-    if (reading.length > 0) this.onEndRead()
+    const reading = this.pending.length
+    super.end()
+    if (reading > 0) this.onEndRead()
   }
 
   crash(error) {
-    this.failure = error
-    const reading = this.waiting.splice(0)
-    for (const waiter of reading) waiter.reject(error)
-    if (reading.length > 0) this.onEndRead()
+    const reading = this.pending.length
+    super.crash(error)
+    if (reading > 0) this.onEndRead()
   }
 
   interrupt() {
@@ -187,25 +184,18 @@ class ScriptedChild {
   }
 
   [Symbol.asyncIterator]() {
+    const reader = super[Symbol.asyncIterator]()
     return {
+      ...reader,
       next: () => {
         this.onRead()
-        if (this.queue.length > 0) {
-          const message = this.queue.shift()
-          this.onHandOut(message)
-          return Promise.resolve({ value: message, done: false })
-        }
-        if (this.failure !== undefined) {
-          this.onEndRead()
-          return Promise.reject(this.failure)
-        }
-        if (this.finished) {
-          this.onEndRead()
-          return Promise.resolve({ value: undefined, done: true })
-        }
-        return new Promise((resolve, reject) => { this.waiting.push({ resolve, reject }) })
+        const [message] = this.queue
+        const ends = message === undefined && (this.failure !== undefined || this.done)
+        const read = reader.next()
+        if (message !== undefined) this.onHandOut(message)
+        else if (ends) this.onEndRead()
+        return read
       },
-      return: () => Promise.resolve({ value: undefined, done: true }),
     }
   }
 }
@@ -360,13 +350,13 @@ class World {
    */
   endedWhileParked(query) {
     const { child } = query
-    return query.quiet && (query.endTaken || !this.reads(query.holder)) && child.queue.length === 0 && (child.finished || child.failure !== undefined)
+    return query.quiet && (query.endTaken || !this.reads(query.holder)) && child.queue.length === 0 && (child.done || child.failure !== undefined)
   }
 
   /** The first interrupt of a stored query whose child has not ended cuts off the call still reading it. */
   noteInterrupt(query) {
     const reader = query.holder
-    if (query.stored && query.child.interrupts === 1 && !query.child.finished && this.reads(reader)) query.cutOff = reader
+    if (query.stored && query.child.interrupts === 1 && !query.child.done && this.reads(reader)) query.cutOff = reader
   }
 
   /** A stored query starts only for a call offered the tool server, the newest on its key, and once the key's old child is gone. */
@@ -411,7 +401,7 @@ class World {
   takeable() {
     return KEYS.flatMap(key => {
       const query = this.queries.find(entry => entry.stored && this.keyOf(entry) === key && this.isLive(entry))
-      if (query === undefined || query.child.finished || query.child.queue.length > 0 || this.endedWhileParked(query)) return []
+      if (query === undefined || query.child.done || query.child.queue.length > 0 || this.endedWhileParked(query)) return []
       const history = this.historyOf(key)
       const tail = history.slice(history.findLastIndex(message => message.role === 'assistant') + 1)
       if (tail.some(message => message.role !== 'tool' && message.role !== 'developer')) return []
@@ -424,7 +414,7 @@ class World {
   lapsable() {
     return KEYS.flatMap(key => {
       const query = this.queries.find(entry => entry.stored && this.keyOf(entry) === key && this.isLive(entry))
-      if (query === undefined || !query.quiet || this.reads(query.holder) || query.child.finished || query.child.failure !== undefined || query.child.queue.length > 0) return []
+      if (query === undefined || !query.quiet || this.reads(query.holder) || query.child.done || query.child.failure !== undefined || query.child.queue.length > 0) return []
       const history = this.historyOf(key)
       const tail = history.slice(history.findLastIndex(message => message.role === 'assistant') + 1)
       if (tail.some(message => message.role !== 'tool' && message.role !== 'developer')) return []
@@ -453,7 +443,7 @@ class World {
     ]
     const open = KEYS.filter(candidate => this.unanswered(candidate).length > 0)
     const resumable = KEYS.filter(candidate => this.resumable(candidate))
-    const listening = this.queries.filter(query => !query.child.finished && query.child.failure === undefined)
+    const listening = this.queries.filter(query => !query.child.done && query.child.failure === undefined)
     const asking = this.queries.filter(query => query.stored && query.announced.some(id => !query.dispatched.has(id)))
     const hangable = this.queries.filter(query => !query.child.hangs && this.isLive(query))
     const releasable = this.queries.filter(query => query.child.held.length > 0)
@@ -564,7 +554,7 @@ class World {
     for (const query of this.queries) {
       const call = query.holder
       const { child } = query
-      if (call.spec.signal === index && this.reads(call) && this.isLive(query) && child.queue.length === 0 && child.waiting.length > 0
+      if (call.spec.signal === index && this.reads(call) && this.isLive(query) && child.queue.length === 0 && child.pending.length > 0
         && !this.holdsUnreportedRound(query)) {
         call.abortedWhileWaiting = true
       }
@@ -701,10 +691,7 @@ class World {
   }
 
   text(query) {
-    query.child.event({ type: 'content_block_start', index: 0, content_block: { type: 'text' } })
-    query.child.event({ type: 'content_block_delta', index: 0, delta: { text: 'said' } })
-    query.child.event({ type: 'content_block_stop', index: 0 })
-    query.child.event({ type: 'message_stop' })
+    query.child.pushText('said')
   }
 
   /**
@@ -722,23 +709,18 @@ class World {
     if (piece === 'start') {
       const serial = this.next()
       script.usage = { inputTokens: 1000 + serial, outputTokens: serial, cacheReadTokens: 2000 + serial, cacheWriteTokens: 3000 + serial }
-      query.child.event({
-        type: 'message_start',
-        message: { usage: {
-          input_tokens: script.usage.inputTokens, output_tokens: script.usage.outputTokens,
-          cache_read_input_tokens: script.usage.cacheReadTokens, cache_creation_input_tokens: script.usage.cacheWriteTokens,
-        } },
-      })
+      query.child.push(messageStart({
+        input_tokens: script.usage.inputTokens, output_tokens: script.usage.outputTokens,
+        cache_read_input_tokens: script.usage.cacheReadTokens, cache_creation_input_tokens: script.usage.cacheWriteTokens,
+      }))
     } else if (piece === 'block') {
       const index = script.blocks
       script.blocks += 1
-      query.child.event({ type: 'content_block_start', index, content_block: { type: 'tool_use', id: script.ids[index], name: 'mcp__harness-tools__alpha' } })
-      query.child.event({ type: 'content_block_delta', index, delta: { partial_json: '{}' } })
-      query.child.event({ type: 'content_block_stop', index })
+      for (const event of toolBlock(script.ids[index], index)) query.child.push(event)
     } else {
       const end = { type: 'message_stop' }
       query.rounds.push({ ids: script.ids, end, handedOut: false, usage: script.usage })
-      query.child.event(end)
+      query.child.push(end)
       query.announced.push(...script.ids)
       query.script = undefined
     }
@@ -833,22 +815,19 @@ class World {
 
   /** A message the reader skips; the adapter's watch looks past it and the world settles before the next step. */
   async murmur(query, which) {
-    query.child.push(MURMURS[which % MURMURS.length])
+    query.child.pushMessage(MURMURS[which % MURMURS.length])
     await settle()
   }
 
   limit(query) {
-    query.child.push({
-      type: 'rate_limit_event', uuid: 'u', session_id: 's',
-      rate_limit_info: {
-        status: 'rejected', rateLimitType: HOLD_WINDOWS[this.hold], overageStatus: 'rejected',
-        resetsAt: Math.floor((Date.now() + HOUR_MS) / 1000), isUsingOverage: false,
-      },
-    })
+    query.child.pushMessage(rateLimit({
+      status: 'rejected', rateLimitType: HOLD_WINDOWS[this.hold], overageStatus: 'rejected',
+      resetsAt: Math.floor((Date.now() + HOUR_MS) / 1000), isUsingOverage: false,
+    }))
   }
 
   failure(query) {
-    query.child.push({ type: 'result', subtype: 'success', is_error: true, api_error_status: 500, result: 'the API failed' })
+    query.child.pushMessage(failedResult('the API failed', 500))
   }
 
   dispatch(query, which) {
@@ -860,7 +839,7 @@ class World {
     void (async () => {
       try {
         const client = await this.clientFor(query)
-        const result = await client.callTool({ name: 'alpha', arguments: {}, _meta: { 'claudecode/toolUseId': id } })
+        const result = await client.callTool({ name: 'alpha', arguments: {}, _meta: { [TOOL_USE_ID_META]: id } })
         handler.state = 'answered'
         handler.text = result.content[0].text
       } catch (error) {
@@ -1216,7 +1195,7 @@ class World {
 const PAUSES = fc.constantFrom('settle', 0, 1, 2, 4)
 
 const MOVE_WEIGHTS = {
-  call: 40, resume: 15, toolUse: 26, advance: 5, takeover: 56, retake: 12, lapse: 34, linger: 11, outrun: 9, murmur: 8, dispatch: 14, answer: 10, text: 4, say: 19,
+  call: 40, resume: 15, toolUse: 26, advance: 5, takeover: 56, retake: 12, lapse: 37, linger: 11, outrun: 10, murmur: 8, dispatch: 14, answer: 10, text: 4, say: 19,
   toolless: 3, detached: 3, exit: 3, hang: 4, release: 5, abort: 6, limit: 2, develop: 1, dispose: 1, crash: 1, failure: 1,
 }
 
@@ -1235,7 +1214,7 @@ const SCENARIO = fc.record({
   hold: fc.constantFrom('opus', 'sonnet', 'all'),
   ending: fc.constantFrom('abort', 'dispose'),
   abortEnds: fc.constantFrom('end', 'reject'),
-  steps: fc.array(STEP, { minLength: 1, maxLength: 40, size: 'max' }),
+  steps: fc.array(STEP, { minLength: 1, maxLength: 44, size: 'max' }),
 })
 
 /** How many murmurs a lapse's child sends before it ends; the step's `stop` picks one. */
@@ -1346,3 +1325,28 @@ for (const [name, steps, afterEnd] of REGRESSIONS) {
     else assert.ok(found.every(call => call.endedUnderReader), 'the earlier call had already reported the round')
   })
 }
+
+/** Every kind of thing a child says, once: a round of tool calls, each murmur, a text turn, a rate-limit stop and a failed result. */
+const CHILD_SAYS_EVERYTHING = [
+  step('call'),
+  step('toolUse'),
+  step('answer'),
+  ...MURMURS.map((_, stop) => step('murmur', { stop })),
+  step('text'),
+  step('limit'),
+  step('failure'),
+]
+
+/** The classes of message the scenario above makes the child say; a move that says nothing, or a new class, fails the test. */
+const CLASSES_THE_CHILD_SAYS = [
+  'assistant', 'rate_limit_event', 'result/success', 'stream_event/content_block_delta/input_json_delta',
+  'stream_event/content_block_delta/text_delta', 'stream_event/content_block_start/text', 'stream_event/content_block_start/tool_use',
+  'stream_event/content_block_stop', 'stream_event/message_start', 'stream_event/message_stop', 'system/status', 'tool_progress', 'user',
+]
+
+test('every message the child says is of a shape the recorded wire shows', async () => {
+  const { world: played } = await play({ hold: 'opus', ending: 'abort', abortEnds: 'end', steps: CHILD_SAYS_EVERYTHING })
+  const said = played.queries.flatMap(query => query.child.sent)
+  assert.deepEqual([...new Set(said.flatMap(problemsWith))], [])
+  assert.deepEqual([...new Set(said.map(classOf))].sort(), CLASSES_THE_CHILD_SAYS, 'the child said something other than CLASSES_THE_CHILD_SAYS: a move that says nothing here is not held to the wire')
+})
