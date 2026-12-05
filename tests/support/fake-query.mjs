@@ -68,6 +68,11 @@ export const HEARTBEAT = {
   elapsed_time_seconds: 30, heartbeat: true, uuid: 'beat', session_id: 'session',
 }
 
+/** How the CLI ends a turn that finished: a success result that is not an error and completed. */
+export const cleanResult = (text = '') => ({
+  type: 'result', subtype: 'success', is_error: false, result: text, terminal_reason: 'completed',
+})
+
 /** One fake CLI query: a stream the test pushes events into, plus its teardown. */
 export class FakeQuery {
   constructor() {
@@ -118,6 +123,36 @@ export class FakeQuery {
   pushTextThenToolCall(text, { id, name }) {
     for (const event of [...textBlock(text, 0), ...toolBlock(id, 1, name)]) this.push(event)
     this.push({ type: 'message_stop' })
+  }
+
+  /** The init message every query of the CLI starts with: the session id the CLI gives it. */
+  pushInit(sessionId = SESSION_ID) {
+    this.serial += 1
+    this.pushMessage({ type: 'system', subtype: 'init', session_id: sessionId, uuid: uuidOf(this.serial) })
+  }
+
+  /** The echo of a user message the host wrote to the CLI's input, sent when the CLI takes it into a request (`replay-user-messages`). */
+  pushReplay(uuid, text) {
+    this.pushMessage({
+      type: 'user', message: { role: 'user', content: [{ type: 'text', text }] },
+      parent_tool_use_id: null, session_id: SESSION_ID, uuid, isReplay: true,
+    })
+  }
+
+  /** The CLI answering a tool call itself: the user message it sends when the call needs no result from the host. */
+  pushOwnToolResult(id, text) {
+    this.serial += 1
+    this.pushMessage({
+      type: 'user', message: { role: 'user', content: [{ tool_use_id: id, type: 'tool_result', content: [{ type: 'text', text }] }] },
+      parent_tool_use_id: null, session_id: SESSION_ID, uuid: uuidOf(this.serial), timestamp: '2000-01-01T00:00:00.000Z',
+      tool_use_result: [{ type: 'text', text }],
+      tool_result_meta: [{ id, permission_decision: { decision: 'accept', source: 'config', reason_type: 'mode' } }],
+    })
+  }
+
+  /** A turn that finished: the result that tells the adapter its query has nothing more to say. */
+  pushClean(text = '') {
+    this.pushMessage(cleanResult(text))
   }
 
   end() {

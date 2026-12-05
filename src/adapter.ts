@@ -1,14 +1,22 @@
 
+import { randomUUID } from 'node:crypto'
+import type { UUID } from 'node:crypto'
 import { query } from '@anthropic-ai/claude-agent-sdk'
-import { LlmAdapter, LlmError, QUOTA_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
+import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
+import { BlockAssembler, LlmAdapter, LlmError, QUOTA_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
 import type {
   ContentBlock, GenerateOptions, LlmModelInfo, LlmProviderInfo,
-  LlmResolvedModelInfo, RequestMessage, StreamChunk, TokenUsage, ToolSchema,
+  LlmResolvedModelInfo, RequestMessage, StreamChunk, TokenUsage, ToolResultMessage, ToolSchema,
 } from '@deepseek-ai/dsh-llm'
 import { MODELS, offeredEffort, cliModelId, contextWindowFor, reasoningFor } from './models.ts'
 import { createToolServer } from './tools.ts'
-import type { McpResult } from './tools.ts'
 import { BridgeSession, SessionStore } from './session.ts'
+import {
+  ResumeMiss, answeredCalls, cleanResult, describePlan, fingerprintOf, fresh, initSession, isResumeMiss, planFor, replayedUuid, seenOf,
+} from './continuity.ts'
+import type {
+  DeliverPlan, Entry, Fingerprint, FreshPlan, ResumePlan, SessionRecord, ToolEntry,
+} from './continuity.ts'
 import type { BridgeConfig } from './config.ts'
 import {
   OUT_OF_EXTRA_USAGE_MESSAGE, classifyRateLimit, decide, isOutOfExtraUsage, resetOf, windowModelOf,
@@ -93,9 +101,42 @@ const PROMPT_NOTE = [
   '</dsh_note>',
 ].join('\n')
 
-const promptFrom = (messages: readonly RequestMessage[]): string => {
+interface Conversation {
+  readonly instructions: readonly string[]
+  readonly entries: readonly Entry[]
+}
+
+const bodyEntry = (element: 'user' | 'assistant', content: readonly ContentBlock[]): Entry | undefined => {
+  const body = linesOf(content, inText, block => block.type === 'tool-call'
+    ? `<tool_call id="${inAttribute(String(block.id))}" name="${inAttribute(block.name)}">${inText(block.arguments)}</tool_call>`
+    : omittedMarker(block)).join('\n')
+  return body ? { role: element, text: `<${element}>\n${body}\n</${element}>` } : undefined
+}
+
+const assistantEntries = (chunks: readonly StreamChunk[]): Entry[] => {
+  const assembler = new BlockAssembler()
+  for (const chunk of chunks) assembler.push(chunk)
+  const entry = bodyEntry('assistant', assembler.blocks())
+  return entry === undefined ? [] : [entry]
+}
+
+const toolEntry = (message: ToolResultMessage): ToolEntry => {
+  const status = message.isError === true ? 'error' : 'ok'
+  const id = String(message.toolCallId)
+  return {
+    role: 'tool',
+    id,
+    text: `<tool_result id="${inAttribute(id)}" status="${status}">\n${toolOutputOf(message.content, inText)}\n</tool_result>`,
+    result: {
+      content: [{ type: 'text', text: toolOutputOf(message.content, asWritten) }],
+      ...(message.isError === true ? { isError: true } : {}),
+    },
+  }
+}
+
+const splitMessages = (messages: readonly RequestMessage[]): Conversation => {
   const instructions: string[] = []
-  const entries: string[] = []
+  const entries: Entry[] = []
   for (const message of messages) {
     if (message.role === 'developer') continue
     if (message.role === 'system') {
@@ -104,23 +145,29 @@ const promptFrom = (messages: readonly RequestMessage[]): string => {
       continue
     }
     if (message.role === 'tool') {
-      const status = message.isError === true ? 'error' : 'ok'
-      const output = toolOutputOf(message.content, inText)
-      entries.push(`<tool_result id="${inAttribute(String(message.toolCallId))}" status="${status}">\n${output}\n</tool_result>`)
+      entries.push(toolEntry(message))
       continue
     }
-    const body = linesOf(message.content, inText, block => block.type === 'tool-call'
-      ? `<tool_call id="${inAttribute(String(block.id))}" name="${inAttribute(block.name)}">${inText(block.arguments)}</tool_call>`
-      : omittedMarker(block)).join('\n')
-    if (!body) continue
-    const element = message.role === 'assistant' ? 'assistant' : 'user'
-    entries.push(`<${element}>\n${body}\n</${element}>`)
+    const entry = bodyEntry(message.role === 'assistant' ? 'assistant' : 'user', message.content)
+    if (entry !== undefined) entries.push(entry)
   }
+  return { instructions, entries }
+}
+
+const freshPrompt = ({ instructions, entries }: Conversation): string => {
   const parts: string[] = []
   if (instructions.length > 0) parts.push(`<dsh_instructions>\n${inText(instructions.join('\n\n'))}\n</dsh_instructions>`)
-  parts.push(`<conversation>\n${entries.join('\n')}\n</conversation>`, PROMPT_NOTE)
+  parts.push(`<conversation>\n${entries.map(entry => entry.text).join('\n')}\n</conversation>`, PROMPT_NOTE)
   return parts.join('\n\n')
 }
+
+const inputMessage = (texts: readonly string[], uuid: UUID): SDKUserMessage => ({
+  type: 'user',
+  message: { role: 'user', content: texts.map(text => ({ type: 'text', text })) },
+  parent_tool_use_id: null,
+  uuid,
+  priority: 'next',
+})
 
 const usageFrom = (raw: Record<string, unknown> | undefined): TokenUsage => {
   const n = (key: string): number => (typeof raw?.[key] === 'number' ? raw[key] : 0)
@@ -197,41 +244,38 @@ const effortFor = (options: GenerateOptions): string | undefined => {
   )
 }
 
-const needsFreshQuery = (message: RequestMessage): boolean =>
-  message.role !== 'tool' && message.role !== 'developer'
+interface Launch {
+  readonly plan: FreshPlan | ResumePlan
+  readonly fingerprint: Fingerprint
+}
 
-const resultsFor = (
-  messages: readonly RequestMessage[],
-  wanted: ReadonlySet<string>,
-): Map<string, McpResult> => {
-  const found = new Map<string, McpResult>()
-  const tail = messages.slice(messages.findLastIndex(entry => entry.role === 'assistant') + 1)
-  if (tail.some(needsFreshQuery)) return found
-  for (const message of tail) {
-    if (message.role !== 'tool') continue
-    const id = String(message.toolCallId)
-    if (!wanted.has(id) || found.has(id)) continue
-    found.set(id, {
-      content: [{ type: 'text', text: toolOutputOf(message.content, asWritten) }],
-      ...(message.isError === true ? { isError: true } : {}),
-    })
-  }
-  return found
+interface Turn {
+  readonly record: SessionRecord
+  readonly resumed: boolean
+}
+
+interface Started {
+  readonly session: BridgeSession
+  readonly turn: Turn | undefined
 }
 
 export class ClaudeBridgeAdapter extends LlmAdapter {
   private readonly sessions = new SessionStore()
+  private readonly records = new Map<string, SessionRecord>()
   private hold: { readonly until: number; readonly refusal: string; readonly family: string | undefined } | undefined
 
   private readonly config: BridgeConfig
+  private readonly log: ((line: string) => void) | undefined
 
-  constructor(config: BridgeConfig) {
+  constructor(config: BridgeConfig, log?: (line: string) => void) {
     super()
     this.config = config
+    this.log = log
   }
 
   async dispose(): Promise<void> {
     await this.sessions.closeAll()
+    this.records.clear()
   }
 
   override providerInfo(provider: string): LlmProviderInfo {
@@ -267,40 +311,75 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
   }
 
   async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    yield * this.serve(options, false)
+  }
+
+  private async * serve(options: GenerateOptions, afterMiss: boolean): AsyncIterable<StreamChunk> {
     options.signal?.throwIfAborted()
     const key = String(options.sessionId ?? 'default')
 
     const tools = options.purpose === undefined ? options.tools ?? [] : []
-    const store = tools.length > 0
-    if (!store) {
-      yield * this.consume(key, await this.begin(key, options, tools), options, store)
+    const conversation = splitMessages(options.messages)
+    const effort = effortFor(options)
+    if (tools.length === 0) {
+      const { session } = await this.begin(key, options, tools, conversation, effort, undefined)
+      yield * this.consume(key, session, options)
       return
     }
 
-    const existing = this.sessions.get(key)
-    if (existing !== undefined && existing.resumable) {
-      const results = resultsFor(options.messages, existing.expected)
-      if (results.size > 0) {
-        existing.unwatchCancel()
-        for (const [id, result] of results) existing.deliver(id, result)
-        yield * this.consume(key, existing, options, store)
-        return
-      }
+    const fingerprint = fingerprintOf({
+      model: cliModelId(options.model, this.config.longContext === true),
+      effort,
+      cwd: this.config.cwd ?? process.cwd(),
+      instructions: conversation.instructions,
+      system: options.system,
+      tools,
+    })
+    const plan = afterMiss ? fresh('miss-fallback') : planFor(this.records.get(key), fingerprint, conversation.entries)
+    this.log?.(describePlan(plan, key))
+    if (plan.mode === 'deliver') {
+      const { record } = plan
+      record.query.unwatchCancel()
+      this.send(record, plan)
+      yield * this.consume(key, record.query, options, { record, resumed: false })
+      return
     }
 
     const claim = this.sessions.claim(key)
+    const existing = this.sessions.get(key)
+    this.records.delete(key)
     if (existing !== undefined) await this.sessions.drop(key, existing)
     const closing = this.sessions.pendingClose(key)
     if (closing !== undefined) await closing
     if (!this.sessions.redeem(key, claim)) throw closedStream()
-    yield * this.consume(key, await this.begin(key, options, tools), options, store)
+    try {
+      const { session, turn } = await this.begin(key, options, tools, conversation, effort, { plan, fingerprint })
+      yield * this.consume(key, session, options, turn)
+      return
+    } catch (error) {
+      if (!(error instanceof ResumeMiss)) throw error
+    }
+    yield * this.serve(options, true)
+  }
+
+  private send(record: SessionRecord, plan: DeliverPlan): void {
+    const { query: session } = record
+    if (plan.users.length > 0) {
+      const uuid = randomUUID()
+      record.awaitAck.set(uuid, plan.users)
+      session.input.write(inputMessage(plan.users.map(entry => entry.text), uuid))
+    }
+    for (const entry of plan.results) session.deliver(entry.id, entry.result)
+    record.seen.push(...seenOf(plan.results))
+    record.sentCalls = plan.results.map(entry => entry.id)
+    record.state = { kind: 'running' }
   }
 
   private async begin(
     key: string, options: GenerateOptions, tools: readonly ToolSchema[],
-  ): Promise<BridgeSession> {
+    conversation: Conversation, effort: string | undefined, launch: Launch | undefined,
+  ): Promise<Started> {
     options.signal?.throwIfAborted()
-    const effort = effortFor(options)
     if (this.hold !== undefined) {
       if (Date.now() >= this.hold.until) this.hold = undefined
       else if (this.hold.family === undefined || options.model.includes(this.hold.family)) {
@@ -315,8 +394,10 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
 
     const longContext = this.config.longContext === true
     const controller = new AbortController()
+    const resumed = launch?.plan.mode === 'resume' ? launch.plan : undefined
+    const record = launch === undefined ? undefined : this.recordFor(session, launch, conversation)
     const sdk = query({
-      prompt: promptFrom(options.messages),
+      prompt: record === undefined ? freshPrompt(conversation) : session.input,
       options: {
         abortController: controller,
         cwd: this.config.cwd ?? process.cwd(),
@@ -333,8 +414,10 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
           model: cliModelId(options.model, longContext),
           'strict-mcp-config': null,
           'thinking-display': 'summarized',
+          ...(record === undefined ? {} : { 'replay-user-messages': null }),
         },
         ...(effort === undefined ? {} : { effort }),
+        ...(resumed === undefined ? {} : { resume: resumed.cliSession }),
         ...(server === undefined ? {} : { mcpServers: { [server.config.name]: server.config } }),
         ...(this.config.pathToClaudeCodeExecutable === undefined
           ? {}
@@ -345,25 +428,63 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     session.iterator = (sdk as AsyncIterable<unknown>)[Symbol.asyncIterator]()
     session.interrupt = async () => { await (sdk as { interrupt?: () => Promise<void> }).interrupt?.() }
     session.abort = () => controller.abort()
-    return session
+    if (record === undefined) return { session, turn: undefined }
+    this.records.set(key, record)
+    return { session, turn: { record, resumed: resumed !== undefined } }
+  }
+
+  private recordFor(session: BridgeSession, { plan, fingerprint }: Launch, conversation: Conversation): SessionRecord {
+    const resumed = plan.mode === 'resume' ? plan : undefined
+    const record: SessionRecord = {
+      fingerprint,
+      query: session,
+      cliSession: resumed?.cliSession,
+      seen: resumed === undefined ? seenOf(conversation.entries) : [...resumed.record.seen],
+      state: { kind: 'running' },
+      sentCalls: [],
+      awaitAck: new Map(),
+    }
+    const uuid = randomUUID()
+    if (resumed !== undefined) record.awaitAck.set(uuid, resumed.users)
+    const texts = resumed === undefined ? [freshPrompt(conversation)] : resumed.users.map(entry => entry.text)
+    session.input.write(inputMessage(texts, uuid))
+    return record
+  }
+
+  private noteMessage(record: SessionRecord, message: unknown): void {
+    record.cliSession = initSession(message) ?? record.cliSession
+    const uuid = replayedUuid(message)
+    const echoed = uuid === undefined ? undefined : record.awaitAck.get(uuid)
+    if (uuid === undefined || echoed === undefined) return
+    record.awaitAck.delete(uuid)
+    record.seen.push(...seenOf(echoed))
+  }
+
+  private forget(key: string, record: SessionRecord): void {
+    if (this.records.get(key) === record) this.records.delete(key)
+  }
+
+  private closeTakeChecks(key: string, record: SessionRecord): boolean {
+    if (record.sentCalls.some(id => !record.query.taken.has(id)) || record.awaitAck.size > 0) this.forget(key, record)
+    return this.records.get(key) === record
   }
 
   private async * consume(
-    key: string, session: BridgeSession, options: GenerateOptions, store: boolean,
+    key: string, session: BridgeSession, options: GenerateOptions, turn?: Turn,
   ): AsyncIterable<StreamChunk> {
     const reading = session.startReading()
     if (reading === undefined) throw closedStream()
 
     const { round } = session
-    let parked = false
+    const record = turn?.record
+    let streamed = false
+    let clean = false
     const onAbort = (): void => {
       if (session.holds(reading)) session.kill()
     }
     options.signal?.addEventListener('abort', onAbort, { once: true })
 
     try {
-      if (round.sawToolCall) yield * [...round.surfaced]
-      else round.restart()
       while (true) {
         options.signal?.throwIfAborted()
         let step: IteratorResult<unknown> | undefined
@@ -376,13 +497,20 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         if (step.done === true) break
         const message = step.value as Record<string, unknown>
 
+        if (record !== undefined) this.noteMessage(record, message)
+        if (turn?.resumed === true && !streamed && isResumeMiss(message)) throw new ResumeMiss()
         const verdict = judge(message, this.config.allowExtraUsage === true)
         if (verdict.kind === 'refuse') {
           const { error, hold } = verdict.refusal
           if (hold !== undefined) this.holdUntil(hold.refusal, hold.resetMs, hold.family)
           throw error
         }
+        if (message['type'] === 'result') {
+          clean = record !== undefined && this.closeTakeChecks(key, record) && cleanResult(message)
+          break
+        }
         if (verdict.kind === 'ignore') continue
+        streamed = true
         const event = message['event'] as Record<string, unknown> | undefined
         if (event === undefined) continue
 
@@ -393,7 +521,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
           round.parts.length = 0
           if (block?.['type'] === 'tool_use') {
             round.sawToolCall = true
-            if (!store) { round.index = undefined; continue }
+            if (record === undefined) { round.index = undefined; continue }
             const call = { id: toolUseField(block, 'id'), name: session.toolNames(toolUseField(block, 'name')) }
             round.kind = 'tool-call'
             round.call = call
@@ -459,6 +587,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         if (event['type'] === 'message_start') {
           const inner = event['message'] as Record<string, unknown> | undefined
           round.usage = usageFrom(inner?.['usage'] as Record<string, unknown> | undefined)
+          if (record !== undefined) this.closeTakeChecks(key, record)
           continue
         }
 
@@ -478,12 +607,17 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         }
 
         if (event['type'] === 'message_stop' && round.sawToolCall) {
-          if (!store) break
+          if (record === undefined) break
           const usage = round.usage ?? { inputTokens: 0, outputTokens: 0 }
-          session.expect(round.announced)
+          if (this.closeTakeChecks(key, record)) {
+            record.seen.push(...seenOf(assistantEntries(round.surfaced)))
+            record.state = { kind: 'parked', calls: [...round.announced] }
+            session.watchParked(skipped => {
+              session.noteAnswered(answeredCalls(skipped))
+              return judge(skipped, this.config.allowExtraUsage === true).kind === 'ignore'
+            })
+          }
           round.clear()
-          parked = true
-          session.watchParked(message => judge(message, this.config.allowExtraUsage === true).kind === 'ignore')
           yield { type: 'usage', usage }
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
           return
@@ -495,17 +629,33 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     } finally {
       options.signal?.removeEventListener('abort', onAbort)
       if (session.holds(reading)) {
-        if (parked) {
-          session.watchCancel(options.signal, () => { void this.sessions.drop(key, session) })
+        const own = record !== undefined && this.records.get(key) === record ? record : undefined
+        if (own?.state.kind === 'parked') {
+          session.watchCancel(options.signal, () => {
+            this.forget(key, own)
+            void this.sessions.drop(key, session)
+          })
         } else {
+          if (own !== undefined && !clean) this.forget(key, own)
           await this.sessions.drop(key, session)
         }
       }
     }
 
-    options.signal?.throwIfAborted()
-    yield { type: 'usage', usage: round.usage ?? { inputTokens: 0, outputTokens: 0 } }
-    yield { type: 'finish', reason: { kind: 'stop' } }
+    const closing = clean ? record : undefined
+    let committed = false
+    try {
+      options.signal?.throwIfAborted()
+      yield { type: 'usage', usage: round.usage ?? { inputTokens: 0, outputTokens: 0 } }
+      if (closing !== undefined) {
+        closing.seen.push(...seenOf(assistantEntries(round.surfaced)))
+        closing.state = { kind: 'idle' }
+        committed = true
+      }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    } finally {
+      if (closing !== undefined && !committed) this.forget(key, closing)
+    }
   }
 
   private holdUntil(refusal: string, resetMs: number | undefined, family: string | undefined): void {

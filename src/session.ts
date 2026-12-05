@@ -1,4 +1,5 @@
 
+import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import type { StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { McpResult } from './tools.ts'
 
@@ -25,6 +26,46 @@ const withTimeout = async (work: Promise<void>, ms: number): Promise<void> => {
     await Promise.race([work.catch(() => {}), expiry])
   } finally {
     if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+export class UserInput implements AsyncIterable<SDKUserMessage> {
+  private readonly queued: SDKUserMessage[] = []
+  private waiting: ((step: IteratorResult<SDKUserMessage>) => void) | undefined
+  private ended = false
+
+  write(message: SDKUserMessage): void {
+    if (this.ended) return
+    if (this.waiting === undefined) {
+      this.queued.push(message)
+      return
+    }
+    const wake = this.waiting
+    this.waiting = undefined
+    wake({ value: message, done: false })
+  }
+
+  end(): void {
+    this.ended = true
+    this.queued.length = 0
+    const wake = this.waiting
+    this.waiting = undefined
+    wake?.({ value: undefined, done: true })
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<SDKUserMessage> {
+    return {
+      next: () => {
+        const message = this.queued.shift()
+        if (message !== undefined) return Promise.resolve({ value: message, done: false })
+        if (this.ended) return Promise.resolve({ value: undefined, done: true })
+        return new Promise(resolve => { this.waiting = resolve })
+      },
+      return: () => {
+        this.end()
+        return Promise.resolve({ value: undefined, done: true })
+      },
+    }
   }
 }
 
@@ -92,7 +133,9 @@ export class BridgeSession {
   private readonly waiting = new Map<string, Waiter>()
   private readonly delivered = new Map<string, McpResult>()
   readonly outstanding = new Set<string>()
-  readonly expected = new Set<string>()
+  readonly taken = new Set<string>()
+  readonly answered = new Set<string>()
+  readonly input = new UserInput()
   readonly round = new Round()
 
   iterator: AsyncIterator<unknown> | undefined
@@ -100,12 +143,13 @@ export class BridgeSession {
   abort: (() => void) | undefined
   toolNames: (sdkName: string) => string = sdkName => sdkName
 
-  expect(ids: Iterable<string>): void {
-    for (const id of ids) this.expected.add(id)
+  noteAnswered(ids: Iterable<string>): void {
+    for (const id of ids) this.answered.add(id)
   }
 
   awaitResult(toolUseId: string): Promise<McpResult> {
     if (this.state.kind === 'closed') return Promise.resolve(ended())
+    this.taken.add(toolUseId)
     this.outstanding.add(toolUseId)
     const early = this.delivered.get(toolUseId)
     if (early !== undefined) {
@@ -119,7 +163,6 @@ export class BridgeSession {
   deliver(toolUseId: string, result: McpResult): boolean {
     const waiter = this.waiting.get(toolUseId)
     this.outstanding.delete(toolUseId)
-    this.expected.delete(toolUseId)
     if (waiter === undefined) {
       this.delivered.set(toolUseId, result)
       return false
@@ -153,12 +196,8 @@ export class BridgeSession {
     return true
   }
 
-  get awaitingResults(): boolean {
-    return this.expected.size > 0 || this.waiting.size > 0 || this.outstanding.size > 0
-  }
-
-  get resumable(): boolean {
-    return !this.gone && this.awaitingResults
+  get alive(): boolean {
+    return !this.gone && this.state.kind === 'open'
   }
 
   watchParked(readerSkips: (message: unknown) => boolean): void {
@@ -195,6 +234,7 @@ export class BridgeSession {
   async close(): Promise<void> {
     this.unwatchCancel()
     this.state = { kind: 'closed' }
+    this.input.end()
     this.reading?.supersede()
     for (const [id, waiter] of this.waiting) {
       waiter(ended())
@@ -203,7 +243,6 @@ export class BridgeSession {
     this.waiting.clear()
     this.delivered.clear()
     this.outstanding.clear()
-    this.expected.clear()
     const stop = this.interrupt
     const kill = this.abort
     this.interrupt = undefined

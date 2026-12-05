@@ -1,5 +1,14 @@
+import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm';
 import type { McpResult } from './tools.ts';
+export declare class UserInput implements AsyncIterable<SDKUserMessage> {
+    private readonly queued;
+    private waiting;
+    private ended;
+    write(message: SDKUserMessage): void;
+    end(): void;
+    [Symbol.asyncIterator](): AsyncIterator<SDKUserMessage>;
+}
 export declare class Reading {
     readonly iterator: AsyncIterator<unknown>;
     private wake;
@@ -33,21 +42,22 @@ export declare class BridgeSession {
     private readonly waiting;
     private readonly delivered;
     readonly outstanding: Set<string>;
-    readonly expected: Set<string>;
+    readonly taken: Set<string>;
+    readonly answered: Set<string>;
+    readonly input: UserInput;
     readonly round: Round;
     iterator: AsyncIterator<unknown> | undefined;
     interrupt: (() => Promise<void>) | undefined;
     abort: (() => void) | undefined;
     toolNames: (sdkName: string) => string;
-    expect(ids: Iterable<string>): void;
+    noteAnswered(ids: Iterable<string>): void;
     awaitResult(toolUseId: string): Promise<McpResult>;
     deliver(toolUseId: string, result: McpResult): boolean;
     startReading(): Reading | undefined;
     holds(reading: Reading): boolean;
     read(reading: Reading): Promise<IteratorResult<unknown> | undefined>;
     accept(reading: Reading): boolean;
-    get awaitingResults(): boolean;
-    get resumable(): boolean;
+    get alive(): boolean;
     watchParked(readerSkips: (message: unknown) => boolean): void;
     kill(): void;
     watchCancel(signal: AbortSignal | undefined, onCancel: () => void): void;

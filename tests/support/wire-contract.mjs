@@ -40,6 +40,8 @@ export const FIELDS_READ = [
   ...[['status', 'string'], ['rateLimitType', 'string'], ['overageStatus', 'string'], ['isUsingOverage', 'boolean'], ['resetsAt', 'number']]
     .map(([field, kind]) => ({ read: `${field} of the rate limit report`, source: 'sdk', carries: message => message.type === 'rate_limit_event', path: ['rate_limit_info', field], kind })),
   { read: 'subtype of a result', source: 'sdk', carries: message => message.type === 'result', path: ['subtype'], kind: 'string' },
+  { read: 'session id of an init', source: 'sdk', carries: message => message.type === 'system' && message.subtype === 'init', path: ['session_id'], kind: 'string' },
+  { read: 'content of a user message', source: 'sdk', carries: message => message.type === 'user', path: ['message', 'content'], kind: 'array' },
   { read: 'is_error of a result', source: 'sdk', carries: message => message.type === 'result', path: ['is_error'], kind: 'boolean' },
   { read: 'result text of a result', source: 'sdk', carries: message => message.type === 'result', path: ['result'], kind: 'string' },
   { read: 'terminal_reason of a result', source: 'sdk', carries: message => message.type === 'result', path: ['terminal_reason'], kind: 'string' },
@@ -53,6 +55,8 @@ export const FIELDS_READ = [
 
 /** Wire fields src/ reads that no recording carries yet. A recording that gains one must move it into FIELDS_READ. */
 export const UNRECORDED = [
+  { read: 'uuid of a replayed user message', source: 'sdk', carries: message => message.type === 'user' && message.isReplay === true, path: ['uuid'] },
+  { read: 'isReplay of a replayed user message', source: 'sdk', carries: message => message.type === 'user', path: ['isReplay'] },
   { read: 'errors of a result', source: 'sdk', carries: message => message.type === 'result', path: ['errors'] },
   { read: 'overageInUse of the rate limit report', source: 'sdk', carries: message => message.type === 'rate_limit_event', path: ['rate_limit_info', 'overageInUse'] },
   { read: 'overageResetsAt of the rate limit report', source: 'sdk', carries: message => message.type === 'rate_limit_event', path: ['rate_limit_info', 'overageResetsAt'] },
@@ -70,6 +74,7 @@ export const classOf = message => {
         : undefined
     return ['stream_event', event?.type, inner].filter(part => part !== undefined).join('/')
   }
+  if (message.type === 'user' && message.isReplay === true) return 'user/isReplay'
   return message.type === 'system' || message.type === 'result' ? `${message.type}/${message.subtype}` : String(message.type)
 }
 
@@ -143,6 +148,7 @@ const typingProblems = (message, name) => {
 export const UNRECORDED_CLASSES = [
   { kind: 'result/error_max_turns', typing: 'SDKResultError', reason: 'the CLI ends a query for its own reasons: no recorded run did' },
   { kind: 'result/error_during_execution', typing: 'SDKResultError', reason: 'the CLI ends a query for its own reasons: no recorded run did' },
+  { kind: 'user/isReplay', typing: 'SDKUserMessageReplay', reason: 'the recordings were made without replay-user-messages, which is what makes the CLI echo a user message it takes' },
   { kind: 'tool_progress', typing: 'SDKToolProgressMessage', reason: 'sent every 30 s while a tool call runs: the recorded tool calls answered at once' },
 ]
 
@@ -151,7 +157,7 @@ export const UNRECORDED_CLASSES = [
  * a rate-limit report carries. A stream event, which is most of what the fake sends, must carry every key
  * that all recorded messages of its class carry.
  */
-const PARTIAL_BY_DESIGN = ['result/success', 'rate_limit_event']
+const PARTIAL_BY_DESIGN = ['result/success', 'rate_limit_event', 'system/init']
 
 /** Every way a message can differ from the wire the recordings and typings show: an empty list conforms. */
 export const problemsWith = message => {

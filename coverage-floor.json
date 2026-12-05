@@ -15,6 +15,11 @@
       "branches": { "uncovered": 0 },
       "functions": { "uncovered": 0 }
     },
+    "src/continuity.ts": {
+      "lines": { "uncovered": 0 },
+      "branches": { "uncovered": 0 },
+      "functions": { "uncovered": 0 }
+    },
     "src/failure.ts": {
       "lines": { "uncovered": 0 },
       "branches": { "uncovered": 0 },

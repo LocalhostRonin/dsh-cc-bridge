@@ -25,7 +25,7 @@ import assert from 'node:assert/strict'
 import * as support from './support/fake-query.mjs'
 import { UNRECORDED_CLASSES, classOf, problemsWith, recorded, recordings, streamClassesOf, transitionsOf, typingOf } from './support/wire-contract.mjs'
 
-const { FakeQuery, HEARTBEAT, failedResult, messageDelta, messageStart, rateLimit, stoppedResult, textBlock, toolBlock } = support
+const { FakeQuery, HEARTBEAT, cleanResult, failedResult, messageDelta, messageStart, rateLimit, stoppedResult, textBlock, toolBlock } = support
 
 const TEST_TIMEOUT_MS = 3000
 const test = (name, body) => nodeTest(name, { timeout: TEST_TIMEOUT_MS }, body)
@@ -82,6 +82,10 @@ const SAMPLES = [
   { builders: ['failedResult'], turn: [failedResult('API Error: 500 Internal server error', 500)] },
   { builders: ['stoppedResult'], turn: [stoppedResult('error_max_turns'), stoppedResult('error_during_execution', ['the child crashed'])] },
   { builders: ['HEARTBEAT'], turn: [HEARTBEAT] },
+  { builders: ['FakeQuery.pushInit'], turn: sent(fake => fake.pushInit('00000000-0000-4000-8000-000000000001')) },
+  { builders: ['FakeQuery.pushReplay'], turn: sent(fake => fake.pushReplay('00000000-0000-4000-8000-0000000000aa', 'a queued entry')) },
+  { builders: ['FakeQuery.pushOwnToolResult'], turn: sent(fake => fake.pushOwnToolResult('toolu_A', 'answered by the CLI')) },
+  { builders: ['FakeQuery.pushClean', 'cleanResult'], turn: [...sent(fake => fake.pushClean('pong')), cleanResult('pong')] },
 ]
 
 const RAW = ['push', 'pushMessage']
@@ -108,13 +112,13 @@ const TURN_GAPS = {
 /** Classes of the recorded wire that no helper sends, and what stands in for each. */
 const NOT_SENT = [
   {
-    what: 'system messages (init, status, thinking_tokens)',
-    classes: ['system/init', 'system/status', 'system/thinking_tokens'],
+    what: 'system messages (status, thinking_tokens)',
+    classes: ['system/status', 'system/thinking_tokens'],
     reason: 'the adapter skips them, and the replay test feeds every recorded one through it',
   },
   {
-    what: 'assistant and user messages',
-    classes: ['assistant', 'user'],
+    what: 'assistant messages',
+    classes: ['assistant'],
     reason: 'the adapter skips them, and the replay test feeds every recorded one through it',
   },
   {

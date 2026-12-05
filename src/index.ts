@@ -12,7 +12,7 @@ export { ClaudeBridgeAdapter } from './adapter.ts'
 export const PROVIDER = 'claude-bridge'
 
 export function apply(ctx: Context, config: BridgeConfig = {}): void {
-  const adapter = new ClaudeBridgeAdapter(config)
+  const adapter = new ClaudeBridgeAdapter(config, line => ctx.logger.info('%s', line))
   ctx.effect(() => {
     const registration = ctx.llm.registerAdapter([PROVIDER], adapter)
     return () => {

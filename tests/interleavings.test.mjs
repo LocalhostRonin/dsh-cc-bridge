@@ -83,14 +83,14 @@ import { test, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { isDeepStrictEqual } from 'node:util'
 import { getEventListeners } from 'node:events'
-import { createHook, executionAsyncResource } from 'node:async_hooks'
+import { AsyncLocalStorage, createHook, executionAsyncResource } from 'node:async_hooks'
 import fc from 'fast-check'
 import { FakeQuery, HEARTBEAT, failedResult, messageStart, rateLimit, toolBlock } from './support/fake-query.mjs'
 import { TOOL_USE_ID_META, classOf, load, problemsWith } from './support/wire-contract.mjs'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import {
-  LlmError, QUOTA_EXCEEDED_CODE, ToolCallId, createAssistantMessage, createToolResultMessage,
+  BlockAssembler, LlmError, QUOTA_EXCEEDED_CODE, ToolCallId, createAssistantMessage, createToolResultMessage,
 } from '@deepseek-ai/dsh-llm'
 
 const FC_SEED_DEFAULT = 20261204
@@ -202,6 +202,9 @@ class ScriptedChild extends FakeQuery {
 
 let world
 
+/** Which call a query belongs to: the one whose stream() was running when the adapter started it. */
+const owners = new AsyncLocalStorage()
+
 /** The world's one macrotask is settle's setImmediate; the first other timer or Immediate to fire fails the run in progress. */
 const settling = new WeakSet()
 createHook({
@@ -226,6 +229,36 @@ const TOOL = name => ({
   parameters: { type: 'object', properties: {}, additionalProperties: false },
 })
 
+const assistantDescriptor = ids => `a:${[...ids].sort().join(',')}`
+
+/**
+ * What the oracle keeps of a message, to tell what a CLI session has seen from what the host holds: a developer
+ * message is not an entry, and a round's calls are told apart by their ids alone.
+ */
+const descriptorOf = message => {
+  if (message.role === 'user') return `u:${message.content[0].text}`
+  if (message.role === 'assistant') return assistantDescriptor(message.content.filter(block => block.type === 'tool-call').map(block => String(block.id)))
+  if (message.role === 'tool') return `t:${String(message.toolCallId)}`
+  return undefined
+}
+
+const descriptorsOf = messages => messages.map(descriptorOf).filter(descriptor => descriptor !== undefined)
+
+/**
+ * What the host holds beyond what a CLI session has seen, or undefined when the host's history does not start with
+ * it. A round's results are one run of the session's record and are compared as a set, the order the host appended
+ * them in being its own.
+ */
+const pastSeen = (seen, held) => {
+  for (let at = 0; at < seen.length;) {
+    let end = at + 1
+    if (seen[at].startsWith('t:')) while (end < seen.length && seen[end].startsWith('t:')) end += 1
+    if (end > held.length || !isDeepStrictEqual(seen.slice(at, end).sort(), held.slice(at, end).sort())) return undefined
+    at = end
+  }
+  return held.slice(seen.length)
+}
+
 /** One macrotask turn drains every microtask chain; no timer runs in the world (the hook above fails a run in which one does), so a second turn finds nothing left to do. */
 const settle = () => new Promise(resolve => { settling.add(setImmediate(resolve)) })
 const turns = async count => { for (let turn = 0; turn < count; turn += 1) await Promise.resolve() }
@@ -237,7 +270,7 @@ const finishedWith = (call, kind) => call.chunks.some(chunk => chunk.type === 'f
 
 class World {
   constructor(hold, abortEnds) {
-    this.adapter = new ClaudeBridgeAdapter({})
+    this.adapter = new ClaudeBridgeAdapter({}, line => this.log(line))
     this.hold = hold
     this.abortEnds = abortEnds
     this.queries = []
@@ -281,11 +314,13 @@ class World {
 
   spawn(prompt, options) {
     const child = new ScriptedChild()
+    const owner = owners.getStore()
     const query = {
-      number: this.queries.length + 1, prompt, options, child, tag: options.systemPrompt.append, aborted: false,
+      number: this.queries.length + 1, prompt, options, child, tag: owner.tag, aborted: false,
       stored: options.mcpServers !== undefined, announced: [], rounds: [], dispatched: new Set(), expected: new Set(), cutOff: undefined,
       script: undefined, handed: { start: false, block: false }, quiet: false, murmured: new Set(),
       roundUnaccepted: false, watching: false, endTaken: false,
+      model: owner.spec.model, seen: descriptorsOf(owner.messages), parkedCalls: undefined, sent: new Set(),
     }
     child.onInterrupt = () => this.noteInterrupt(query)
     child.onHandOut = message => this.noteHandOut(query, message)
@@ -297,7 +332,6 @@ class World {
       else child.end()
     })
     this.queries.push(query)
-    const owner = this.calls.find(call => call.tag === query.tag)
     query.spawnedAborted = this.signals[owner.spec.signal].signal.aborted
     query.holder = owner
     this.log(`query#${query.number} started by ${query.tag}${query.stored ? ' (stored)' : ''}`)
@@ -330,6 +364,9 @@ class World {
   noteRead(query) {
     if (!query.roundUnaccepted) return
     Object.assign(query, { roundUnaccepted: false, watching: true })
+    const ids = query.rounds.findLast(round => round.handedOut).ids
+    query.seen.push(assistantDescriptor(ids))
+    query.parkedCalls = new Set(ids)
   }
 
   /**
@@ -394,9 +431,8 @@ class World {
   }
 
   /**
-   * The keys a takeover can act on: a live stored query whose round the host holds results for, with a child that
-   * has nothing queued. The call that holds the query takes its first result; one that still reads it needs only
-   * a second result for the takeover itself.
+   * The keys a takeover can act on: a live stored query that a call reads, or one parked on a round the host can
+   * answer in full, with a child that has nothing queued. A call that arrives while another reads supersedes it.
    */
   takeable() {
     return KEYS.flatMap(key => {
@@ -404,13 +440,14 @@ class World {
       if (query === undefined || query.child.done || query.child.queue.length > 0 || this.endedWhileParked(query)) return []
       const history = this.historyOf(key)
       const tail = history.slice(history.findLastIndex(message => message.role === 'assistant') + 1)
-      if (tail.some(message => message.role !== 'tool' && message.role !== 'developer')) return []
       const ids = this.unanswered(key).filter(id => query.expected.has(id))
-      return ids.length >= (this.reads(query.holder) ? 1 : 2) ? [{ key, query, ids }] : []
+      const answerable = query.parkedCalls !== undefined && tail.every(message => message.role === 'tool' || message.role === 'developer')
+        && ids.length > 0 && ids.length + tail.filter(message => message.role === 'tool').length === query.parkedCalls.size
+      return this.reads(query.holder) || answerable ? [{ key, query, ids }] : []
     })
   }
 
-  /** The keys whose parked round has a result the host holds and whose child is silent and alive. */
+  /** The keys whose parked round has a result the host holds back and whose child is silent and alive. */
   lapsable() {
     return KEYS.flatMap(key => {
       const query = this.queries.find(entry => entry.stored && this.keyOf(entry) === key && this.isLive(entry))
@@ -421,6 +458,12 @@ class World {
       const ids = this.unanswered(key).filter(id => query.expected.has(id))
       return ids.length > 0 ? [{ key, query, ids }] : []
     })
+  }
+
+  /** The model of the call a step makes on `key`: the one the key's live query runs, three steps in four, so that a resume is the usual case and a model change the rare one. */
+  modelFor(key, step) {
+    const query = this.queries.find(entry => entry.stored && this.keyOf(entry) === key && this.isLive(entry))
+    return query !== undefined && step.same ? query.model : MODEL_NAMES[step.model]
   }
 
   /** True once the host holds a result for a call the last round announced and has said nothing since. */
@@ -441,8 +484,10 @@ class World {
       `call ${on} ${mode} ${model} sig${signal}${stopAfter === undefined ? '' : ` stopAfter ${stopAfter}`}`,
       () => this.call({ key: on, mode, model, signal, stopAfter }),
     ]
+    const sayable = !this.historyOf(key).slice(this.historyOf(key).findLastIndex(message => message.role === 'assistant') + 1).some(message => message.role === 'tool')
     const open = KEYS.filter(candidate => this.unanswered(candidate).length > 0)
-    const resumable = KEYS.filter(candidate => this.resumable(candidate))
+    const partialKeys = KEYS.filter(candidate => this.unanswered(candidate).length > 1)
+    const resuming = KEYS.filter(candidate => this.resumable(candidate) || this.unanswered(candidate).length > 0)
     const listening = this.queries.filter(query => !query.child.done && query.child.failure === undefined)
     const asking = this.queries.filter(query => query.stored && query.announced.some(id => !query.dispatched.has(id)))
     const hangable = this.queries.filter(query => !query.child.hangs && this.isLive(query))
@@ -462,7 +507,7 @@ class World {
       call: call('tools'),
       toolless: call('toolless'),
       detached: call('detached'),
-      say: [`say ${key}`, () => this.historyOf(key).push(this.userMessage(key))],
+      say: sayable ? [`say ${key}`, () => this.historyOf(key).push(this.userMessage(key))] : undefined,
       develop: [`develop ${key}`, () => this.historyOf(key).push({ role: 'developer', content: [{ type: 'text', text: 'tool added' }] })],
       abort: [`abort sig${signal}`, () => this.abort(signal)],
       dispose: ['dispose', () => this.dispose()],
@@ -470,7 +515,25 @@ class World {
         const answering = open[step.which % open.length]
         return [`answer ${answering}${step.failed ? ' failed' : ''}`, () => this.answer(answering, step.failed)]
       })(),
-      resume: resumable.length === 0 ? undefined : call('tools', resumable[step.which % resumable.length]),
+      answers: open.length === 0 ? undefined : (() => {
+        const answering = open[step.which % open.length]
+        return [`answer every call of ${answering}${step.failed ? ' failed' : ''}`, () => { for (const id of this.unanswered(answering)) this.answer(answering, step.failed, id) }]
+      })(),
+      partial: partialKeys.length === 0 ? undefined : (() => {
+        const answering = partialKeys[step.which % partialKeys.length]
+        return [`answer one call of ${answering} and call`, () => {
+          this.answer(answering, step.failed)
+          this.call({ key: answering, mode: 'tools', model: this.modelFor(answering, step), signal, stopAfter })
+        }]
+      })(),
+      resume: resuming.length === 0 ? undefined : (() => {
+        const on = resuming[step.which % resuming.length]
+        const resumeModel = this.modelFor(on, step)
+        return [`answer every call of ${on}${step.failed ? ' failed' : ''} and call ${resumeModel} sig${signal}`, () => {
+          for (const id of this.unanswered(on)) this.answer(on, step.failed, id)
+          this.call({ key: on, mode: 'tools', model: resumeModel, signal, stopAfter })
+        }]
+      })(),
       toolUse: speaker === undefined ? undefined : [`child toolUse x${count} -> query#${speaker.number}`, () => this.toolUse(speaker, count)],
       advance: speaker === undefined ? undefined : [`child says the next part of a round x${count} -> query#${speaker.number}`, () => this.advance(speaker, count)],
       takeover: takeable.length === 0 ? undefined : (() => {
@@ -534,9 +597,7 @@ class World {
     this.signals[index].abort()
     const taken = before.find(query => !this.isLive(query) && query.holder.spec.signal !== index)
     if (taken !== undefined) {
-      const left = this.calls.find(call => call.supersededBy === taken.holder && call.spec.signal === index)
-      const cause = left === undefined ? '' : `, the signal of ${left.tag}, which ${taken.holder.tag} superseded by resuming it,`
-      throw this.violation(`aborting sig${index}${cause} ended query#${taken.number}, which ${taken.holder.tag} on sig${taken.holder.spec.signal} holds`)
+      throw this.violation(`aborting sig${index} ended query#${taken.number}, which ${taken.holder.tag} on sig${taken.holder.spec.signal} holds`)
     }
     const ended = before.filter(query => query.holder.spec.signal === index)
     if (ended.some(query => query.expected.size > 0)) this.abortedParked = true
@@ -585,6 +646,11 @@ class World {
     this.answers.set(id, failed)
   }
 
+  /** The host answers every call of the round `query` holds that it has not answered yet. */
+  answerRound(key, failed, query) {
+    for (const id of this.unanswered(key).filter(open => query.expected.has(open))) this.answer(key, failed, id)
+  }
+
   call(spec) {
     const serial = this.next()
     const tag = `call#${serial}`
@@ -592,7 +658,7 @@ class World {
     const held = this.adapter.hold !== undefined
     const call = {
       tag, serial, spec, chunks: [], error: undefined, settled: false, abandoned: false, toolCalls: [], expectResume: false,
-      resumed: undefined, supersededBy: undefined,
+      resumed: undefined, messages: [...history], foundReader: false, partial: false,
       refusable: held && this.covers(spec.model),
       uncovered: held && !this.covers(spec.model),
       waitingAtEnding: false,
@@ -603,48 +669,49 @@ class World {
     call.claimed = spec.mode === 'tools' && !call.expectResume && !this.signals[spec.signal].signal.aborted
     if (call.claimed) this.newest.set(spec.key, call)
     const options = {
-      provider: 'claude-bridge', model: MODELS[spec.model], sessionId: spec.key, system: tag,
+      provider: 'claude-bridge', model: MODELS[spec.model], sessionId: spec.key, system: `system of ${spec.key}`,
       messages: [...history], signal: this.signals[spec.signal].signal,
       ...(spec.mode === 'toolless' ? {} : { tools: [TOOL('alpha')] }),
       ...(spec.mode === 'detached' ? { purpose: 'compaction' } : {}),
     }
     this.calls.push(call)
-    void this.consume(call, options, history)
+    void owners.run(call, () => this.consume(call, options, history))
   }
 
   /**
-   * The adapter decides at the moment of the call, with no await before it, whether a call resumes the parked
-   * query: the signal is live, nothing after the last assistant message asks for a fresh query, and one of
-   * the results is for a call the live query announced and has not been given an answer for.
+   * The adapter decides at the moment of the call, with no await before it, whether the call delivers the host's
+   * results to the parked query or starts one. It delivers when the call is offered the tool server, its signal is
+   * live, the query was started for the same model, the adapter has accepted the round's last message, and what the
+   * host holds past what the query has seen is the results of exactly that round's calls, each once, in any order.
+   * Anything else, a partial answer included, starts a query, and so does a call that finds one still being read.
    */
   predictResume(call, history) {
     const { spec } = call
     const tail = history.slice(history.findLastIndex(message => message.role === 'assistant') + 1)
     const fresh = tail.some(message => message.role !== 'tool' && message.role !== 'developer')
     call.fresh = fresh
-    if (spec.mode !== 'tools' || fresh || this.signals[spec.signal].signal.aborted) return
-    const parked = this.queries.filter(query => query.stored && this.keyOf(query) === spec.key && this.isLive(query))
-    const answered = tail.filter(message => message.role === 'tool').map(message => String(message.toolCallId))
-    const [query] = parked
-    if (query === undefined || !answered.some(id => query.expected.has(id))) return
+    if (spec.mode !== 'tools' || this.signals[spec.signal].signal.aborted) return
+    const [query] = this.queries.filter(entry => entry.stored && this.keyOf(entry) === spec.key && this.isLive(entry))
+    if (query === undefined) return
+    call.foundReader = this.reads(query.holder) && query.parkedCalls === undefined
+    const past = query.parkedCalls === undefined || query.model !== spec.model ? undefined : pastSeen(query.seen, descriptorsOf(history))
+    if (past === undefined) return
+    const answered = past.filter(descriptor => descriptor.startsWith('t:')).map(descriptor => descriptor.slice(2))
+    call.partial = past.length === answered.length && answered.length > 0 && answered.length < query.parkedCalls.size && answered.every(id => query.parkedCalls.has(id))
+    const exact = past.length === answered.length && answered.length === query.parkedCalls.size && answered.every(id => query.parkedCalls.has(id))
+    if (!exact) return
     if (this.endedWhileParked(query)) {
       call.afterEnd = query.child.failure === undefined ? 'exit' : 'crash'
-      call.endedUnderReader = this.reads(query.holder)
       call.afterMurmurs = new Set(query.murmured)
       this.log(`${call.tag} finds query#${query.number} ended while parked`)
       return
     }
     call.resumedAfterBeats = query.quiet && query.murmured.has(HEARTBEAT.type)
-    for (const id of answered) query.expected.delete(id)
+    query.seen.push(...past)
+    query.sent = new Set(answered)
+    query.parkedCalls = undefined
     query.watching = false
-    const reading = query.holder
-    if (this.reads(reading)) {
-      reading.supersededBy = call
-      reading.supersededAt = query.handed.block ? 'mid-round' : query.handed.start ? 'after-start' : 'between rounds'
-      reading.supersededOnCrash = query.child.failure !== undefined
-      reading.endedBeforeTakeover = new Set(query.rounds.filter(round => round.handedOut).flatMap(round => round.ids))
-    }
-    this.log(`${call.tag} resumes query#${query.number}${reading.supersededBy === call ? `, superseding ${reading.tag}, which still reads it` : ''}`)
+    this.log(`${call.tag} resumes query#${query.number}`)
     query.holder = call
     call.expectResume = true
     call.resumed = query
@@ -672,8 +739,10 @@ class World {
         if (chunk.type === 'finish' && chunk.reason.kind === 'tool-calls') {
           const owner = this.queries.find(query => query.announced.includes(call.toolCalls[0]))
           for (const id of call.toolCalls) owner.expected.add(id)
+          const assembler = new BlockAssembler()
+          for (const chunk of call.chunks) assembler.push(chunk)
           history.push(createAssistantMessage({
-            content: call.toolCalls.map(id => ({ type: 'tool-call', id: ToolCallId(id), name: 'alpha', arguments: '{}' })),
+            content: assembler.blocks(),
             source: { provider: 'claude-bridge', model: options.model },
           }))
         }
@@ -698,7 +767,7 @@ class World {
    * The next piece of the child's round: message_start with a usage of its own, then each tool block whole (a child
    * that ends inside a block leaves the call a block it cannot close), then message_stop.
    */
-  advance(query, count) {
+  async advance(query, count) {
     query.script ??= {
       pieces: ['start', ...Array(count).fill('block'), 'stop'], next: 0, blocks: 0,
       ids: Array.from({ length: count }, () => `tu${this.next()}`), usage: undefined,
@@ -707,6 +776,7 @@ class World {
     const piece = script.pieces[script.next]
     script.next += 1
     if (piece === 'start') {
+      await this.honorDeliveries(query)
       const serial = this.next()
       script.usage = { inputTokens: 1000 + serial, outputTokens: serial, cacheReadTokens: 2000 + serial, cacheWriteTokens: 3000 + serial }
       query.child.push(messageStart({
@@ -716,7 +786,7 @@ class World {
     } else if (piece === 'block') {
       const index = script.blocks
       script.blocks += 1
-      for (const event of toolBlock(script.ids[index], index)) query.child.push(event)
+      for (const event of toolBlock(script.ids[index], index + 1)) query.child.push(event)
     } else {
       const end = { type: 'message_stop' }
       query.rounds.push({ ids: script.ids, end, handedOut: false, usage: script.usage })
@@ -727,71 +797,75 @@ class World {
   }
 
   /** Up to `parts` more pieces of the child's round, stopping short of its message_stop. */
-  speak(query, count, parts) {
-    for (let said = 0; said < parts && query.script?.pieces[query.script.next] !== 'stop'; said += 1) this.advance(query, count)
+  async speak(query, count, parts) {
+    for (let said = 0; said < parts && query.script?.pieces[query.script.next] !== 'stop'; said += 1) await this.advance(query, count)
   }
 
   /** The rest of the child's round at once, from wherever it has got to. */
-  toolUse(query, count) {
-    do this.advance(query, count)
+  async toolUse(query, count) {
+    do await this.advance(query, count)
     while (query.script !== undefined)
   }
 
   /**
-   * A resume lands on a child an earlier call still reads. A parked round first gets its earlier call: the host
-   * answers one of the round's calls and calls again. The child then says as much of its next round as the place
-   * names and the world settles, so the earlier call has read all of it. Last the host answers another call of the
-   * round and calls again, as the child says its message_stop when the place is the last. The world settles again
-   * so a call that took a round over has reported it by the time the next step runs. The place is the step's `stop`
-   * unless the caller names one; END_PLACE has the child end right after message_stop, and the request follows once
-   * the watch has had the turns it needs to take that end.
+   * The CLI asks for every result it holds before it makes its next request: each delivered call whose handler has not
+   * run is asked for now, and the child waits until every handler it holds a result for has been answered.
    */
-  async takeOver({ key, query, ids }, step, count, place = step.stop % TAKEOVER_PLACES.length) {
+  async honorDeliveries(query) {
+    const delivered = [...query.sent]
+    query.sent = new Set()
+    await Promise.all(delivered.map(id => (this.handlers.find(handler => handler.query === query && handler.id === id) ?? this.ask(query, id)).done))
+  }
+
+  /**
+   * A call lands on a child. A parked round first gets its call: the host answers the round in full and calls, so a
+   * call reads the child. The child then says as much of its next round as the place names and the world settles, so
+   * the call has read all of it. Last the host calls again, while that call still reads or has just reported the
+   * round: the newest call takes the key, and the earlier one ends STREAM_CLOSED or reports what it had accepted. The
+   * world settles again so a call that reported a round has done so by the time the next step runs. The place is the
+   * step's `stop` unless the caller names one; END_PLACE has the child end right after message_stop, and the request
+   * follows once the watch has had the turns it needs to take that end.
+   */
+  async takeOver({ key, query }, step, count, place = step.stop % TAKEOVER_PLACES.length) {
     const unaborted = offset => this.signals.map((_, index) => (step.signal + offset + index) % SIGNAL_COUNT)
       .find(index => !this.signals[index].signal.aborted) ?? step.signal
-    const spec = (signal, stopAfter) => ({ key, mode: 'tools', model: MODEL_NAMES[step.model], signal, stopAfter })
-    let [open] = ids
+    const spec = (signal, stopAfter) => ({ key, mode: 'tools', model: this.modelFor(key, step), signal, stopAfter })
     if (!this.reads(query.holder)) {
-      this.answer(key, step.failed, open)
+      this.answerRound(key, step.failed, query)
       this.call(spec(unaborted(0)))
-      ;[, open] = ids
     }
     if (place === CRASH_PLACE) {
       query.child.crash(CRASH)
       await turns(step.which % 2)
     } else {
-      if (query.child.failure === undefined) this.speak(query, count, place < STOP_PLACE ? place : Infinity)
+      if (query.child.failure === undefined) await this.speak(query, count, place < STOP_PLACE ? place : Infinity)
       await settle()
-      if ((place === STOP_PLACE || place === END_PLACE) && query.child.failure === undefined) this.advance(query, count)
+      if ((place === STOP_PLACE || place === END_PLACE) && query.child.failure === undefined) await this.advance(query, count)
       if (place === END_PLACE) {
         if (step.stop % 2 === 0) query.child.end()
         else query.child.crash(CRASH)
         await turns(WATCH_TURNS + (step.which >> 1))
       }
     }
-    this.answer(key, step.failed, open)
     this.call(spec(unaborted(1), stopAfterOf(step)))
     await settle()
   }
 
   /**
-   * The host's Stop reaches the call reading a parked child, and its next request, which answers a call of that
-   * round, follows in the same tick. The abort has killed the child; the call that read it has not yet learned so
-   * and still holds the session. A parked round with no call reading it first gets one: the host answers one call
-   * of the round and calls again.
+   * The host's Stop reaches the call reading a parked child, and its next request follows in the same tick. The abort
+   * has killed the child; the call that read it has not yet learned so and still holds the session, which the adapter
+   * finds running and so starts a query of its own. A parked round with no call reading it first gets one: the host
+   * answers the round in full and calls.
    */
-  retake({ key, query, ids }, step) {
+  retake({ key, query }, step) {
     const unaborted = offset => this.signals.map((_, index) => (step.signal + offset + index) % SIGNAL_COUNT)
       .find(index => !this.signals[index].signal.aborted) ?? step.signal
-    const spec = signal => ({ key, mode: 'tools', model: MODEL_NAMES[step.model], signal, stopAfter: stopAfterOf(step) })
-    let [open] = ids
+    const spec = signal => ({ key, mode: 'tools', model: this.modelFor(key, step), signal, stopAfter: stopAfterOf(step) })
     if (!this.reads(query.holder)) {
-      this.answer(key, step.failed, open)
+      this.answerRound(key, step.failed, query)
       this.call(spec(unaborted(0)))
-      ;[, open] = ids
     }
     this.abort(query.holder.spec.signal)
-    this.answer(key, step.failed, open)
     const signal = unaborted(1)
     this.resumedAfterAbort ||= !this.signals[signal].signal.aborted
     this.call(spec(signal))
@@ -799,18 +873,18 @@ class World {
 
   /**
    * The child of a parked round ends on its own, crashes, or stays alive while nothing reads it; the host's next
-   * request answers the round some turns later. When the child ended, the adapter's read of the silent child has come
+   * request answers the whole round some turns later. When the child ended, the adapter's read of the silent child has come
    * back done or rejected, so the request starts a query instead of resuming the dead one. When it stayed, the request
    * resumes it, whatever heartbeats and other murmurs it sent first.
    */
-  async lapse({ key, query, ids }, step, ending = step.which % 2 === 0 ? 'exits' : 'crashes') {
+  async lapse({ key, query }, step, ending = step.which % 2 === 0 ? 'exits' : 'crashes') {
     for (let murmurs = 0; murmurs < LAPSE_MURMURS[step.stop % LAPSE_MURMURS.length]; murmurs += 1) await this.murmur(query, step.stop + murmurs)
     if (ending === 'exits') query.child.end()
     else if (ending === 'crashes') query.child.crash(CRASH)
     await turns(step.which >> 1)
-    this.answer(key, step.failed, ids[0])
+    this.answerRound(key, step.failed, query)
     const signal = this.signals.map((_, index) => (step.signal + index) % SIGNAL_COUNT).find(index => !this.signals[index].signal.aborted) ?? step.signal
-    this.call({ key, mode: 'tools', model: MODEL_NAMES[step.model], signal, stopAfter: stopAfterOf(step) })
+    this.call({ key, mode: 'tools', model: this.modelFor(key, step), signal, stopAfter: stopAfterOf(step) })
   }
 
   /** A message the reader skips; the adapter's watch looks past it and the world settles before the next step. */
@@ -832,11 +906,14 @@ class World {
 
   dispatch(query, which) {
     const open = query.announced.filter(id => !query.dispatched.has(id))
-    const id = open[which % open.length]
+    this.ask(query, open[which % open.length])
+  }
+
+  /** The child calls the tool of announced call `id`; the handler is parked until the host's result reaches it or the session ends. */
+  ask(query, id) {
     query.dispatched.add(id)
-    const handler = { query, id, state: 'parked', text: undefined }
-    this.handlers.push(handler)
-    void (async () => {
+    const handler = { query, id, state: 'parked', text: undefined, done: undefined }
+    handler.done = (async () => {
       try {
         const client = await this.clientFor(query)
         const result = await client.callTool({ name: 'alpha', arguments: {}, _meta: { [TOOL_USE_ID_META]: id } })
@@ -848,6 +925,8 @@ class World {
       }
       this.log(`handler ${handler.id} ${handler.state}: ${handler.text ?? handler.error?.message}`)
     })()
+    this.handlers.push(handler)
+    return handler
   }
 
   keyOf(query) { return this.calls.find(call => call.tag === query.tag).spec.key }
@@ -878,30 +957,6 @@ class World {
     const { hold } = this.adapter
     if (hold !== undefined && hold.family !== HOLD_FAMILIES[this.hold]) {
       this.flag(`the adapter holds ${hold.family ?? 'every family'} after a limit event for ${HOLD_FAMILIES[this.hold] ?? 'every family'}`)
-    }
-  }
-
-  /**
-   * A resume that took a child an earlier call still read has superseded that call. Once the world settles the
-   * earlier call has ended with STREAM_CLOSED (or its own signal's reason if that fired first): not still
-   * reading, and never a stop that reads as a finished turn. A superseded call reports a round end only when
-   * the child had already handed the adapter that round's last message at the takeover: it finishes tool-calls,
-   * and every tool call it reported belongs to such a round. A call that had not been handed its round end never
-   * reports one. The World sees the child hand the message over, not which call accepted it, so for a takeover
-   * between hand-out and accept either the earlier call reports the round, having accepted it first, or it is
-   * turned away and the resume reports it. That exactly one of them does is checkNoRoundLost's to say.
-   */
-  checkSupersededResumes() {
-    for (const call of this.calls) {
-      const newer = call.supersededBy
-      if (newer === undefined || call.abandoned) continue
-      const where = `query#${newer.resumed.number}`
-      if (!call.settled) throw this.violation(`${call.tag} still reads ${where} after ${newer.tag} resumed it and superseded ${call.tag}`)
-      const { signal } = this.signals[call.spec.signal]
-      const closed = call.error?.code === STREAM_CLOSED || (signal.aborted && call.error === signal.reason)
-      const reported = finishedWith(call, 'tool-calls') && call.toolCalls.length > 0
-        && call.toolCalls.every(id => call.endedBeforeTakeover.has(id))
-      if (!closed && !reported) throw this.violation(`${call.tag} ${this.outcomeOf(call)} after ${newer.tag} resumed ${where} and superseded it, not ${STREAM_CLOSED}`)
     }
   }
 
@@ -996,7 +1051,6 @@ class World {
     this.checkAlive()
     this.checkHold()
     this.check()
-    this.checkSupersededResumes()
     this.checkNoRoundLost()
     this.checkBlocksFormed()
     this.checkCutOff()
@@ -1027,7 +1081,6 @@ class World {
   }
 
   checkCalls() {
-    this.checkSupersededResumes()
     this.checkCutOff()
     this.checkNoStopOnEndedChild()
     this.checkAbortedWhileWaiting()
@@ -1147,7 +1200,6 @@ class World {
   reached() {
     const started = call => this.queries.some(query => query.tag === call.tag)
     const hearsOther = call => [...call.afterMurmurs].some(type => type !== HEARTBEAT.type)
-    const takenOver = this.calls.filter(call => call.supersededBy !== undefined)
     return {
       'a parked round': this.calls.some(call => finishedWith(call, 'tool-calls')),
       'a resume of a parked round': this.calls.some(call => call.expectResume),
@@ -1164,13 +1216,9 @@ class World {
       'a call the host stopped reading right after the usage chunk of a tool round': this.calls.some(call => (
         call.abandoned && call.chunks.at(-1)?.type === 'usage'
         && call.chunks.some(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call'))),
-      'a resume that took a child an earlier call still read': takenOver.length > 0,
-      'a takeover while the earlier call read the middle of a round': takenOver.some(call => call.supersededAt === 'mid-round'),
-      'a takeover after message_start, before the first tool block': takenOver.some(call => call.supersededAt === 'after-start'),
-      'a takeover after the child handed over message_stop, before the earlier call accepted it': takenOver.some(call => (
-        finishedWith(call.supersededBy, 'tool-calls') && call.supersededBy.toolCalls.some(id => call.endedBeforeTakeover.has(id)))),
-      'a takeover of a child that had crashed, while an earlier call still read it': takenOver.some(call => call.supersededOnCrash),
-      'a resume in the tick after the signal of the call reading the parked child fired': this.resumedAfterAbort,
+      'a call that found another still reading the query of its key, and started one of its own': this.calls.some(call => call.foundReader && started(call)),
+      'a call whose results answered only part of the parked round, and started a query': this.calls.some(call => call.partial && started(call)),
+      'a call in the tick after the signal of the call reading the query fired, that started a query': this.resumedAfterAbort,
       'a resume of a parked round whose child had exited, that started a query': this.calls.some(call => call.afterEnd === 'exit' && started(call)),
       'a resume of a parked round whose child had crashed, that started a query': this.calls.some(call => call.afterEnd === 'crash' && started(call)),
       'a resume of a parked round whose child sent heartbeats and exited, that started a query': this.calls.some(call => call.afterEnd === 'exit' && call.afterMurmurs.has(HEARTBEAT.type) && started(call)),
@@ -1178,7 +1226,6 @@ class World {
       'a resume of a parked round whose child sent a message other than a heartbeat and exited, that started a query': this.calls.some(call => call.afterEnd === 'exit' && hearsOther(call) && started(call)),
       'a resume of a parked round whose child sent a message other than a heartbeat and crashed, that started a query': this.calls.some(call => call.afterEnd === 'crash' && hearsOther(call) && started(call)),
       'a resume of a parked round whose child, still alive, had sent heartbeats': this.calls.some(call => call.resumedAfterBeats === true),
-      'a request after the watch took the child\'s end that started a query while the call that read the round still reported it': this.calls.some(call => call.endedUnderReader === true && started(call)),
     }
   }
 
@@ -1195,8 +1242,8 @@ class World {
 const PAUSES = fc.constantFrom('settle', 0, 1, 2, 4)
 
 const MOVE_WEIGHTS = {
-  call: 40, resume: 15, toolUse: 26, advance: 5, takeover: 56, retake: 12, lapse: 37, linger: 11, outrun: 10, murmur: 8, dispatch: 14, answer: 10, text: 4, say: 19,
-  toolless: 3, detached: 3, exit: 3, hang: 4, release: 5, abort: 6, limit: 2, develop: 1, dispose: 1, crash: 1, failure: 1,
+  call: 55, resume: 24, toolUse: 30, advance: 5, takeover: 20, retake: 10, lapse: 90, linger: 38, outrun: 6, murmur: 15, dispatch: 14, answer: 8, answers: 8, partial: 50, text: 4, say: 45,
+  toolless: 3, detached: 3, exit: 3, hang: 4, release: 5, abort: 18, limit: 4, develop: 1, dispose: 1, crash: 1, failure: 1,
 }
 
 const STEP = fc.record({
@@ -1204,6 +1251,7 @@ const STEP = fc.record({
   key: fc.nat(KEYS.length - 1),
   signal: fc.nat(SIGNAL_COUNT - 1),
   model: fc.nat(MODEL_NAMES.length - 1),
+  same: fc.constantFrom(true, true, true, false),
   which: fc.nat(3),
   stop: fc.nat(11),
   failed: fc.boolean(),
@@ -1259,9 +1307,9 @@ test('no interleaving of child events, harness calls and teardown breaks the bri
   }), { seed: SEED, numRuns: RUNS })
 
   if (RUNS < COVERAGE_MIN_RUNS) return
-  for (const [flow, count] of Object.entries(reachedRuns)) {
-    assert.ok(count >= RUNS * COVERAGE_MIN_FRACTION, `the generator reached "${flow}" in ${count} of ${RUNS} runs, under ${COVERAGE_MIN_FRACTION * 100}%`)
-  }
+  const missed = Object.entries(reachedRuns).filter(([, count]) => count < RUNS * COVERAGE_MIN_FRACTION)
+    .map(([flow, count]) => `"${flow}" in ${count} of ${RUNS} runs`)
+  assert.deepEqual(missed, [], `the generator reached these flows in under ${COVERAGE_MIN_FRACTION * 100}% of the runs`)
 })
 
 test('the macrotask guard flags a timer and an Immediate that is not settle\'s, and lets settle pass', async () => {
@@ -1280,22 +1328,23 @@ test('the macrotask guard flags a timer and an Immediate that is not settle\'s, 
 
 const step = (kind, extra = {}) => ({ kind, key: 0, signal: 0, model: 0, which: 0, stop: 0, failed: false, pause: 'settle', ...extra })
 
-/** A takeover lands as the child crashes, after a resume has taken the child and the adapter has accepted its round's last message. */
-const TAKEOVER_AS_THE_ROUND_IS_ACCEPTED = [
+/** A call lands as the child crashes, while the call that read the child has not reported its round: the record is still running, so the call starts a query of its own. */
+const CALL_AS_THE_CHILD_CRASHES = [
   step('call'),
-  step('toolUse', { which: 3 }),
   step('advance', { which: 1 }),
-  step('takeover', { stop: 0 }),
-  step('toolUse'),
-  step('takeover', { stop: 1 }),
-  step('takeover', { stop: 7 }),
-  step('toolUse', { pause: 2 }),
-  step('takeover', { stop: 9 }),
-  step('call'),
+  step('takeover', { stop: 4 }),
 ]
 
-/** A resume takes the parked child, which says a round whole and then ends; a host answer and a resume follow, each after its own pause. */
-const endAfterRound = (kind, pauses) => [
+/** A call lands in the middle of the child's round, with the call that reads it still waiting for the rest. */
+const CALL_IN_THE_MIDDLE_OF_A_ROUND = [
+  step('call'),
+  step('advance', { which: 1 }),
+  step('advance', { which: 1 }),
+  step('takeover', { stop: 2 }),
+]
+
+/** A resume takes the parked child, which says a round whole and then ends; the host then answers the round in full and calls, after its own pause. */
+const endAfterRound = (kind, pause) => [
   step('call'),
   step('toolUse'),
   step('answer'),
@@ -1303,26 +1352,28 @@ const endAfterRound = (kind, pauses) => [
   step('advance'),
   step('advance'),
   step('advance'),
-  step('toolUse', { pause: pauses[0] }),
-  step(kind, { pause: pauses[1] }),
-  step('answer', { pause: pauses[2] }),
+  step('toolUse'),
+  step(kind, { pause: 0 }),
+  step('answers', { pause }),
   step('resume'),
 ]
 
 const REGRESSIONS = [
-  ['a takeover as the child crashes, once the adapter accepted the round the earlier call has not reported', TAKEOVER_AS_THE_ROUND_IS_ACCEPTED, 'crash'],
-  ['a resume after the child crashed before the adapter accepted the round, once the watch took the crash', endAfterRound('crash', [0, 0, 2]), 'crash'],
-  ['a resume after the child exited before the adapter accepted the round, once the watch took the exit', endAfterRound('exit', [0, 0, 2]), 'exit'],
-  ['a resume before the watch took the crash resumes the child', endAfterRound('crash', [0, 0, 0]), undefined],
+  ['a call as the child crashes, while the call that read it has not reported its round, starts a query', CALL_AS_THE_CHILD_CRASHES, { found: 1, queries: 2, resumes: 0 }],
+  ['a call in the middle of the child\'s round, while the call that read it waits for the rest, starts a query', CALL_IN_THE_MIDDLE_OF_A_ROUND, { found: 1, queries: 2, resumes: 0 }],
+  ['a resume after the child crashed, once the watch took the crash, starts a query', endAfterRound('crash', 4), { afterEnd: 'crash', queries: 2, resumes: 1 }],
+  ['a resume after the child exited, once the watch took the exit, starts a query', endAfterRound('exit', 4), { afterEnd: 'exit', queries: 2, resumes: 1 }],
 ]
 
-for (const [name, steps, afterEnd] of REGRESSIONS) {
+for (const [name, steps, expected] of REGRESSIONS) {
   test(`regression: ${name}`, async () => {
     const { world: played } = await play({ hold: 'opus', ending: 'abort', abortEnds: 'end', steps })
-    const found = played.calls.filter(call => call.afterEnd !== undefined)
-    assert.deepEqual(found.map(call => call.afterEnd), afterEnd === undefined ? [] : [afterEnd])
-    if (afterEnd === undefined) assert.ok(played.calls.some(call => call.expectResume && call.supersededBy === undefined), 'no resume took the child')
-    else assert.ok(found.every(call => call.endedUnderReader), 'the earlier call had already reported the round')
+    assert.deepEqual({
+      found: played.calls.filter(call => call.foundReader).length,
+      afterEnd: played.calls.filter(call => call.afterEnd !== undefined).map(call => call.afterEnd)[0],
+      queries: played.queries.length,
+      resumes: played.calls.filter(call => call.expectResume).length,
+    }, { found: 0, afterEnd: undefined, ...expected })
   })
 }
 

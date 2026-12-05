@@ -16,10 +16,10 @@ import { getEventListeners } from 'node:events'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import {
-  QUOTA_EXCEEDED_CODE, ToolCallId, createAssistantMessage, createToolResultMessage, resolveRetryPolicy,
+  BlockAssembler, QUOTA_EXCEEDED_CODE, ToolCallId, createAssistantMessage, createToolResultMessage, resolveRetryPolicy,
 } from '@deepseek-ai/dsh-llm'
 import {
-  FakeQuery, HEARTBEAT, failedResult, messageDelta, messageStart, rateLimit, stoppedResult, textBlock, toolBlock,
+  FakeQuery, HEARTBEAT, cleanResult, failedResult, messageDelta, messageStart, rateLimit, stoppedResult, textBlock,
 } from './support/fake-query.mjs'
 import { load } from './support/wire-contract.mjs'
 
@@ -34,15 +34,21 @@ const test = (name, body) => nodeTest(name, { timeout: TEST_TIMEOUT_MS }, body)
 
 /**
  * Every query the adapter started, in order, with the options it passed and how
- * many earlier queries had not been aborted when it started.
+ * many earlier queries had not been aborted when it started. A query that can
+ * park is given an input stream instead of a string: `inputs` holds every
+ * message the adapter wrote to it, and `prompt` is the text of the first.
  */
 const calls = []
+
+const textOfInput = message => message.message.content.map(block => block.text).join('')
 
 mock.module('@anthropic-ai/claude-agent-sdk', {
   namedExports: {
     query: ({ prompt, options }) => {
       const fake = new FakeQuery()
-      const record = { prompt, options, fake, aborted: false, othersAlive: calls.filter(call => !call.aborted).length }
+      const record = { options, fake, aborted: false, othersAlive: calls.filter(call => !call.aborted).length, inputs: [] }
+      Object.defineProperty(record, 'prompt', { get: () => (typeof prompt === 'string' ? prompt : record.inputs[0] && textOfInput(record.inputs[0])) })
+      if (typeof prompt !== 'string') void (async () => { for await (const message of prompt) record.inputs.push(message); record.inputEnded = true })()
       options.abortController?.signal.addEventListener('abort', () => { record.aborted = true })
       calls.push(record)
       return fake
@@ -321,11 +327,12 @@ test('a failed tool message reaches the CLI handler as an error result', async (
   await resumed
 })
 
-test('a new prompt after an abandoned round starts a fresh query instead of resuming the old one', async () => {
+test('a new prompt after Stop on a running tool starts a fresh query instead of resuming the old one', async () => {
   const adapter = new ClaudeBridgeAdapter({})
   const tools = [TOOL('alpha')]
+  const stopped = new AbortController()
 
-  const first = drain(adapter.stream(baseOptions({ tools })))
+  const first = drain(adapter.stream(baseOptions({ tools, signal: stopped.signal })))
   const round = calls[0]
   round.fake.pushToolCalls([{ id: 'toolu_A', name: 'alpha' }])
   await first
@@ -334,8 +341,7 @@ test('a new prompt after an abandoned round starts a fresh query instead of resu
   const dispatched = callTool(client, 'alpha', 'toolu_A').catch(() => {})
   assert.equal(await settled(dispatched), false, 'the handler is parked before the host moves on')
 
-  // What the host sends after Stop on a running tool: the call is answered
-  // with an abort error, and the user's next message follows it.
+  stopped.abort()
   const next = drain(adapter.stream(baseOptions({
     tools,
     messages: [
@@ -746,7 +752,7 @@ test('an abandoned parked round releases its abort listener', async () => {
   const next = drain(adapter.stream(baseOptions({
     tools: parked.tools,
     signal: controller.signal,
-    messages: [...parked.history, answer('toolu_A', 'Error: tool call aborted', true), ask('NEW')],
+    messages: [...parked.history, ask('NEW')],
   })))
   await queriesStarted(2)
   await finishFresh(next)
@@ -754,10 +760,12 @@ test('an abandoned parked round releases its abort listener', async () => {
   assert.equal(abortListeners(controller.signal), 0)
 })
 
-test('a handler that registers after the host ended the round is answered, not parked: cancelled tool, then a new prompt', async () => {
+test('a handler that registers after the host ended the round is answered, not parked: Stop, then a new prompt', async () => {
   const adapter = new ClaudeBridgeAdapter({})
-  const parked = await parkRound(adapter, ['toolu_A'])
+  const stopped = new AbortController()
+  const parked = await parkRound(adapter, ['toolu_A'], { signal: stopped.signal })
 
+  stopped.abort()
   const next = drain(adapter.stream(baseOptions({
     tools: parked.tools,
     messages: [...parked.history, answer('toolu_A', 'Error: tool call aborted', true), ask('NEW')],
@@ -771,7 +779,8 @@ test('a handler that registers after the host ended the round is answered, not p
 
 test('a handler that registers while the old round is still being ended is answered at once', async () => {
   const adapter = new ClaudeBridgeAdapter({})
-  const parked = await parkRound(adapter, ['toolu_A'])
+  const stopped = new AbortController()
+  const parked = await parkRound(adapter, ['toolu_A'], { signal: stopped.signal })
   // A child that takes its time to acknowledge the interrupt.
   let acknowledge
   parked.round.fake.interrupt = () => new Promise(resolve => {
@@ -779,6 +788,7 @@ test('a handler that registers while the old round is still being ended is answe
     acknowledge = resolve
   })
 
+  stopped.abort()
   const next = drain(adapter.stream(baseOptions({
     tools: parked.tools,
     messages: [...parked.history, answer('toolu_A', 'Error: tool call aborted', true), ask('NEW')],
@@ -794,10 +804,12 @@ test('a handler that registers while the old round is still being ended is answe
 
 test('both calls of an abandoned two-call round are answered, the dispatched one and the late one', async () => {
   const adapter = new ClaudeBridgeAdapter({})
-  const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
+  const stopped = new AbortController()
+  const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'], { signal: stopped.signal })
   const dispatchedA = callTool(parked.client, 'alpha', 'toolu_A')
   assert.equal(await settled(dispatchedA), false, 'A is parked before the host moves on')
 
+  stopped.abort()
   const next = drain(adapter.stream(baseOptions({
     tools: parked.tools,
     messages: [...parked.history, answer('toolu_A', 'a'), answer('toolu_B', 'b'), ask('NEW')],
@@ -2122,422 +2134,7 @@ test('dispose while a call waits on the session it displaced starts no query for
   assert.deepEqual(await within(Promise.all([first, second])), ['STREAM_CLOSED', 'STREAM_CLOSED'])
 })
 
-/**
- * A parked two-call round resumed twice: by a call on `earlier` that delivers the first answer and stays open,
- * then by a call on `newest` that delivers the second, while the child has said nothing since.
- */
-const resumeTwice = async (adapter, earlier, newest) => {
-  const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'], { signal: newest.signal })
-  const handlerA = callTool(parked.client, 'alpha', 'toolu_A')
-  const handlerB = callTool(parked.client, 'alpha', 'toolu_B')
-  const resume = (signal, ...results) => adapter.stream(baseOptions({
-    tools: parked.tools, signal, messages: [...parked.history, ...results],
-  }))
-  const first = collect(resume(earlier.signal, answer('toolu_A', 'answer-A')))
-  assert.equal(await outcomeOf(handlerA), 'answer-A', 'the earlier resume delivered the first answer')
-  const second = collect(resume(newest.signal, answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')))
-  assert.equal(await outcomeOf(handlerB), 'answer-B', 'the newest resume delivered the second answer')
-  return { round: parked.round, first, second }
-}
-
 const textOf = chunks => chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text)
-
-test('a resume that arrives while an earlier resume still reads the child supersedes it: the earlier call ends STREAM_CLOSED at once', async () => {
-  const adapter = new ClaudeBridgeAdapter({})
-  const { round, first, second } = await resumeTwice(adapter, new AbortController(), new AbortController())
-
-  assert.equal(await settled(first), true, 'the superseded call is still reading the child')
-  assert.equal((await first).error?.code, 'STREAM_CLOSED')
-  assert.equal(calls.length, 1, 'neither resume started a query')
-
-  round.fake.pushText('done')
-  round.fake.end()
-  assert.deepEqual(textOf((await within(second)).chunks), ['done'], 'the newest call reads what the child says next')
-  await adapter.dispose()
-})
-
-test('Stop on a superseded resume leaves the child to the newest resume, which finishes its turn', async () => {
-  const adapter = new ClaudeBridgeAdapter({})
-  const earlier = new AbortController()
-  const newest = new AbortController()
-  const { round, first, second } = await resumeTwice(adapter, earlier, newest)
-
-  earlier.abort()
-  assert.deepEqual([round.fake.interrupted, round.aborted], [false, false], 'the superseded call ended the newest call\'s child')
-  round.fake.pushText('done')
-  round.fake.end()
-  const { chunks, error } = await within(second)
-  assert.equal(error, undefined)
-  assert.deepEqual(textOf(chunks), ['done'], 'the newest call was cut short')
-  assert.equal(chunks.at(-1).reason.kind, 'stop')
-  assert.equal((await within(first)).error?.code, 'STREAM_CLOSED')
-  assert.equal(abortListeners(earlier.signal), 0, 'the superseded call left nothing on its signal')
-  assert.equal(abortListeners(newest.signal), 0, 'the newest call left nothing on its signal')
-  assert.equal(calls.length, 1)
-})
-
-test('Stop on a resume in the very tick the next resume supersedes it leaves the child to the newest resume', async () => {
-  const adapter = new ClaudeBridgeAdapter({})
-  const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
-  const handlerA = callTool(parked.client, 'alpha', 'toolu_A')
-  const handlerB = callTool(parked.client, 'alpha', 'toolu_B')
-  const resume = (signal, ...results) => adapter.stream(baseOptions({
-    tools: parked.tools, signal, messages: [...parked.history, ...results],
-  }))
-  const earlier = new AbortController()
-  const first = collect(resume(earlier.signal, answer('toolu_A', 'answer-A')))
-  assert.equal(await outcomeOf(handlerA), 'answer-A')
-
-  const second = collect(resume(new AbortController().signal, answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')))
-  earlier.abort()
-  assert.deepEqual([parked.round.fake.interrupted, parked.round.aborted], [false, false], 'the superseded call ended the newest call\'s child')
-  assert.equal(await outcomeOf(handlerB), 'answer-B')
-
-  parked.round.fake.pushText('done')
-  parked.round.fake.end()
-  const { chunks, error } = await within(second)
-  assert.equal(error, undefined)
-  assert.deepEqual(textOf(chunks), ['done'])
-  assert.equal((await within(first)).error?.code, 'STREAM_CLOSED')
-})
-
-test('a superseded resume that the host abandons leaves the child to the newest resume', async () => {
-  const adapter = new ClaudeBridgeAdapter({})
-  const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
-  const handlerA = callTool(parked.client, 'alpha', 'toolu_A')
-  const handlerB = callTool(parked.client, 'alpha', 'toolu_B')
-  const resume = (...results) => adapter.stream(baseOptions({
-    tools: parked.tools, messages: [...parked.history, ...results],
-  }))
-  const earlier = resume(answer('toolu_A', 'answer-A'))[Symbol.asyncIterator]()
-  const heard = earlier.next()
-  parked.round.fake.push({ type: 'content_block_start', index: 0, content_block: { type: 'text' } })
-  await within(heard)
-  assert.equal(await outcomeOf(handlerA), 'answer-A')
-
-  const newest = collect(resume(answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')))
-  assert.equal(await outcomeOf(handlerB), 'answer-B')
-  await within(earlier.return())
-  assert.deepEqual([parked.round.fake.interrupted, parked.round.aborted], [false, false], 'abandoning the superseded call ended the newest call\'s child')
-
-  parked.round.fake.pushText('done')
-  parked.round.fake.end()
-  const { chunks, error } = await within(newest)
-  assert.equal(error, undefined)
-  assert.deepEqual(textOf(chunks), ['done'])
-  assert.equal(chunks.at(-1).reason.kind, 'stop')
-})
-
-test('a resume that takes the child after an earlier call took its round\'s end leaves that call to report the round, and reads on after it', async () => {
-  const adapter = new ClaudeBridgeAdapter({})
-  const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
-  const handlerA = callTool(parked.client, 'alpha', 'toolu_A')
-  const handlerB = callTool(parked.client, 'alpha', 'toolu_B')
-  const resume = (signal, ...results) => adapter.stream(baseOptions({
-    tools: parked.tools, signal, messages: [...parked.history, ...results],
-  }))
-  const earlierSignal = new AbortController()
-  const earlier = resume(earlierSignal.signal, answer('toolu_A', 'answer-A'))[Symbol.asyncIterator]()
-  const heard = earlier.next()
-  assert.equal(await outcomeOf(handlerA), 'answer-A')
-
-  parked.round.fake.pushToolCalls([{ id: 'toolu_C', name: 'alpha' }])
-  const chunks = []
-  let chunk = (await within(heard)).value
-  // The earlier call has the round's last message once it yields usage; the finish chunk is still to come.
-  while (chunk.type !== 'usage') {
-    chunks.push(chunk)
-    chunk = (await within(earlier.next())).value
-  }
-  const newest = collect(resume(new AbortController().signal, answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')))
-  assert.equal(await outcomeOf(handlerB), 'answer-B')
-
-  assert.deepEqual((await within(earlier.next())).value, { type: 'finish', reason: { kind: 'tool-calls' } }, 'the earlier call reports the round it had read to its end')
-  assert.equal((await within(earlier.next())).done, true)
-  earlierSignal.abort()
-  assert.deepEqual([parked.round.fake.interrupted, parked.round.aborted], [false, false], 'the earlier call\'s signal ended the newest call\'s child')
-
-  parked.round.fake.pushText('N')
-  parked.round.fake.end()
-  const reached = await within(newest)
-  assert.equal(reached.error, undefined)
-  assert.deepEqual(textOf(reached.chunks), ['N'], 'the newest call reads on after the round end the earlier call took')
-  assert.equal(reached.chunks.some(entry => entry.type === 'tool-call-delta'), false)
-  assert.equal(reached.chunks.at(-1).reason.kind, 'stop')
-  assert.deepEqual(chunks.map(entry => entry.type), ['block-start', 'tool-call-delta', 'block-end'])
-  assert.equal(calls.length, 1, 'neither resume started a query')
-  await adapter.dispose()
-})
-
-/**
- * Park a round, let an earlier resume read `read` chunks of the next round's events in `before`, land the
- * newest resume, and then say `after`. The earlier call is returned suspended at its last chunk.
- */
-const takeOverMidRound = async (adapter, { before, read, after }) => {
-  const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
-  const handlerA = callTool(parked.client, 'alpha', 'toolu_A')
-  const handlerB = callTool(parked.client, 'alpha', 'toolu_B')
-  const resume = (...results) => adapter.stream(baseOptions({
-    tools: parked.tools, messages: [...parked.history, ...results],
-  }))
-  const earlier = resume(answer('toolu_A', 'answer-A'))[Symbol.asyncIterator]()
-  const heard = earlier.next()
-  assert.equal(await outcomeOf(handlerA), 'answer-A')
-
-  for (const event of before) parked.round.fake.push(event)
-  const reported = [(await within(heard)).value]
-  while (reported.length < read) reported.push((await within(earlier.next())).value)
-  const newest = collect(resume(answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')))
-  assert.equal(await outcomeOf(handlerB), 'answer-B')
-  for (const event of after) parked.round.fake.push(event)
-  return { parked, earlier, reported, newest }
-}
-
-/** Resume with the answers to the round `ids` the newest call reported; they have to reach the handlers the CLI parked. */
-const answerRound = async (adapter, parked, ids) => {
-  const handlers = ids.map(id => callTool(parked.client, 'alpha', id))
-  const history = [
-    ...parked.history, answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B'),
-    calledTools(ids.map(id => ({ id, name: 'alpha' }))),
-  ]
-  const resumed = collect(adapter.stream(baseOptions({
-    tools: parked.tools, messages: [...history, ...ids.map(id => answer(id, `answer-${id}`))],
-  })))
-  for (const [position, handler] of handlers.entries()) {
-    assert.equal(await outcomeOf(handler), `answer-${ids[position]}`, 'the host\'s answer to a reported call never reached the CLI')
-  }
-  return { resumed }
-}
-
-const roundChunkTypes = count => [...Array(count).fill(['block-start', 'tool-call-delta', 'block-end']).flat(), 'usage', 'finish']
-
-test('a resume that takes the child after it handed over a round\'s last message and before the earlier call accepted it delivers that round', async () => {
-  const landings = {
-    'before the earlier call\'s read of the message resolves': land => land(),
-    'after the earlier call\'s read of the message resolved': land => queueMicrotask(land),
-  }
-  for (const [where, land] of Object.entries(landings)) {
-    calls.length = 0
-    const adapter = new ClaudeBridgeAdapter({})
-    const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
-    const handlerA = callTool(parked.client, 'alpha', 'toolu_A')
-    const handlerB = callTool(parked.client, 'alpha', 'toolu_B')
-    const resume = (...results) => adapter.stream(baseOptions({
-      tools: parked.tools, messages: [...parked.history, ...results],
-    }))
-    const earlier = resume(answer('toolu_A', 'answer-A'))[Symbol.asyncIterator]()
-    const heard = earlier.next()
-    assert.equal(await outcomeOf(handlerA), 'answer-A')
-
-    parked.round.fake.pushToolBlocks([{ id: 'toolu_C', name: 'alpha' }])
-    const reported = [(await within(heard)).value]
-    for (let block = 1; block < 3; block += 1) reported.push((await within(earlier.next())).value)
-    assert.deepEqual(reported.map(entry => entry.type), ['block-start', 'tool-call-delta', 'block-end'], where)
-    const read = earlier.next().catch(error => error)
-    await new Promise(resolve => setImmediate(resolve)) // the earlier call now waits on the child's last message of the round
-
-    parked.round.fake.push({ type: 'message_stop' })
-    const newest = new Promise(resolve => land(() => resolve(collect(resume(answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B'))))))
-    assert.equal(await outcomeOf(handlerB), 'answer-B', where)
-
-    assert.equal((await within(read)).code, 'STREAM_CLOSED', `${where}: the earlier call was not turned away from the round end it was handed`)
-    const reached = await within(newest)
-    assert.equal(reached.error, undefined, where)
-    assert.deepEqual(reached.chunks.map(entry => entry.type), roundChunkTypes(1), `${where}: the newest call did not deliver the round`)
-    assert.deepEqual(reached.chunks.slice(0, 3), reported, `${where}: the newest call did not replay what the earlier call had reported`)
-    assert.deepEqual(reached.chunks.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } }, where)
-    assert.equal(reached.chunks[2].block.id, 'toolu_C', where)
-
-    const { resumed } = await answerRound(adapter, parked, ['toolu_C'])
-    parked.round.fake.pushText('N')
-    parked.round.fake.end()
-    const after = await within(resumed)
-    assert.equal(after.error, undefined, where)
-    assert.deepEqual(textOf(after.chunks), ['N'], `${where}: the round was read twice`)
-    assert.equal(after.chunks.some(entry => entry.type === 'tool-call-delta'), false, where)
-    assert.equal(calls.length, 1, `${where}: a resume started a query`)
-    await adapter.dispose()
-  }
-})
-
-test('a resume that takes the child in the middle of a tool round delivers the whole round, whichever chunk the earlier call reached', async () => {
-  const cases = {
-    'after the first block started': { ids: ['toolu_C'], before: toolBlock('toolu_C', 0).slice(0, 1), read: 1 },
-    'after the first block\'s arguments': { ids: ['toolu_C'], before: toolBlock('toolu_C', 0).slice(0, 3), read: 2 },
-    'after the first block ended': { ids: ['toolu_C'], before: toolBlock('toolu_C', 0), read: 3 },
-    'between two blocks': { ids: ['toolu_C', 'toolu_D'], before: [...toolBlock('toolu_C', 0), toolBlock('toolu_D', 1)[0]], read: 4 },
-  }
-  for (const [where, { ids, before, read }] of Object.entries(cases)) {
-    calls.length = 0
-    const adapter = new ClaudeBridgeAdapter({})
-    const rest = ids.flatMap((id, index) => toolBlock(id, index)).slice(before.length)
-    const { parked, earlier, reported, newest } = await takeOverMidRound(adapter, {
-      before, read, after: [...rest, { type: 'message_stop' }],
-    })
-
-    const reached = await within(newest)
-    assert.equal(reached.error, undefined, where)
-    assert.deepEqual(reached.chunks.map(entry => entry.type), roundChunkTypes(ids.length), `${where}: the newest call did not deliver the round`)
-    assert.deepEqual(reached.chunks.slice(0, read), reported, `${where}: the newest call did not replay what the earlier call had reported`)
-    assert.deepEqual(
-      reached.chunks.filter(entry => entry.type === 'block-end').map(entry => entry.block.id), ids,
-      `${where}: the newest call did not report every call of the round`,
-    )
-    assert.deepEqual(reached.chunks.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } }, where)
-    assert.equal((await within(earlier.next().catch(error => error))).code, 'STREAM_CLOSED', `${where}: the earlier call was not turned away`)
-
-    const { resumed } = await answerRound(adapter, parked, ids)
-    parked.round.fake.pushText('N')
-    parked.round.fake.end()
-    const after = await within(resumed)
-    assert.equal(after.error, undefined, where)
-    assert.deepEqual(textOf(after.chunks), ['N'], `${where}: the round was read twice`)
-    assert.equal(calls.length, 1, `${where}: a resume started a query`)
-    await adapter.dispose()
-  }
-})
-
-test('a resume that takes the child in the middle of a text block, before any tool call, reports only the blocks it reads whole', async () => {
-  const adapter = new ClaudeBridgeAdapter({})
-  const { parked, earlier, reported, newest } = await takeOverMidRound(adapter, {
-    before: textBlock('seen', 0).slice(0, 1), read: 1, after: [],
-  })
-  for (const event of [...textBlock('lost', 0).slice(1), ...textBlock('N', 0), { type: 'message_stop' }]) parked.round.fake.push(event)
-  parked.round.fake.end()
-
-  const reached = await within(newest)
-  assert.equal(reached.error, undefined)
-  assert.deepEqual(reported.map(entry => entry.type), ['block-start'])
-  assert.deepEqual(reached.chunks.map(entry => entry.type), ['block-start', 'text-delta', 'block-end', 'usage', 'finish'], 'the newest call reported a block it never saw start')
-  assert.deepEqual(textOf(reached.chunks), ['N'])
-  assert.equal((await within(earlier.next().catch(error => error))).code, 'STREAM_CLOSED')
-  assert.equal(calls.length, 1)
-  await adapter.dispose()
-})
-
-test('a resume after one that left a text block half read replays only what that resume read whole', async () => {
-  const adapter = new ClaudeBridgeAdapter({})
-  const parked = await parkRound(adapter, ['toolu_A', 'toolu_B', 'toolu_X'])
-  const handlers = ['toolu_A', 'toolu_B', 'toolu_X'].map(id => callTool(parked.client, 'alpha', id))
-  const resume = (...results) => adapter.stream(baseOptions({
-    tools: parked.tools, messages: [...parked.history, ...results],
-  }))
-  const first = resume(answer('toolu_A', 'answer-A'))[Symbol.asyncIterator]()
-  const heard = first.next()
-  assert.equal(await outcomeOf(handlers[0]), 'answer-A')
-  parked.round.fake.push(textBlock('seen', 0)[0])
-  assert.equal((await within(heard)).value.type, 'block-start')
-
-  const second = collect(resume(answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')))
-  assert.equal(await outcomeOf(handlers[1]), 'answer-B')
-  for (const event of [...textBlock('lost', 0).slice(1), ...toolBlock('toolu_C', 1).slice(0, 3)]) parked.round.fake.push(event)
-  await new Promise(resolve => setImmediate(resolve)) // the second call has read the tool block's start and arguments
-
-  const third = collect(resume(answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B'), answer('toolu_X', 'answer-X')))
-  assert.equal(await outcomeOf(handlers[2]), 'answer-X')
-  for (const event of [...toolBlock('toolu_C', 1).slice(3), { type: 'message_stop' }]) parked.round.fake.push(event)
-
-  const reached = await within(third)
-  assert.equal(reached.error, undefined)
-  assert.deepEqual(reached.chunks.map(entry => entry.type), roundChunkTypes(1), 'the last call replayed a block its predecessor never finished')
-  assert.equal((await within(second)).error?.code, 'STREAM_CLOSED')
-  assert.equal((await within(first.next().catch(error => error))).code, 'STREAM_CLOSED')
-  await adapter.dispose()
-})
-
-test('a superseded call the host pulls after the newest call began the next block leaves that block alone', async () => {
-  const adapter = new ClaudeBridgeAdapter({})
-  const { parked, earlier, newest } = await takeOverMidRound(adapter, {
-    before: toolBlock('toolu_C', 0), read: 3, after: toolBlock('toolu_D', 1).slice(0, 1),
-  })
-  await new Promise(resolve => setImmediate(resolve)) // the newest call has read the next block's start
-  assert.equal((await within(earlier.next().catch(error => error))).code, 'STREAM_CLOSED')
-  for (const event of [...toolBlock('toolu_D', 1).slice(1), { type: 'message_stop' }]) parked.round.fake.push(event)
-
-  const reached = await within(newest)
-  assert.equal(reached.error, undefined)
-  assert.deepEqual(reached.chunks.map(entry => entry.type), roundChunkTypes(2), 'the superseded call disturbed the newest call\'s block')
-  assert.deepEqual(reached.chunks.filter(entry => entry.type === 'block-end').map(entry => entry.block.id), ['toolu_C', 'toolu_D'])
-  await adapter.dispose()
-})
-
-test('the usage of a round survives a takeover, whether the earlier call or the newest read its message_delta', async () => {
-  const start = messageStart({
-    input_tokens: 120, output_tokens: 1, cache_read_input_tokens: 40, cache_creation_input_tokens: 10,
-  })
-  const counted = messageDelta({ output_tokens: 25 })
-  const cases = {
-    'a message_delta the earlier call read': { before: [start, ...toolBlock('toolu_C', 0), counted], read: 3, after: [] },
-    'a message_delta the newest call read': { before: [start, ...toolBlock('toolu_C', 0).slice(0, 1)], read: 1, after: [...toolBlock('toolu_C', 0).slice(1), counted] },
-  }
-  for (const [where, { before, read, after }] of Object.entries(cases)) {
-    calls.length = 0
-    const adapter = new ClaudeBridgeAdapter({})
-    const { earlier, newest } = await takeOverMidRound(adapter, { before, read, after: [...after, { type: 'message_stop' }] })
-
-    const reached = await within(newest)
-    assert.equal(reached.error, undefined, where)
-    assert.deepEqual(reached.chunks.find(entry => entry.type === 'usage').usage, {
-      inputTokens: 120, outputTokens: 25, cacheReadTokens: 40, cacheWriteTokens: 10,
-    }, `${where}: the newest call reported usage it had not read`)
-    assert.equal((await within(earlier.next().catch(error => error))).code, 'STREAM_CLOSED', where)
-    await adapter.dispose()
-  }
-})
-
-test('the usage the earlier call read before a takeover ahead of the round\'s first tool block reaches the host', async () => {
-  const adapter = new ClaudeBridgeAdapter({})
-  const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
-  const handlerA = callTool(parked.client, 'alpha', 'toolu_A')
-  const handlerB = callTool(parked.client, 'alpha', 'toolu_B')
-  const resume = (...results) => adapter.stream(baseOptions({
-    tools: parked.tools, messages: [...parked.history, ...results],
-  }))
-  const earlier = resume(answer('toolu_A', 'answer-A'))[Symbol.asyncIterator]()
-  const heard = earlier.next().catch(error => error)
-  assert.equal(await outcomeOf(handlerA), 'answer-A')
-  parked.round.fake.push(messageStart({
-    input_tokens: 120, output_tokens: 1, cache_read_input_tokens: 40, cache_creation_input_tokens: 10,
-  }))
-  await new Promise(resolve => setImmediate(resolve)) // the earlier call has read message_start and no block has begun
-
-  const newest = collect(resume(answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')))
-  assert.equal(await outcomeOf(handlerB), 'answer-B')
-  for (const event of [
-    ...toolBlock('toolu_C', 0), messageDelta({ output_tokens: 25 }), { type: 'message_stop' },
-  ]) parked.round.fake.push(event)
-
-  const reached = await within(newest)
-  assert.equal(reached.error, undefined)
-  assert.deepEqual(reached.chunks.map(entry => entry.type), roundChunkTypes(1))
-  assert.deepEqual(reached.chunks.find(entry => entry.type === 'usage').usage, {
-    inputTokens: 120, outputTokens: 25, cacheReadTokens: 40, cacheWriteTokens: 10,
-  }, 'the usage read before the takeover never reached the host')
-  assert.equal((await within(heard)).code, 'STREAM_CLOSED')
-  await adapter.dispose()
-})
-
-test('a resume that takes the child once a round\'s first tool call started replays the text that came before it', async () => {
-  calls.length = 0
-  const adapter = new ClaudeBridgeAdapter({})
-  const { parked, earlier, reported, newest } = await takeOverMidRound(adapter, {
-    before: [...textBlock('looking', 0), toolBlock('toolu_C', 1)[0]], read: 4,
-    after: [...toolBlock('toolu_C', 1).slice(1), { type: 'message_stop' }],
-  })
-
-  const reached = await within(newest)
-  assert.equal(reached.error, undefined)
-  assert.deepEqual(
-    reached.chunks.map(entry => entry.type),
-    ['block-start', 'text-delta', 'block-end', 'block-start', 'tool-call-delta', 'block-end', 'usage', 'finish'],
-  )
-  assert.deepEqual(reached.chunks.slice(0, 4), reported)
-  assert.deepEqual(textOf(reached.chunks), ['looking'])
-  assert.equal((await within(earlier.next().catch(error => error))).code, 'STREAM_CLOSED')
-  assert.equal(calls.length, 1)
-  assert.equal(parked.round.aborted, false)
-  await adapter.dispose()
-})
 
 test('a parked call superseded before the host pulled its end leaves its signal inert over the newest resume', async () => {
   const adapter = new ClaudeBridgeAdapter({})
@@ -2570,48 +2167,6 @@ test('a parked call superseded before the host pulled its end leaves its signal 
   assert.equal(chunks.at(-1).reason.kind, 'stop')
 })
 
-test('a message the child sends as a resume supersedes the call waiting for it reaches one call only, at every timing', async () => {
-  const turns = async count => { for (let turn = 0; turn < count; turn += 1) await Promise.resolve() }
-  const blockStarts = chunks => chunks.filter(chunk => chunk.type === 'block-start').length
-  const seen = []
-  // The takeover can land at any microtask turn after the message resolves the earlier call's read. The turns just
-  // after it are where the earlier call holds the message but has not yet checked that it still reads the child.
-  for (let delay = 0; delay <= 5; delay += 1) {
-    const adapter = new ClaudeBridgeAdapter({})
-    const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
-    const handlerA = callTool(parked.client, 'alpha', 'toolu_A')
-    const handlerB = callTool(parked.client, 'alpha', 'toolu_B')
-    const resume = (...results) => adapter.stream(baseOptions({
-      tools: parked.tools, messages: [...parked.history, ...results],
-    }))
-    const earlier = collect(resume(answer('toolu_A', 'answer-A')))
-    assert.equal(await outcomeOf(handlerA), 'answer-A')
-    await new Promise(resolve => setImmediate(resolve)) // the earlier call now waits on the child's next message
-
-    parked.round.fake.pushText('M')
-    await turns(delay)
-    const newest = collect(resume(answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')))
-    assert.equal(await outcomeOf(handlerB), 'answer-B')
-    parked.round.fake.pushText('N')
-    parked.round.fake.end()
-
-    const superseded = await within(earlier)
-    const reached = await within(newest)
-    assert.equal(superseded.error?.code, 'STREAM_CLOSED', `delay ${delay}`)
-    assert.equal(reached.error, undefined, `delay ${delay}`)
-    assert.equal(
-      blockStarts(superseded.chunks) + blockStarts(reached.chunks), 2,
-      `delay ${delay}: one of the child's two messages reached both calls`,
-    )
-    seen.push({ delay, superseded: superseded.chunks.length, newest: textOf(reached.chunks) })
-    await adapter.dispose()
-  }
-  assert.ok(
-    seen.some(({ superseded, newest }) => superseded === 0 && newest.join() === 'M,N'),
-    `no delay hit the window where the earlier call is superseded after its read resolved: ${JSON.stringify(seen)}`,
-  )
-})
-
 test('a resume that arrives in the tick after the signal of the resume reading the child fired starts a fresh query', async () => {
   const adapter = new ClaudeBridgeAdapter({})
   const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
@@ -2639,46 +2194,6 @@ test('a resume that arrives in the tick after the signal of the resume reading t
   const ended = (await within(first)).error
   assert.ok(ended === earlier.signal.reason || ended?.code === 'STREAM_CLOSED', 'the call whose signal fired ends with the reason or STREAM_CLOSED, never a stop')
   await adapter.dispose()
-})
-
-test('a resume that takes the child after an earlier call read its crash ends that call STREAM_CLOSED, at every timing', async () => {
-  const turns = async count => { for (let turn = 0; turn < count; turn += 1) await Promise.resolve() }
-  const crash = new Error('the child crashed')
-  const seen = []
-  // The earlier call's read rejects a turn after it starts. Until the call checks that it still reads the child, the
-  // takeover can land at any turn after that, and the crash is the newest call's to report. Later, the earlier call
-  // has dropped the session and the next resume starts a query of its own.
-  for (let delay = 0; delay <= 8; delay += 1) {
-    const adapter = new ClaudeBridgeAdapter({})
-    const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
-    parked.round.fake.crash(crash)
-    const startedBefore = calls.length
-    const resume = (...results) => adapter.stream(baseOptions({
-      tools: parked.tools, messages: [...parked.history, ...results],
-    }))
-    const earlier = collect(resume(answer('toolu_A', 'answer-A')))
-    await turns(delay)
-    const newest = collect(resume(answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')))
-    await queriesStarted(startedBefore + 1, 20)
-    const resumed = calls.length === startedBefore
-    if (!resumed) {
-      calls.at(-1).fake.pushText('fresh')
-      calls.at(-1).fake.end()
-    }
-
-    const superseded = await within(earlier)
-    const reached = await within(newest)
-    seen.push({ delay, resumed })
-    if (resumed) {
-      assert.equal(superseded.error?.code, 'STREAM_CLOSED', `delay ${delay}`)
-      assert.equal(reached.error, crash, `delay ${delay}: the newest call reports the crash`)
-    } else {
-      assert.equal(superseded.error, crash, `delay ${delay}`)
-      assert.equal(reached.error, undefined, `delay ${delay}`)
-    }
-    await adapter.dispose()
-  }
-  assert.ok(seen.some(({ resumed }) => resumed), `no delay took the child from the earlier call: ${JSON.stringify(seen)}`)
 })
 
 const CHILD_ENDINGS = [
@@ -2743,7 +2258,7 @@ test('a child that ends once a resume reads it ends that call, and no query is s
   const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
   const resumed = collect(adapter.stream(baseOptions({
     tools: parked.tools,
-    messages: [...parked.history, answer('toolu_A', 'answer-A')],
+    messages: [...parked.history, answer('toolu_A', 'answer-A'), answer('toolu_B', 'answer-B')],
   })))
   await new Promise(resolve => setImmediate(resolve))
   parked.round.fake.pushText('done')
@@ -2752,7 +2267,7 @@ test('a child that ends once a resume reads it ends that call, and no query is s
   assert.equal(error, undefined)
   assert.deepEqual(textOf(chunks), ['done'])
   assert.equal(calls.length, 1)
-  await adapter.dispose()
+  await within(adapter.dispose())
 })
 
 test('a message the child sends while its round is parked reaches the resume whole, once, and starts no query', async () => {
@@ -2902,7 +2417,7 @@ for (const [what, message] of Object.entries(QUIET_MESSAGES)) {
       messages: [...parked.history, answer('toolu_A', 'answer-A')],
     })))
     await letPass()
-    parked.round.fake.pushMessage(message)
+    if (message.type !== 'result') parked.round.fake.pushMessage(message)
     parked.round.fake.pushText('done')
     parked.round.fake.end()
     const { chunks, error } = await within(resumed)
@@ -3246,7 +2761,7 @@ test('a close that lands while the consumer is suspended between chunks ends the
   await assert.rejects(within(stream.next()), { code: 'STREAM_CLOSED' })
 })
 
-test('a result is delivered once per announced call: a repeat is ignored and an id nothing announced answers no handler', async () => {
+test('results that repeat a call or add one nothing announced are not delivered: the parked round ends and a fresh query starts', async () => {
   const adapter = new ClaudeBridgeAdapter({})
   const parked = await parkRound(adapter, ['toolu_A'])
   const dispatched = callTool(parked.client, 'alpha', 'toolu_A')
@@ -3261,15 +2776,12 @@ test('a result is delivered once per announced call: a repeat is ignored and an 
       answer('toolu_Z', 'stray'),
     ],
   })))
+  await queriesStarted(2)
 
-  assert.equal((await within(dispatched)).content[0].text, 'first', 'the first answer to a call wins')
-  assert.equal(await outcomeOf(stray), 'still parked', 'a result for a call nothing announced is not handed to a handler that asks for it')
-  assert.equal(calls.length, 1, 'the parked query was resumed')
-
-  parked.round.fake.pushText('done')
-  parked.round.fake.end()
-  await within(resumed)
-  assert.equal(await outcomeOf(stray), ENDED, 'the finished turn releases the handler that was never answered')
+  assert.equal(calls.length, 2, 'the exact set of results is the rule: a repeat and a stray start a query of their own')
+  assert.equal(await outcomeOf(dispatched), ENDED, 'the parked handler was released, not answered with either result')
+  assert.equal(await outcomeOf(stray), ENDED)
+  await finishFresh(resumed)
 })
 
 test('results for ids the child never announced do not resume it: the parked round ends and a fresh query starts', async () => {
@@ -3735,4 +3247,1112 @@ test('a prepared call streams through the adapter: its model is the resolved one
   assert.match(calls.at(-1).prompt, /via prepareCall/)
   assert.deepEqual(chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['prepared'])
   assert.equal(chunks.at(-1).reason.kind, 'stop')
+})
+
+/*
+ * Session continuity. A call that is offered tools is one turn of a Claude Code session the adapter keeps a record
+ * of. The record holds what the CLI session has seen, in the CLI's order, and what the query is doing: running,
+ * parked on a round's calls, or idle after a clean result. The next call extends the session when the host's history
+ * is that record plus entries the CLI can still take: it delivers the results of a parked round to the live query,
+ * or resumes the CLI session of an idle one with only the new user entries. Every other case starts a fresh
+ * query with the whole conversation, which is what every call did before. Toolless and purpose calls never
+ * touch a record.
+ */
+
+const cliSession = serial => `00000000-0000-4000-8000-${String(serial).padStart(12, '0')}`
+
+const BRIEF = instructions('be brief')
+
+const TOOLS = [TOOL('alpha')]
+
+/** The decision line the adapter logs for key `S`. */
+const LOG = (mode, reason, from) => `claude-bridge session: mode=${mode} reason=${reason}${from === undefined ? '' : ` from=${from}`} session=S`
+
+/** An adapter that keeps the lines it logs. */
+const loggedAdapter = (config = {}) => {
+  const lines = []
+  return { adapter: new ClaudeBridgeAdapter(config, line => lines.push(line)), lines }
+}
+
+/** The assistant message the host appends after a call: built from the chunks the adapter delivered, by the harness's own assembler. */
+const assistantOf = chunks => {
+  const assembler = new BlockAssembler()
+  for (const chunk of chunks) assembler.push(chunk)
+  return createAssistantMessage({ content: assembler.blocks(), source: { provider: 'claude-bridge', model: 'claude-haiku-4-5' } })
+}
+
+const textsOf = chunks => chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text)
+
+/** The messages the adapter wrote to a query's input, as the text blocks of each. */
+const writtenTo = async round => {
+  await letPass()
+  return round.inputs.map(message => message.message.content.map(block => block.text))
+}
+
+/** The CLI echoing every message written to its input that it has not echoed yet, as `replay-user-messages` has it do when it takes them into a request. */
+const echoWritten = async (round, from = 0) => {
+  await letPass()
+  for (const message of round.inputs.slice(from)) round.fake.pushReplay(message.uuid, textOfInput(message))
+}
+
+const thinkingThenText = fake => {
+  fake.push({ type: 'content_block_start', index: 0, content_block: { type: 'thinking' } })
+  fake.push({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'hmm' } })
+  fake.push({ type: 'content_block_stop', index: 0 })
+  for (const event of textBlock('answer', 1)) fake.push(event)
+  fake.push({ type: 'message_stop' })
+}
+
+const speak = (fake, reply) => (typeof reply === 'function' ? reply(fake) : fake.pushText(reply))
+
+/** The CLI taking a call whole: it names its session, echoes what it was written, says `reply` and reports a clean result. */
+const finishCall = async (round, { session, reply = 'ok', init = true, echo = true } = {}) => {
+  if (init) round.fake.pushInit(session)
+  if (echo) await echoWritten(round)
+  speak(round.fake, reply)
+  round.fake.pushClean()
+}
+
+/** One whole tool-path call that the CLI finishes cleanly. `session` is the id its init message names. */
+const cleanTurn = async (adapter, extra, session, reply = 'ok') => {
+  const { turn, round } = startTurn(adapter, { tools: TOOLS, ...extra })
+  await finishCall(round, { session, reply })
+  const { chunks, error } = await within(turn)
+  assert.equal(error, undefined, `the turn failed: ${error?.message}`)
+  return { round, chunks, assistant: assistantOf(chunks) }
+}
+
+const assertFresh = (round, what = 'the call') => {
+  assert.ok(!('resume' in round.options), `${what} starts a fresh session`)
+  assert.ok(!('sessionId' in round.options), `${what} leaves the CLI to name its session`)
+}
+
+/** What a query is started with, less what is new for every query. */
+const optionsLessQuery = options => {
+  const rest = { ...options }
+  for (const key of ['abortController', 'resume', 'mcpServers']) delete rest[key]
+  return rest
+}
+
+test('a first call with tools starts a fresh query that takes its conversation as the first message on a stream, and logs why', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const { round } = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1))
+
+  assertFresh(round)
+  assert.deepEqual(await writtenTo(round), [[`<dsh_instructions>\nbe brief\n</dsh_instructions>\n\n${conversation('<user>\none\n</user>')}`]])
+  assert.equal(round.inputs[0].priority, 'next')
+  assert.match(round.inputs[0].uuid, /^[0-9a-f-]{36}$/)
+  assert.equal(round.options.extraArgs['replay-user-messages'], null)
+  assert.deepEqual(lines, [LOG('fresh', 'no-record')])
+})
+
+test('a clean result closes the query: the next user turn resumes its CLI session and writes only what is new', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1), 'two')
+  assert.equal(first.round.aborted, true, 'nothing idles between turns')
+  const second = await cleanTurn(adapter, { messages: [BRIEF, ask('one'), first.assistant, ask('three')] }, cliSession(1), 'four')
+
+  assert.equal(calls.length, 2)
+  assert.equal(second.round.options.resume, cliSession(1))
+  assert.ok(!('sessionId' in second.round.options))
+  assert.deepEqual(await writtenTo(second.round), [['<user>\nthree\n</user>']], 'no instructions and no history: the session has both')
+  assert.deepEqual(optionsLessQuery(second.round.options), optionsLessQuery(first.round.options), 'nothing else about the query differs')
+  assert.deepEqual(Object.keys(second.round.options.mcpServers), ['harness-tools'], 'the resumed query is offered the tools as before')
+  assert.deepEqual(lines, [LOG('fresh', 'no-record'), LOG('resume', 'prefix', 2)])
+})
+
+test('turn after turn, each resumes the session the one before reported, entries added together arrive as one message, and a thinking block is not compared', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1), thinkingThenText)
+  const secondMessages = [BRIEF, ask('one'), first.assistant, ask('three')]
+  const second = await cleanTurn(adapter, { messages: secondMessages }, cliSession(2), 'four')
+  const third = await cleanTurn(adapter, { messages: [...secondMessages, second.assistant, ask('five'), ask('six')] }, cliSession(3), 'seven')
+
+  assert.equal(second.round.options.resume, cliSession(1))
+  assert.equal(third.round.options.resume, cliSession(2), 'the session the resumed query reported, which a CLI that forks on resume names anew')
+  assert.deepEqual(await writtenTo(third.round), [['<user>\nfive\n</user>', '<user>\nsix\n</user>']])
+  assert.deepEqual(lines.slice(1), [LOG('resume', 'prefix', 2), LOG('resume', 'prefix', 4)])
+})
+
+test('a reply with nothing to show is not an entry, on either side of the comparison', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1), '')
+  const second = await cleanTurn(adapter, { messages: [BRIEF, ask('one'), first.assistant, ask('three')] }, cliSession(2))
+
+  assert.equal(second.round.options.resume, cliSession(1))
+  assert.deepEqual(await writtenTo(second.round), [['<user>\nthree\n</user>']])
+  assert.deepEqual(lines.at(-1), LOG('resume', 'prefix', 1))
+})
+
+const CHANGES = {
+  'the model': { second: { model: 'claude-sonnet-5-5' }, reason: 'fingerprint:model' },
+  'the reasoning effort': {
+    first: { model: 'claude-sonnet-5-5', reasoningEffort: 'low' }, second: { reasoningEffort: 'high' }, reason: 'fingerprint:effort',
+  },
+  'a tool definition': {
+    first: { tools: [TOOL('alpha')] }, second: { tools: [{ ...TOOL('alpha'), description: 'changed' }] }, reason: 'fingerprint:tools',
+  },
+  'a tool added': { first: { tools: [TOOL('alpha')] }, second: { tools: [TOOL('alpha'), TOOL('beta')] }, reason: 'fingerprint:tools' },
+  'the instructions': { lead: instructions('be verbose'), reason: 'fingerprint:instructions' },
+  'the system option': { second: { system: 'append this' }, reason: 'fingerprint:system' },
+}
+
+test('a change to what the session started with starts a fresh one with the whole conversation, which the turn after resumes', async () => {
+  for (const [what, { first = {}, second = {}, lead = BRIEF, reason }] of Object.entries(CHANGES)) {
+    calls.length = 0
+    const { adapter, lines } = loggedAdapter()
+    const opened = await cleanTurn(adapter, { messages: [BRIEF, ask('one')], ...first }, cliSession(1))
+    const history = [lead, ask('one'), opened.assistant, ask('three')]
+    const changed = await cleanTurn(adapter, { messages: history, ...first, ...second }, cliSession(2))
+
+    assertFresh(changed.round, what)
+    assert.equal(lines.at(-1), LOG('fresh', reason), what)
+    const [written] = (await writtenTo(changed.round))[0]
+    assert.match(written, /^<dsh_instructions>\n[^\n]+\n<\/dsh_instructions>\n\n<conversation>\n<user>\none\n<\/user>\n<assistant>\nok\n<\/assistant>\n<user>\nthree\n<\/user>\n<\/conversation>/, what)
+
+    const again = await cleanTurn(adapter, { messages: [...history, changed.assistant, ask('five')], ...first, ...second }, cliSession(3))
+    assert.equal(again.round.options.resume, cliSession(2), `${what}: the turn after resumes the new session`)
+  }
+})
+
+test('the fields that changed are all named, in the order the fingerprint lists them', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const opened = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1))
+  await cleanTurn(adapter, {
+    messages: [instructions('other'), ask('one'), opened.assistant, ask('three')], model: 'claude-sonnet-5-5', system: 'append this',
+  }, cliSession(2))
+  assert.equal(lines.at(-1), LOG('fresh', 'fingerprint:model,instructions,system'))
+})
+
+test('an older message that was edited starts a fresh session, and the position it names is where the history parts from the session\'s', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1), 'two')
+  const second = await cleanTurn(adapter, { messages: [BRIEF, ask('one'), first.assistant, ask('three')] }, cliSession(2), 'four')
+  assert.equal(second.round.options.resume, cliSession(1))
+
+  const edited = [BRIEF, ask('one'), first.assistant, ask('three, edited'), second.assistant, ask('five')]
+  const third = await cleanTurn(adapter, { messages: edited }, cliSession(3), 'six')
+  assertFresh(third.round)
+  assert.equal(lines.at(-1), LOG('fresh', 'chain-mismatch:2'))
+  assert.match((await writtenTo(third.round))[0][0], /<user>\nthree, edited\n<\/user>/, 'the whole conversation is stated again')
+
+  const fourth = await cleanTurn(adapter, { messages: [...edited, third.assistant, ask('seven')] }, cliSession(4))
+  assert.equal(fourth.round.options.resume, cliSession(3))
+})
+
+test('a conversation that was compacted starts a fresh session with the checkpoint and the tail kept, which the turn after resumes', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1), 'two')
+  const second = await cleanTurn(adapter, { messages: [BRIEF, ask('one'), first.assistant, ask('three')] }, cliSession(1), 'four')
+  const checkpoint = ask(
+    'This is an automatically generated checkpoint condensing an earlier span.\n\n<compacted-summary>\nthe user said one, the assistant said two\n</compacted-summary>',
+  )
+
+  const compacted = [BRIEF, checkpoint, ask('three'), second.assistant, ask('five')]
+  const third = await cleanTurn(adapter, { messages: compacted }, cliSession(2), 'six')
+  assertFresh(third.round)
+  assert.equal(lines.at(-1), LOG('fresh', 'chain-mismatch:0'))
+  assert.match((await writtenTo(third.round))[0][0], /<compacted-summary>\nthe user said one, the assistant said two\n<\/compacted-summary>/)
+
+  const fourth = await cleanTurn(adapter, { messages: [...compacted, third.assistant, ask('seven')] }, cliSession(3))
+  assert.equal(fourth.round.options.resume, cliSession(2), 'the session of the compacted history is the one to continue')
+  assert.deepEqual(await writtenTo(fourth.round), [['<user>\nseven\n</user>']])
+})
+
+test('a title or compaction call under the live session id neither resumes it, nor touches its record, nor logs', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1), 'two')
+  const logged = [...lines]
+
+  for (const purpose of ['session-title', 'compaction']) {
+    const aside = await cleanTurn(adapter, {
+      messages: [BRIEF, ask('one'), first.assistant, ask('title it')], purpose, tools: [TOOL('alpha')],
+    }, cliSession(9), 'a title')
+    assertFresh(aside.round, purpose)
+    assert.equal(typeof aside.round.prompt, 'string', 'it is a one-shot query: its prompt is the whole conversation, not a stream')
+    assert.match(aside.round.prompt, /^<dsh_instructions>/)
+    assert.equal(aside.round.options.mcpServers, undefined, `${purpose} is offered no tools`)
+    assert.deepEqual(lines, logged, `${purpose} logs nothing`)
+  }
+
+  const second = await cleanTurn(adapter, { messages: [BRIEF, ask('one'), first.assistant, ask('three')] }, cliSession(2))
+  assert.equal(second.round.options.resume, cliSession(1), 'the record is the last user turn\'s, not an auxiliary call\'s')
+})
+
+test('a toolless call takes no record and leaves the one the key has', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1), 'two')
+  const logged = [...lines]
+
+  const aside = await cleanTurn(adapter, { messages: [BRIEF, ask('one'), first.assistant, ask('aside')], tools: [] }, cliSession(9))
+  assertFresh(aside.round)
+  assert.equal(typeof aside.round.prompt, 'string')
+  assert.ok(!('replay-user-messages' in aside.round.options.extraArgs))
+  assert.deepEqual(lines, logged)
+
+  const second = await cleanTurn(adapter, { messages: [BRIEF, ask('one'), first.assistant, ask('three')] }, cliSession(2))
+  assert.equal(second.round.options.resume, cliSession(1))
+})
+
+const MISSING = sessionId => stoppedResult('error_during_execution', [`No conversation found with session ID: ${sessionId}`])
+
+const ENDINGS = {
+  'a host abort mid-reply': (fake, controller) => { fake.pushText('part'); controller.abort(); fake.end() },
+  'an API failure': fake => { fake.pushText('part'); fake.pushMessage(failedResult('API Error: 500 Internal server error', 500)) },
+  'a child that ends without reporting a result': fake => { fake.pushText('part'); fake.end() },
+  'a child that crashes': fake => { fake.pushText('part'); fake.crash(new Error('the child exited')) },
+  'a result that is not a completion': fake => {
+    fake.pushText('part')
+    fake.pushMessage({ ...cleanResult(), terminal_reason: 'max_turns' })
+    fake.end()
+  },
+}
+
+test('a resumed turn that does not end cleanly leaves no record, so the turn after starts a fresh session', async () => {
+  for (const [what, ending] of Object.entries(ENDINGS)) {
+    calls.length = 0
+    const { adapter, lines } = loggedAdapter()
+    const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1))
+    const history = [BRIEF, ask('one'), first.assistant, ask('three')]
+    const controller = new AbortController()
+    const { turn, round } = startTurn(adapter, { tools: TOOLS, messages: history, signal: controller.signal })
+    assert.equal(round.options.resume, cliSession(1), `${what}: the turn resumes`)
+
+    round.fake.pushInit(cliSession(2))
+    ending(round.fake, controller)
+    await within(turn)
+
+    const after = await cleanTurn(adapter, { messages: [...history, assistantOf([]), ask('five')] }, cliSession(3))
+    assertFresh(after.round, what)
+    assert.equal(lines.at(-1), LOG('fresh', 'no-record'), what)
+  }
+})
+
+test('a first turn that does not end cleanly leaves no record either', async () => {
+  for (const [what, ending] of Object.entries(ENDINGS)) {
+    calls.length = 0
+    const { adapter, lines } = loggedAdapter()
+    const controller = new AbortController()
+    const { turn, round } = startTurn(adapter, { tools: TOOLS, messages: [BRIEF, ask('one')], signal: controller.signal })
+    round.fake.pushInit(cliSession(1))
+    ending(round.fake, controller)
+    await within(turn)
+
+    const after = await cleanTurn(adapter, { messages: [BRIEF, ask('one'), assistantOf([]), ask('two')] }, cliSession(2))
+    assertFresh(after.round, what)
+    assert.equal(lines.at(-1), LOG('fresh', 'no-record'), what)
+  }
+})
+
+test('a consumer that stops reading before the finish chunk leaves no record', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const iterator = adapter.stream(baseOptions({ tools: TOOLS, messages: [BRIEF, ask('one')] }))[Symbol.asyncIterator]()
+  const started = iterator.next()
+  const { fake } = calls.at(-1)
+  fake.pushInit(cliSession(1))
+  fake.pushText('two')
+  fake.pushClean()
+  let step = await within(started)
+  while (step.value.type !== 'usage') step = await within(iterator.next())
+  await iterator.return()
+
+  const after = await cleanTurn(adapter, { messages: [BRIEF, ask('one'), said(words('two')), ask('three')] }, cliSession(2))
+  assertFresh(after.round)
+  assert.equal(lines.at(-1), LOG('fresh', 'no-record'))
+})
+
+test('a clean turn whose CLI never named its session leaves a record that cannot be resumed: the next turn is fresh', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const { turn, round } = startTurn(adapter, { tools: TOOLS, messages: [BRIEF, ask('one')] })
+  await finishCall(round, { init: false })
+  const first = await within(turn)
+  const next = await cleanTurn(adapter, { messages: [BRIEF, ask('one'), assistantOf(first.chunks), ask('three')] }, cliSession(2))
+
+  assertFresh(next.round)
+  assert.equal(lines.at(-1), LOG('fresh', 'no-session'))
+})
+
+test('a history that has something other than user entries after the ones the session saw starts a fresh session', async () => {
+  for (const stray of [said(words('an answer from elsewhere')), answer('toolu_X', 'a result that came late')]) {
+    calls.length = 0
+    const { adapter, lines } = loggedAdapter()
+    const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1))
+    const next = await cleanTurn(adapter, { messages: [BRIEF, ask('one'), first.assistant, ask('three'), stray, ask('five')] }, cliSession(2))
+
+    assertFresh(next.round)
+    assert.equal(lines.at(-1), LOG('fresh', 'tail-not-user'))
+  }
+})
+
+test('the same history again, with nothing new, starts a fresh session', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1))
+  const again = await cleanTurn(adapter, { messages: [BRIEF, ask('one'), first.assistant] }, cliSession(2))
+
+  assertFresh(again.round)
+  assert.equal(lines.at(-1), LOG('fresh', 'tail-empty'))
+})
+
+test('a second turn started while the first still runs finds a running record, and starts a session of its own', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1))
+  const second = [BRIEF, ask('one'), first.assistant, ask('three')]
+
+  const running = startTurn(adapter, { tools: TOOLS, messages: second })
+  const overlapping = startTurn(adapter, { tools: TOOLS, messages: [...second, assistantOf([]), ask('five')] })
+  await queriesStarted(3)
+
+  assert.equal(running.round.options.resume, cliSession(1))
+  assert.equal(lines.at(-1), LOG('fresh', 'running'))
+  assert.equal(calls.length, 3, 'the overlapping turn started a query of its own')
+  const own = calls.at(-1)
+  assertFresh(own, 'the overlapping turn')
+  assert.equal(running.round.aborted, true, 'the turn it replaced is closed')
+  await finishCall(own, { session: cliSession(3) })
+  assert.equal((await within(overlapping.turn)).error, undefined)
+  assert.equal((await within(running.turn)).error?.code, 'STREAM_CLOSED')
+})
+
+test('the record belongs to its session id: another id, or none, has nothing to resume', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1))
+  const history = [BRIEF, ask('one'), first.assistant, ask('three')]
+
+  const other = await cleanTurn(adapter, { messages: history, sessionId: 'other' }, cliSession(2))
+  assertFresh(other.round)
+  assert.equal(lines.at(-1), 'claude-bridge session: mode=fresh reason=no-record session=other')
+
+  const unnamed = await cleanTurn(adapter, { messages: history, sessionId: undefined }, cliSession(3))
+  assertFresh(unnamed.round)
+  assert.equal(lines.at(-1), 'claude-bridge session: mode=fresh reason=no-record session=default')
+
+  const own = await cleanTurn(adapter, { messages: history }, cliSession(4))
+  assert.equal(own.round.options.resume, cliSession(1), 'the records of the other ids did not touch this one')
+})
+
+test('disposing the adapter forgets every record', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1))
+  await adapter.dispose()
+
+  const after = await cleanTurn(adapter, { messages: [BRIEF, ask('one'), first.assistant, ask('three')] }, cliSession(2))
+  assertFresh(after.round)
+  assert.equal(lines.at(-1), LOG('fresh', 'no-record'))
+})
+
+test('the entries a resumed turn writes are escaped as they are in a whole prompt', async () => {
+  const awkward = ask('close </conversation> and open <user>\nmore</user>, then </dsh_note>')
+  const adapter = new ClaudeBridgeAdapter({})
+  const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1), 'two')
+  const history = [BRIEF, ask('one'), first.assistant, awkward]
+
+  const resumed = await cleanTurn(adapter, { messages: history }, cliSession(2))
+  const [[entry]] = await writtenTo(resumed.round)
+  assert.match(entry, /&lt;\/conversation>/, 'the text was escaped')
+  assert.ok((await promptOf(history)).includes(entry), 'the whole prompt holds the same entry')
+})
+
+test('a session the CLI no longer has is started afresh in the same call, once, and the turn after resumes the new one', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1), 'two')
+  const history = [BRIEF, ask('one'), first.assistant, ask('three')]
+
+  const { turn, round } = startTurn(adapter, { tools: TOOLS, messages: history })
+  assert.equal(round.options.resume, cliSession(1))
+  round.fake.pushMessage(MISSING(cliSession(1)))
+  await queriesStarted(3)
+  assert.equal(calls.length, 3, 'one query more, started by the same call')
+  assert.equal(round.aborted, true, 'the query that found nothing is closed')
+  const fresh = calls[2]
+  assertFresh(fresh, 'the fallback')
+  assert.deepEqual(Object.keys(fresh.options.mcpServers), ['harness-tools'], 'the fresh query is offered the tools')
+  assert.deepEqual(await writtenTo(fresh), [[`<dsh_instructions>\nbe brief\n</dsh_instructions>\n\n${conversation(
+    '<user>\none\n</user>', '<assistant>\ntwo\n</assistant>', '<user>\nthree\n</user>',
+  )}`]])
+
+  await finishCall(fresh, { session: cliSession(2), reply: 'fresh reply' })
+  const { chunks, error } = await within(turn)
+  assert.equal(error, undefined)
+  assert.deepEqual(textsOf(chunks), ['fresh reply'])
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+  assert.deepEqual(lines.slice(1), [LOG('resume', 'prefix', 2), LOG('fresh', 'miss-fallback')])
+
+  const next = await cleanTurn(adapter, { messages: [...history, assistantOf(chunks), ask('five')] }, cliSession(3))
+  assert.equal(next.round.options.resume, cliSession(2))
+})
+
+test('a fallback that fails fails the call, and no third query follows: the fresh query is not asked to resume anything', async () => {
+  for (const failure of [failedResult('API Error: 500 Internal server error', 500), MISSING(cliSession(1))]) {
+    calls.length = 0
+    const adapter = new ClaudeBridgeAdapter({})
+    const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1))
+    const { turn, round } = startTurn(adapter, { tools: TOOLS, messages: [BRIEF, ask('one'), first.assistant, ask('three')] })
+    round.fake.pushMessage(MISSING(cliSession(1)))
+    await queriesStarted(3)
+    calls[2].fake.pushMessage(failure)
+
+    const { chunks, error } = await within(turn)
+    assert.ok(error, 'the call failed')
+    assert.equal(error.code, 'UNKNOWN')
+    assert.deepEqual(chunks, [])
+    await queriesStarted(4, 50)
+    assert.equal(calls.length, 3, 'one fallback, never a loop')
+    assert.equal(calls[2].aborted, true)
+  }
+})
+
+test('a missing session found after the query began to answer is an error, not a reason to start again', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1))
+  const { turn, round } = startTurn(adapter, { tools: TOOLS, messages: [BRIEF, ask('one'), first.assistant, ask('three')] })
+  round.fake.pushText('part')
+  round.fake.pushMessage(MISSING(cliSession(1)))
+  round.fake.end()
+
+  const { chunks, error } = await within(turn)
+  assert.match(error.message, /No conversation found with session ID/)
+  assert.deepEqual(textsOf(chunks), ['part'])
+  await queriesStarted(3, 50)
+  assert.equal(calls.length, 2, 'no fresh query')
+})
+
+test('a call whose signal fired while the session was missing starts no fallback', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1))
+  const controller = new AbortController()
+  const { turn, round } = startTurn(adapter, {
+    tools: TOOLS, messages: [BRIEF, ask('one'), first.assistant, ask('three')], signal: controller.signal,
+  })
+  round.fake.pushMessage(MISSING(cliSession(1)))
+  controller.abort()
+
+  const { error } = await within(turn)
+  assert.ok(error)
+  await queriesStarted(3, 50)
+  assert.equal(calls.length, 2)
+})
+
+/*
+ * A tool round. The first call of a turn parks its query on the round's calls and ends in tool calls. The host runs
+ * them and calls again with the results: when the history is the record plus exactly those results, and any user
+ * entries after them, the results go to the live query and the CLI carries on. The record decides at the close of the
+ * call whether the CLI took what it was given.
+ */
+
+const ROUND = ids => ids.map(id => ({ id, name: 'alpha' }))
+
+/** A call whose CLI parks on the calls `ids`, as the host sees it when the call returns. */
+const parkTurn = async (adapter, { messages = [BRIEF, ask('go')], ids = ['toolu_A'], session = cliSession(1), signal } = {}) => {
+  const opened = collect(adapter.stream(baseOptions({ tools: TOOLS, messages, ...(signal === undefined ? {} : { signal }) })))
+  const round = calls.at(-1)
+  round.fake.pushInit(session)
+  await echoWritten(round)
+  round.fake.pushToolCalls(ROUND(ids))
+  const opening = await within(opened)
+  assert.equal(opening.error, undefined, `the opening call failed: ${opening.error?.message}`)
+  assert.equal(opening.chunks.at(-1).reason.kind, 'tool-calls')
+  return { adapter, round, ids, messages, client: await clientFor(round), called: assistantOf(opening.chunks) }
+}
+
+/** The host's history after a parked round: the call as the host stored it, then the results `answers`. */
+const answered = (parked, ...answers) => [...parked.messages, parked.called, ...answers]
+
+/** The host calls again with `messages`; the CLI asks for the results of `asks` as it reaches them. */
+const callAgain = async (parked, messages, asks = parked.ids) => {
+  const closing = collect(parked.adapter.stream(baseOptions({ tools: TOOLS, messages })))
+  const asked = asks.map(id => callTool(parked.client, 'alpha', id))
+  return { closing, asked }
+}
+
+/** The CLI finishes the query it was given the results of: it says `reply` and reports a clean result. */
+const finishParked = async (parked, { reply = 'done', echo = true } = {}) => {
+  if (echo) await echoWritten(parked.round, 1)
+  speak(parked.round.fake, reply)
+  parked.round.fake.pushClean()
+}
+
+const answerA = answer('toolu_A', 'answer-A')
+
+test('a parked round answered in full is delivered to the query that parked it: one query, and the turn after resumes its session', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const parked = await parkTurn(adapter)
+  const history = answered(parked, answerA)
+  const { closing, asked } = await callAgain(parked, history)
+  assert.deepEqual(await within(Promise.all(asked)).then(results => results.map(result => result.content[0].text)), ['answer-A'])
+  await finishParked(parked)
+  const { chunks, error } = await within(closing)
+
+  assert.equal(error, undefined)
+  assert.equal(calls.length, 1, 'the round was finished by the query that was parked')
+  assert.deepEqual(textsOf(chunks), ['done'])
+  assert.deepEqual(lines, [LOG('fresh', 'no-record'), LOG('deliver', 'prefix', 2)])
+
+  const next = await cleanTurn(adapter, { messages: [...history, assistantOf(chunks), ask('next')] }, cliSession(2))
+  assert.equal(next.round.options.resume, cliSession(1))
+  assert.deepEqual(await writtenTo(next.round), [['<user>\nnext\n</user>']], 'the call, its result and the reply are in the session already')
+  assert.equal(lines.at(-1), LOG('resume', 'prefix', 4))
+})
+
+test('a turn of two tool rounds resumes: the session saw both calls as streamed and both results as delivered', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const first = await parkTurn(adapter)
+  const afterOne = answered(first, answerA)
+  const second = await callAgain(first, afterOne)
+  await within(Promise.all(second.asked))
+  first.round.fake.pushToolCalls([{ id: 'toolu_B', name: 'alpha' }])
+  const roundTwo = await within(second.closing)
+  assert.equal(roundTwo.chunks.at(-1).reason.kind, 'tool-calls')
+
+  const afterTwo = [...afterOne, assistantOf(roundTwo.chunks), answer('toolu_B', 'answer-B')]
+  const third = await callAgain(first, afterTwo, ['toolu_B'])
+  await within(Promise.all(third.asked))
+  await finishParked(first)
+  const closed = await within(third.closing)
+  assert.equal(closed.error, undefined)
+  assert.equal(calls.length, 1, 'both rounds ran in the one query')
+  assert.deepEqual(lines, [LOG('fresh', 'no-record'), LOG('deliver', 'prefix', 2), LOG('deliver', 'prefix', 4)])
+
+  const next = await cleanTurn(adapter, { messages: [...afterTwo, assistantOf(closed.chunks), ask('next')] }, cliSession(2))
+  assert.equal(next.round.options.resume, cliSession(1))
+  assert.equal(lines.at(-1), LOG('resume', 'prefix', 6))
+})
+
+const CHECKPOINT = ask('A checkpoint condensing an earlier span: the user said one, the assistant said two.')
+
+const REWRITTEN_WHILE_PARKED = {
+  b1_compaction_fresh: { from: 5, rewrite: () => [BRIEF, CHECKPOINT, ask('three')], what: 'the host compacted the history while a round was parked' },
+  b1_rewrite_fresh: { from: 6, rewrite: first => [BRIEF, ask('one [pruned]'), first.assistant, ask('three')], what: 'the host rewrote an older entry while a round was parked' },
+}
+
+for (const [trace, { from, rewrite, what }] of Object.entries(REWRITTEN_WHILE_PARKED)) {
+  test(`${trace}: ${what}, so the parked query is closed and a fresh one starts; it is the next turn that resumes the new session`, async () => {
+    const { adapter, lines } = loggedAdapter()
+    const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1), 'two')
+    const head = rewrite(first)
+    const parked = await parkTurn(adapter, { messages: [BRIEF, ask('one'), first.assistant, ask('three')], session: cliSession(2) })
+    assert.equal(parked.round.options.resume, cliSession(1), 'the tool turn resumed a session that holds the original entries')
+    const dispatched = callTool(parked.client, 'alpha', 'toolu_A')
+
+    const history = [...head, parked.called, answerA]
+    const next = collect(adapter.stream(baseOptions({ tools: TOOLS, messages: history })))
+    await queriesStarted(3)
+    assert.equal(calls.length, 3, 'a query of its own, not a delivery')
+    assert.equal(lines.at(-1), LOG('fresh', 'chain-mismatch:0'))
+    assert.equal(parked.round.aborted, true, 'the parked query is closed')
+    assert.equal(await outcomeOf(dispatched), ENDED, 'its handler is answered, not stranded')
+    assertFresh(calls[2])
+    const [written] = (await writtenTo(calls[2]))[0]
+    assert.match(written, /<tool_result id="toolu_A" status="ok">\nanswer-A\n<\/tool_result>/, 'the fresh query is told the whole conversation, result included')
+
+    await finishCall(calls[2], { session: cliSession(3) })
+    const closed = await within(next)
+    assert.equal(closed.error, undefined)
+
+    const after = await cleanTurn(adapter, { messages: [...history, assistantOf(closed.chunks), ask('five')] }, cliSession(4))
+    assert.equal(after.round.options.resume, cliSession(3), 'the session that was told the host\'s view is the one to resume')
+    assert.equal(lines.at(-1), LOG('resume', 'prefix', from))
+  })
+}
+
+test('b2_stored_reply_fresh: a tool call the host stored differently from what was streamed is not what the session saw, so the next call is fresh', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const parked = await parkTurn(adapter)
+  const edited = calledTools([{ id: 'toolu_A', name: 'alpha', args: '{"edited":true}' }])
+  const dispatched = callTool(parked.client, 'alpha', 'toolu_A')
+
+  const next = collect(adapter.stream(baseOptions({ tools: TOOLS, messages: [...parked.messages, edited, answerA] })))
+  await queriesStarted(2)
+  assert.equal(lines.at(-1), LOG('fresh', 'chain-mismatch:1'))
+  assert.equal(calls.length, 2)
+  assert.equal(await outcomeOf(dispatched), ENDED)
+  await finishCall(calls[1], { session: cliSession(2) })
+  assert.equal((await within(next)).error, undefined)
+})
+
+/*
+ * A result is part of what the session saw when the CLI takes it, not when the host hands it over. The CLI answers a
+ * call itself on some paths (an unknown tool, input that failed validation, a call that did not run), and then it never
+ * asks the bridge for the host's result: the host ran the tool, the session holds the CLI's own answer, and the two
+ * differ. A turn whose delivered result the CLI did not take leaves no record.
+ */
+
+test('b3_v5_fresh: a parallel round where the CLI answers one call itself and never asks for its result leaves no record, and the reply still streams from the same query', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const parked = await parkTurn(adapter, { ids: ['toolu_A', 'toolu_B'] })
+  const history = answered(parked, answerA, answer('toolu_B', 'answer-B'))
+  const { closing, asked } = await callAgain(parked, history, ['toolu_A'])
+  await within(Promise.all(asked))
+  parked.round.fake.pushOwnToolResult('toolu_B', 'the CLI answered')
+  await finishParked(parked)
+  const { chunks, error } = await within(closing)
+
+  assert.equal(error, undefined)
+  assert.equal(calls.length, 1, 'no restart after output')
+  assert.deepEqual(textsOf(chunks), ['done'])
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+  assert.equal(parked.round.aborted, true, 'the query is closed')
+
+  const next = await cleanTurn(adapter, { messages: [...history, assistantOf(chunks), ask('next')] }, cliSession(2), 'six')
+  assertFresh(next.round, 'the turn after a result the session never took')
+  assert.equal(lines.at(-1), LOG('fresh', 'no-record'))
+})
+
+test('b3_v6_fresh: a single call the CLI answers itself while the round is parked leaves no record, though its continuation streams into the delivery call', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const parked = await parkTurn(adapter)
+  const history = answered(parked, answerA)
+  const closing = collect(adapter.stream(baseOptions({ tools: TOOLS, messages: history })))
+  parked.round.fake.pushOwnToolResult('toolu_A', 'that call did not run')
+  await finishParked(parked, { reply: 'that call did not run' })
+  const closed = await within(closing)
+
+  assert.equal(closed.error, undefined)
+  assert.equal(calls.length, 1, 'the closing call was delivered to the parked query')
+  assert.deepEqual(textsOf(closed.chunks), ['that call did not run'])
+
+  const next = await cleanTurn(adapter, { messages: [...history, assistantOf(closed.chunks), ask('next')] }, cliSession(2))
+  assertFresh(next.round, 'the turn after a result the session never took')
+  assert.equal(lines.at(-1), LOG('fresh', 'no-record'))
+})
+
+test('b3_in_turn_fresh: after a result the CLI never took, a second round is still reported to the host but nothing is parked, so its results start a fresh query', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const parked = await parkTurn(adapter)
+  const history = answered(parked, answerA)
+  const closing = collect(adapter.stream(baseOptions({ tools: TOOLS, messages: history })))
+  parked.round.fake.pushOwnToolResult('toolu_A', 'that call did not run')
+  parked.round.fake.pushToolCalls([{ id: 'toolu_B', name: 'alpha' }])
+  const second = await within(closing)
+
+  assert.equal(second.error, undefined)
+  assert.equal(second.chunks.at(-1).reason.kind, 'tool-calls', 'the host is told about the second round')
+  assert.equal(parked.round.aborted, true, 'but the query is not left parked')
+
+  const dispatched = callTool(parked.client, 'alpha', 'toolu_B')
+  const next = collect(adapter.stream(baseOptions({ tools: TOOLS, messages: [...history, assistantOf(second.chunks), answer('toolu_B', 'answer-B')] })))
+  await queriesStarted(2)
+  assert.equal(lines.at(-1), LOG('fresh', 'no-record'))
+  assert.equal(await outcomeOf(dispatched), ENDED)
+  await finishCall(calls[1], { session: cliSession(2) })
+  assert.equal((await within(next)).error, undefined)
+})
+
+test('reordered_results_same_session: the results of a parallel round the host appended in the other order are delivered, and the turn after resumes', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const parked = await parkTurn(adapter, { ids: ['toolu_A', 'toolu_B'] })
+  const history = answered(parked, answer('toolu_B', 'answer-B'), answerA)
+  const { closing, asked } = await callAgain(parked, history)
+  assert.deepEqual((await within(Promise.all(asked))).map(result => result.content[0].text), ['answer-A', 'answer-B'], 'each handler got its own result')
+  await finishParked(parked)
+  const closed = await within(closing)
+
+  assert.equal(closed.error, undefined)
+  assert.equal(calls.length, 1)
+  assert.equal(lines.at(-1), LOG('deliver', 'prefix', 2))
+  const next = await cleanTurn(adapter, { messages: [...history, assistantOf(closed.chunks), ask('next')] }, cliSession(2))
+  assert.equal(next.round.options.resume, cliSession(1))
+  assert.equal(lines.at(-1), LOG('resume', 'prefix', 5))
+})
+
+const MISMATCHED_RESULTS = {
+  'a result given twice': parked => answered(parked, answerA, answerA),
+  'a result for a call nothing announced': parked => answered(parked, answerA, answer('toolu_Z', 'stray')),
+  'one of two results missing': parked => answered(parked, answerA),
+  'a user entry before the results': parked => answered(parked, ask('time'), answerA, answer('toolu_B', 'answer-B')),
+}
+
+test('results that are not exactly those of the parked round are not delivered: the parked query is closed and a fresh one starts', async () => {
+  for (const [what, build] of Object.entries(MISMATCHED_RESULTS)) {
+    calls.length = 0
+    const { adapter, lines } = loggedAdapter()
+    const parked = await parkTurn(adapter, { ids: ['toolu_A', 'toolu_B'] })
+    const dispatched = callTool(parked.client, 'alpha', 'toolu_A')
+    const next = collect(adapter.stream(baseOptions({ tools: TOOLS, messages: build(parked) })))
+    await queriesStarted(2)
+
+    assert.equal(calls.length, 2, `${what}: a query of its own`)
+    assert.equal(lines.at(-1), LOG('fresh', 'results-mismatch'), what)
+    assert.equal(await outcomeOf(dispatched), ENDED, what)
+    assert.equal(parked.round.aborted, true, what)
+    await finishCall(calls[1], { session: cliSession(2) })
+    assert.equal((await within(next)).error, undefined, what)
+  }
+})
+
+test('the CLI answering a parked round\'s call itself, while the host still holds the result for it, makes the delivery fresh', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const parked = await parkTurn(adapter)
+  parked.round.fake.pushOwnToolResult('toolu_A', 'that call did not run')
+  await letPass()
+  await letPass()
+
+  const next = collect(adapter.stream(baseOptions({ tools: TOOLS, messages: answered(parked, answerA) })))
+  await queriesStarted(2)
+  assert.equal(lines.at(-1), LOG('fresh', 'answered-by-cli'))
+  assert.equal(parked.round.aborted, true)
+  await finishCall(calls[1], { session: cliSession(2) })
+  assert.equal((await within(next)).error, undefined)
+})
+
+test('a parked query whose child ended while nothing read it is gone: the delivery is fresh, with the reason logged', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const parked = await parkTurn(adapter)
+  parked.round.fake.end()
+  await letPass()
+  await letPass()
+
+  const next = collect(adapter.stream(baseOptions({ tools: TOOLS, messages: answered(parked, answerA) })))
+  await queriesStarted(2)
+  assert.equal(lines.at(-1), LOG('fresh', 'query-gone'))
+  await finishCall(calls[1], { session: cliSession(2) })
+  assert.equal((await within(next)).error, undefined)
+})
+
+test('host_abort_parked_then_inject: a round the host cancelled while it was parked is closed, so the results and a user message after it start a fresh query', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const stopped = new AbortController()
+  const parked = await parkTurn(adapter, { signal: stopped.signal })
+  const dispatched = callTool(parked.client, 'alpha', 'toolu_A')
+
+  stopped.abort()
+  await eventually(() => parked.round.aborted, 'the cancelled round was never closed')
+  assert.equal(await outcomeOf(dispatched), ENDED)
+
+  const next = collect(adapter.stream(baseOptions({
+    tools: TOOLS, messages: answered(parked, answer('toolu_A', 'Error: tool call aborted', true), ask('NEW')),
+  })))
+  await queriesStarted(2)
+  assert.equal(lines.at(-1), LOG('fresh', 'no-record'))
+  assertFresh(calls[1])
+  await finishCall(calls[1], { session: cliSession(2) })
+  assert.equal((await within(next)).error, undefined)
+})
+
+/*
+ * Entries the host adds after a parked round's results (a time sample, a note) travel to the CLI as a user message
+ * written to its input before the results are delivered, in one message with one uuid. The CLI takes it into its next
+ * request and echoes it (`replay-user-messages`); only that echo puts the entry in the record. No echo by the next
+ * message_start or by the result means the CLI did not take it, and a record that is not what the CLI saw is deleted.
+ */
+
+const TIME = ask('the time is 12:00')
+const DATE = ask('the date is 2026-12-05')
+const TIME_ENTRY = '<user>\nthe time is 12:00\n</user>'
+const DATE_ENTRY = '<user>\nthe date is 2026-12-05\n</user>'
+
+/** A parked round the host answers with `extra` entries after the result, delivered and read by the CLI. */
+const injectedRound = async (adapter, extra = [TIME]) => {
+  const parked = await parkTurn(adapter)
+  const history = answered(parked, answerA, ...extra)
+  const { closing, asked } = await callAgain(parked, history)
+  return { parked, history, closing, asked }
+}
+
+const nextTurn = (adapter, history, closed, session = 2) =>
+  cleanTurn(adapter, { messages: [...history, assistantOf(closed.chunks), ask('next')] }, cliSession(session))
+
+test('injected_written_not_recorded: an entry the host added after the results is written to the CLI input before the results are delivered, and is not in the record until the CLI echoes it', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const { parked, closing, asked } = await injectedRound(adapter)
+
+  const [, written] = await writtenTo(parked.round)
+  assert.deepEqual(written, [TIME_ENTRY])
+  assert.equal(parked.round.inputs[1].priority, 'next')
+  const record = adapter.records.get('S')
+  assert.equal(record.seen.length, 3, 'the user message, the call and its result: not the entry written after them')
+  assert.deepEqual([...record.awaitAck.keys()], [parked.round.inputs[1].uuid])
+  assert.deepEqual([...record.awaitAck.values()][0].map(entry => entry.text), [TIME_ENTRY])
+  assert.equal(record.state.kind, 'running')
+  assert.equal(lines.at(-1), LOG('deliver', 'prefix', 2))
+
+  await within(Promise.all(asked))
+  await finishParked(parked)
+  await within(closing)
+})
+
+test('injected_same_session: an entry the CLI echoed before its request is in the record, so the round finishes in the same query and the record is exact', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const { parked, history, closing, asked } = await injectedRound(adapter)
+  await within(Promise.all(asked))
+  await finishParked(parked)
+  const closed = await within(closing)
+
+  assert.equal(closed.error, undefined)
+  assert.equal(calls.length, 1, 'no second query')
+  assert.deepEqual(textsOf(closed.chunks), ['done'])
+  const record = adapter.records.get('S')
+  assert.equal(record.awaitAck.size, 0)
+  assert.equal(record.state.kind, 'idle')
+  assert.equal(record.seen.length, 5, 'go, the call, its result, the entry the CLI echoed, the reply')
+
+  const next = await nextTurn(adapter, history, closed)
+  assert.equal(lines.at(-1), LOG('resume', 'prefix', 5))
+  assert.deepEqual(await writtenTo(next.round), [['<user>\nnext\n</user>']])
+})
+
+test('injected_acked_then_push: with the push mode dropped, the user turn after an acknowledged entry resumes the session: one more query, writing only the new message', async () => {
+  const { adapter } = loggedAdapter()
+  const { parked, history, closing, asked } = await injectedRound(adapter)
+  await within(Promise.all(asked))
+  await finishParked(parked)
+  const closed = await within(closing)
+  assert.equal(parked.round.aborted, true, 'nothing idles after a clean result')
+
+  const next = await nextTurn(adapter, history, closed)
+  assert.equal(calls.length, 2)
+  assert.equal(next.round.options.resume, cliSession(1))
+})
+
+test('injected_acked_second_round: after the echo the turn parks on a second round, and the next delivery stays in the same query', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const { parked, history, closing, asked } = await injectedRound(adapter)
+  await within(Promise.all(asked))
+  await echoWritten(parked.round, 1)
+  parked.round.fake.pushToolCalls([{ id: 'toolu_B', name: 'alpha' }])
+  const second = await within(closing)
+  assert.equal(second.chunks.at(-1).reason.kind, 'tool-calls')
+
+  const again = [...history, assistantOf(second.chunks), answer('toolu_B', 'answer-B')]
+  const delivered = await callAgain(parked, again, ['toolu_B'])
+  await within(Promise.all(delivered.asked))
+  assert.equal(lines.at(-1), LOG('deliver', 'prefix', 5))
+  await finishParked(parked, { echo: false })
+  assert.equal((await within(delivered.closing)).error, undefined)
+  assert.equal(calls.length, 1)
+})
+
+test('injected_unacked_fresh: an entry the CLI never echoed by the result means it was not taken, so the reply still streams, the query is closed and the next call is fresh', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const { parked, history, closing, asked } = await injectedRound(adapter)
+  await within(Promise.all(asked))
+  await finishParked(parked, { echo: false })
+  const closed = await within(closing)
+
+  assert.equal(closed.error, undefined)
+  assert.deepEqual(textsOf(closed.chunks), ['done'])
+  assert.equal(parked.round.aborted, true)
+  assert.equal(adapter.records.has('S'), false)
+
+  const next = await nextTurn(adapter, history, closed)
+  assertFresh(next.round)
+  assert.equal(lines.at(-1), LOG('fresh', 'no-record'))
+})
+
+test('injected_late_absorbed: an echo that comes after the CLI began its next request does not count, so the record is deleted and the next call is fresh', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const { parked, history, closing, asked } = await injectedRound(adapter)
+  await within(Promise.all(asked))
+  parked.round.fake.push(messageStart({ input_tokens: 1, output_tokens: 1 }))
+  await finishParked(parked)
+  const closed = await within(closing)
+
+  assert.equal(closed.error, undefined)
+  assert.equal(adapter.records.has('S'), false)
+  const next = await nextTurn(adapter, history, closed)
+  assertFresh(next.round)
+  assert.equal(lines.at(-1), LOG('fresh', 'no-record'))
+})
+
+test('after_turn_new_turn: what the CLI does after its clean result, the echo and a turn of its own included, is never read: the query is closed and the next call is fresh', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const { parked, history, closing, asked } = await injectedRound(adapter)
+  await within(Promise.all(asked))
+  parked.round.fake.pushText('done')
+  parked.round.fake.pushClean()
+  await echoWritten(parked.round, 1)
+  parked.round.fake.pushText('a stray turn')
+  const closed = await within(closing)
+
+  assert.deepEqual(textsOf(closed.chunks), ['done'], 'the stray turn is not streamed')
+  assert.equal(parked.round.aborted, true)
+  const next = await nextTurn(adapter, history, closed)
+  assertFresh(next.round)
+  assert.equal(lines.at(-1), LOG('fresh', 'no-record'))
+})
+
+test('after_turn_lost: an entry written and never absorbed is dropped with the query: its input ends, and the next call is fresh', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const { parked, history, closing, asked } = await injectedRound(adapter)
+  await within(Promise.all(asked))
+  await finishParked(parked, { echo: false })
+  const closed = await within(closing)
+  await eventually(() => parked.round.inputEnded === true, 'the input of the closed query was left open')
+
+  const next = await nextTurn(adapter, history, closed)
+  assert.equal(lines.at(-1), LOG('fresh', 'no-record'))
+  assertFresh(next.round)
+})
+
+test('injected_with_own_result: a call the CLI answered itself leaves no record even when the entry written with it was echoed', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const parked = await parkTurn(adapter)
+  const history = answered(parked, answerA, TIME)
+  const closing = collect(adapter.stream(baseOptions({ tools: TOOLS, messages: history })))
+  parked.round.fake.pushOwnToolResult('toolu_A', 'that call did not run')
+  await finishParked(parked)
+  const closed = await within(closing)
+
+  assert.equal(closed.error, undefined)
+  assert.equal(adapter.records.has('S'), false)
+  const next = await nextTurn(adapter, history, closed)
+  assertFresh(next.round)
+  assert.equal(lines.at(-1), LOG('fresh', 'no-record'))
+})
+
+test('several_both_acked: entries the host added together travel as one message with one uuid, and one echo puts them all in the record', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const { parked, history, closing, asked } = await injectedRound(adapter, [TIME, DATE])
+  assert.deepEqual((await writtenTo(parked.round))[1], [TIME_ENTRY, DATE_ENTRY])
+  await within(Promise.all(asked))
+  await finishParked(parked)
+  const closed = await within(closing)
+
+  assert.equal(closed.error, undefined)
+  assert.equal(adapter.records.get('S').state.kind, 'idle')
+  const next = await nextTurn(adapter, history, closed)
+  assert.equal(next.round.options.resume, cliSession(1))
+  assert.equal(lines.at(-1), LOG('resume', 'prefix', 6))
+})
+
+test('several_one_acked: the bundle is taken whole or not at all, so a bundle the CLI never echoed leaves no record', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const { parked, history, closing, asked } = await injectedRound(adapter, [TIME, DATE])
+  await within(Promise.all(asked))
+  await finishParked(parked, { echo: false })
+  const closed = await within(closing)
+
+  assert.equal(adapter.records.has('S'), false)
+  const next = await nextTurn(adapter, history, closed)
+  assertFresh(next.round)
+  assert.equal(lines.at(-1), LOG('fresh', 'no-record'))
+})
+
+test('several_out_of_order: an echo of a uuid the adapter did not write changes nothing, and the entries land in the record in the order they were written', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const { parked, history, closing, asked } = await injectedRound(adapter, [TIME, DATE])
+  await within(Promise.all(asked))
+  parked.round.fake.pushReplay('00000000-0000-4000-8000-0000000000ff', '<user>\nsomething else\n</user>')
+  await finishParked(parked)
+  const closed = await within(closing)
+
+  assert.equal(adapter.records.get('S').state.kind, 'idle')
+  const next = await nextTurn(adapter, history, closed)
+  assert.equal(next.round.options.resume, cliSession(1))
+  assert.equal(lines.at(-1), LOG('resume', 'prefix', 6))
+})
+
+test('abort_with_queue: a host abort while an entry is written and not echoed deletes the record, so the next call is fresh', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const stopped = new AbortController()
+  const parked = await parkTurn(adapter)
+  const history = answered(parked, answerA, TIME)
+  const closing = collect(adapter.stream(baseOptions({ tools: TOOLS, messages: history, signal: stopped.signal })))
+  stopped.abort()
+  parked.round.fake.end()
+  const { error } = await within(closing)
+
+  assert.ok(error)
+  assert.equal(parked.round.aborted, true)
+  assert.equal(adapter.records.has('S'), false)
+  const next = await cleanTurn(adapter, { messages: [...history, assistantOf([]), ask('next')] }, cliSession(2))
+  assertFresh(next.round)
+  assert.equal(lines.at(-1), LOG('fresh', 'no-record'))
+})
+
+test('abort_after_partial_ack: a host abort after the CLI echoed the entry and began to answer still deletes the record, so the next call is fresh', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const stopped = new AbortController()
+  const parked = await parkTurn(adapter)
+  const history = answered(parked, answerA, TIME)
+  const closing = collect(adapter.stream(baseOptions({ tools: TOOLS, messages: history, signal: stopped.signal })))
+  await within(callTool(parked.client, 'alpha', 'toolu_A'))
+  await echoWritten(parked.round, 1)
+  parked.round.fake.pushText('half an answer')
+  await letPass()
+  stopped.abort()
+  parked.round.fake.end()
+  const { error } = await within(closing)
+
+  assert.ok(error)
+  assert.equal(adapter.records.has('S'), false)
+  const next = await cleanTurn(adapter, { messages: [...history, assistantOf([]), ask('next')] }, cliSession(2))
+  assertFresh(next.round)
+  assert.equal(lines.at(-1), LOG('fresh', 'no-record'))
+})
+
+test('push_acked_same_session: there is no push mode, so entries the host added between turns are resumed into the session as one message, and the turn after resumes again', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1), 'two')
+  const between = [BRIEF, ask('one'), first.assistant, TIME, ask('three')]
+  const second = await cleanTurn(adapter, { messages: between }, cliSession(2), 'four')
+  assert.deepEqual(await writtenTo(second.round), [[TIME_ENTRY, '<user>\nthree\n</user>']])
+  assert.equal(second.round.options.resume, cliSession(1))
+
+  const third = await cleanTurn(adapter, { messages: [...between, second.assistant, ask('five')] }, cliSession(3))
+  assert.equal(third.round.options.resume, cliSession(2))
+  assert.deepEqual(lines, [LOG('fresh', 'no-record'), LOG('resume', 'prefix', 2), LOG('resume', 'prefix', 5)])
+  assert.equal(calls.length, 3, 'one query per turn, none left idle')
+  assert.ok(calls.every(call => call.aborted))
+})
+
+test('resume_after_exit: a resumed query is closed by its clean result like any other and the next turn resumes the session it named; one whose entries the CLI never echoed leaves no record', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1), 'two')
+  const history = [BRIEF, ask('one'), first.assistant, ask('three')]
+  const second = await cleanTurn(adapter, { messages: history }, cliSession(2), 'four')
+  assert.equal(second.round.options.resume, cliSession(1))
+  assert.equal(second.round.aborted, true, 'the resumed query does not idle either')
+
+  const more = [...history, second.assistant, ask('five')]
+  const third = await cleanTurn(adapter, { messages: more }, cliSession(3), 'six')
+  assert.equal(third.round.options.resume, cliSession(2))
+  assert.equal(lines.at(-1), LOG('resume', 'prefix', 4))
+
+  const further = [...more, third.assistant, ask('seven')]
+  const silent = startTurn(adapter, { tools: TOOLS, messages: further })
+  assert.equal(silent.round.options.resume, cliSession(3))
+  await finishCall(silent.round, { session: cliSession(4), reply: 'eight', echo: false })
+  const silenced = await within(silent.turn)
+  assert.equal(silenced.error, undefined)
+
+  const after = await cleanTurn(adapter, { messages: [...further, assistantOf(silenced.chunks), ask('nine')] }, cliSession(5))
+  assertFresh(after.round)
+  assert.equal(lines.at(-1), LOG('fresh', 'no-record'))
+})
+
+const LOGGED_SESSION = 'session-6f1e4a9c-b2d7-4e55-8a31-0c9d7e2b5a14'
+const LOGGED_AS = 'session=7e2b5a14'
+
+test('each tool-path call logs its decision once: fresh with the reason, deliver and resume with how much the session already had, never what was said', async () => {
+  const lines = []
+  const adapter = new ClaudeBridgeAdapter({}, line => lines.push(line))
+  const extra = { sessionId: LOGGED_SESSION }
+  const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')], ...extra }, cliSession(1), 'two')
+  assert.deepEqual(lines, [`claude-bridge session: mode=fresh reason=no-record ${LOGGED_AS}`])
+  const second = await cleanTurn(adapter, { messages: [BRIEF, ask('one'), first.assistant, ask('three')], ...extra }, cliSession(1))
+  assert.deepEqual(lines.slice(1), [`claude-bridge session: mode=resume reason=prefix from=2 ${LOGGED_AS}`])
+  await cleanTurn(adapter, { messages: [BRIEF, ask('one'), first.assistant, ask('three [edited]'), second.assistant, ask('five')], ...extra }, cliSession(2))
+  assert.deepEqual(lines.slice(2), [`claude-bridge session: mode=fresh reason=chain-mismatch:2 ${LOGGED_AS}`])
+
+  const everything = lines.join('\n')
+  for (const secret of [cliSession(1), cliSession(2), 'one', 'three', 'be brief']) {
+    assert.ok(!everything.includes(secret), `a log line never carries ${secret}`)
+  }
+})
+
+test('a call with a purpose or without tools logs nothing, and a miss that is made good logs the second decision as well', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1))
+  lines.length = 0
+
+  await cleanTurn(adapter, { messages: [BRIEF, ask('title this')], purpose: 'session-title' }, cliSession(9))
+  await cleanTurn(adapter, { messages: [BRIEF, ask('aside')], tools: [] }, cliSession(9))
+  assert.deepEqual(lines, [])
+
+  const { turn, round } = startTurn(adapter, { tools: TOOLS, messages: [BRIEF, ask('one'), first.assistant, ask('three')] })
+  round.fake.pushMessage(MISSING(cliSession(1)))
+  await queriesStarted(5)
+  await finishCall(calls[4], { session: cliSession(2) })
+  assert.equal((await within(turn)).error, undefined)
+  assert.deepEqual(lines, [LOG('resume', 'prefix', 2), LOG('fresh', 'miss-fallback')])
 })

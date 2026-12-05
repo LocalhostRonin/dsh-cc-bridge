@@ -1,12 +1,29 @@
 /**
  * The plugin entry: what it registers with the harness, under which route, with which config, and what
  * unloading it does. The harness context is a fake that runs `effect` once and keeps its cleanup.
+ *
+ * Run with: node --experimental-test-module-mocks --test tests/index.test.mjs
  */
 
-import { test as nodeTest } from 'node:test'
+import { test as nodeTest, mock } from 'node:test'
 import assert from 'node:assert/strict'
-import apply, * as entry from '../src/index.ts'
-import { ClaudeBridgeAdapter } from '../src/adapter.ts'
+import { FakeQuery } from './support/fake-query.mjs'
+
+const queries = []
+
+mock.module('@anthropic-ai/claude-agent-sdk', {
+  namedExports: {
+    query: () => {
+      const fake = new FakeQuery()
+      queries.push(fake)
+      return fake
+    },
+  },
+})
+
+const entry = await import('../src/index.ts')
+const { ClaudeBridgeAdapter } = await import('../src/adapter.ts')
+const apply = entry.default
 
 const TEST_TIMEOUT_MS = 3000
 const test = (name, body) => nodeTest(name, { timeout: TEST_TIMEOUT_MS }, body)
@@ -15,7 +32,9 @@ const harness = () => {
   const events = []
   const registrations = []
   const cleanups = []
+  const logged = []
   const context = {
+    logger: { info: (...args) => { logged.push(args) } },
     effect: setup => { cleanups.push(setup()) },
     llm: {
       registerAdapter: (providers, adapter) => {
@@ -32,7 +51,7 @@ const harness = () => {
       },
     },
   }
-  return { context, events, registrations, cleanups }
+  return { context, events, registrations, cleanups, logged }
 }
 
 test('the entry names the plugin, injects llm, and exports apply as its default', () => {
@@ -75,4 +94,22 @@ test('unloading releases the route before it disposes the adapter, and the dispo
   assert.deepEqual(events, ['register', 'release', 'dispose'])
   assert.ok(registrations[0].disposed instanceof Promise)
   await registrations[0].disposed
+})
+
+test('the decision of a tool-path call goes to the harness log at info level, as the adapter words it', async () => {
+  const { context, registrations, logged } = harness()
+  apply(context)
+  const tool = { name: 'alpha', description: 'the alpha tool', parameters: { type: 'object', properties: {}, additionalProperties: false } }
+  const turn = (async () => {
+    for await (const chunk of registrations[0].adapter.stream({
+      provider: 'claude-bridge', model: 'claude-haiku-4-5', sessionId: 'session-6f1e4a9c', tools: [tool],
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }],
+    })) void chunk
+  })()
+  const query = queries.at(-1)
+  query.pushText('ok')
+  query.pushClean()
+  await turn
+  assert.deepEqual(logged, [['%s', 'claude-bridge session: mode=fresh reason=no-record session=6f1e4a9c']])
+  await registrations[0].adapter.dispose()
 })

@@ -10,7 +10,7 @@
 import { test as nodeTest } from 'node:test'
 import assert from 'node:assert/strict'
 import { getEventListeners } from 'node:events'
-import { BridgeSession, SessionStore } from '../src/session.ts'
+import { BridgeSession, SessionStore, UserInput } from '../src/session.ts'
 
 const TEST_TIMEOUT_MS = 3000
 /** close() abandons a silent interrupt after 5s; this is the most it may take. */
@@ -36,7 +36,6 @@ const RESULT = text => ({ content: [{ type: 'text', text }] })
 
 test('a result that arrives before its handler is held, not dropped', async () => {
   const session = new BridgeSession()
-  session.expect(['toolu_1'])
 
   // The harness answered before the child got round to asking.
   assert.equal(session.deliver('toolu_1', RESULT('early')), false)
@@ -46,7 +45,6 @@ test('a result that arrives before its handler is held, not dropped', async () =
 
 test('a handler that parks before its result is resolved by delivery', async () => {
   const session = new BridgeSession()
-  session.expect(['toolu_1'])
 
   const parked = session.awaitResult('toolu_1')
   assert.equal(session.deliver('toolu_1', RESULT('late')), true)
@@ -57,63 +55,35 @@ test('a session with no tool server names a tool as the CLI reported it', () => 
   assert.equal(new BridgeSession().toolNames('mcp__harness-tools__alpha'), 'mcp__harness-tools__alpha')
 })
 
-test('awaitingResults is true from the announcement alone', () => {
-  const session = new BridgeSession()
-  assert.equal(session.awaitingResults, false)
-
-  // The window this covers is the whole bug: the calls have been reported to
-  // the harness, and the child has dispatched none of them yet.
-  session.expect(['toolu_1', 'toolu_2'])
-  assert.equal(session.awaitingResults, true)
-  assert.equal(session.outstanding.size, 0)
-})
-
-test('kill() aborts the child at once and a killed session is no longer resumable', () => {
+test('kill() aborts the child at once and a killed session is no longer alive', () => {
   const session = new BridgeSession()
   let aborts = 0
   session.abort = () => { aborts += 1 }
-  session.expect(['toolu_1'])
-  assert.equal(session.resumable, true, 'a live child with its round open takes the results')
+  assert.equal(session.alive, true, 'a live child takes the results')
 
   session.kill()
   assert.equal(aborts, 1)
-  assert.equal(session.awaitingResults, true, 'the round is still open: only the child is gone')
-  assert.equal(session.resumable, false, 'results for a dead child start a fresh query')
-})
-
-test('a session with no round open is not resumable', () => {
-  const session = new BridgeSession()
-  assert.equal(session.resumable, false)
-  session.expect(['toolu_1'])
-  session.deliver('toolu_1', RESULT('one'))
-  assert.equal(session.resumable, false, 'every announced call answered')
+  assert.equal(session.alive, false, 'results for a dead child start a fresh query')
 })
 
 test('kill() on a session whose child has no abort route only marks it', () => {
   const session = new BridgeSession()
-  session.expect(['toolu_1'])
   session.kill()
-  assert.equal(session.resumable, false)
+  assert.equal(session.alive, false)
 })
 
-test('a round stays open until every announced call is answered', async () => {
+test('the results of a round are collectable by handlers that have not run yet', async () => {
   const session = new BridgeSession()
-  session.expect(['toolu_1', 'toolu_2'])
 
   session.deliver('toolu_1', RESULT('one'))
-  assert.equal(session.awaitingResults, true, 'one of two answered is still a live round')
-
   session.deliver('toolu_2', RESULT('two'))
-  assert.equal(session.awaitingResults, false)
 
-  // Both are still collectable by handlers that have not run yet.
   assert.deepEqual(await within(session.awaitResult('toolu_1')), RESULT('one'))
   assert.deepEqual(await within(session.awaitResult('toolu_2')), RESULT('two'))
 })
 
 test('close answers anything still parked rather than leaving it hanging', async () => {
   const session = new BridgeSession()
-  session.expect(['toolu_1'])
   const parked = session.awaitResult('toolu_1')
 
   await within(session.close())
@@ -161,7 +131,6 @@ test('dropping the current holder releases the key', async () => {
 
 test('a handler that registers after close is answered with the close text, not parked', async () => {
   const session = new BridgeSession()
-  session.expect(['toolu_1'])
   const parked = session.awaitResult('toolu_1')
   await within(session.close())
   const answeredAtClose = await within(parked)
@@ -169,7 +138,6 @@ test('a handler that registers after close is answered with the close text, not 
   const late = await within(session.awaitResult('toolu_2'))
   assert.deepEqual(late, answeredAtClose)
   assert.equal(late.isError, true)
-  assert.equal(session.awaitingResults, false, 'a closed session expects nothing from the harness')
 })
 
 test('close ends the session before it waits on the child', async () => {
@@ -188,7 +156,6 @@ test('close ends the session before it waits on the child', async () => {
 
 test('close answers a parked handler before it waits on the child, so a child that never acknowledges does not delay it', async () => {
   const session = new BridgeSession()
-  session.expect(['toolu_1'])
   let acknowledge
   session.interrupt = () => new Promise(resolve => { acknowledge = resolve })
   const parked = session.awaitResult('toolu_1')
@@ -215,7 +182,6 @@ const abortListeners = signal => getEventListeners(signal, 'abort').length
 const parkedSession = (store, key, toolUseId, signal) => {
   const session = store.open(key)
   const child = fakeChild(session)
-  session.expect([toolUseId])
   const handler = session.awaitResult(toolUseId)
   session.watchCancel(signal, () => {})
   return { session, child, handler }
@@ -241,7 +207,6 @@ test('closeAll ends every session once, parked or generating: children stopped, 
   assert.equal(abortListeners(turn.signal), 0, 'no abort listener outlives the plugin')
   assert.equal(store.get('parked'), undefined)
   assert.equal(store.get('generating'), undefined)
-  assert.equal(parked.session.awaitingResults, false)
 })
 
 test('a claim is good only while it is the newest for its key and until it is redeemed, and closeAll voids every claim', async () => {
@@ -318,7 +283,6 @@ test('closeAll answers every parked handler of a session, the dispatched call an
   const store = new SessionStore()
   const session = store.open('S')
   fakeChild(session)
-  session.expect(['toolu_1', 'toolu_2'])
   const dispatched = session.awaitResult('toolu_1')
 
   await within(store.closeAll())
@@ -326,7 +290,6 @@ test('closeAll answers every parked handler of a session, the dispatched call an
   assert.equal((await within(dispatched)).isError, true)
   const late = await within(session.awaitResult('toolu_2'))
   assert.equal(late.isError, true, 'the call that arrives after teardown is answered at once, not parked')
-  assert.equal(session.awaitingResults, false)
 })
 
 test('closeAll is safe to repeat and to run on an empty store: no child is ended twice', async () => {
@@ -516,33 +479,30 @@ test('a reader between reads when its session closes gets nothing more from the 
   assert.equal(child.nexts, 1, 'the closed child was not pulled again')
 })
 
-test('a parked session whose child ends or dies while nothing reads it stops being resumable, though its round is still open', async () => {
+test('a parked session whose child ends or dies while nothing reads it is no longer alive', async () => {
   const endings = [['ends', child => child.end()], ['dies', child => child.fail(new Error('Claude Code process terminated by signal SIGKILL'))]]
   for (const [way, end] of endings) {
     const child = scriptedChild()
     const session = sessionOver(child)
-    session.expect(['toolu_1'])
     session.watchParked(isBeat)
-    assert.equal(session.resumable, true, 'a silent child is waiting for the results')
+    assert.equal(session.alive, true, 'a silent child is waiting for the results')
 
     end(child)
     await Promise.resolve()
 
-    assert.equal(session.awaitingResults, true, `the round is still open when the child ${way}`)
-    assert.equal(session.resumable, false, `results for a child that ${way} start a fresh query`)
+    assert.equal(session.alive, false, `results for a child that ${way} start a fresh query`)
     assert.equal(child.nexts, 1, 'one look at the silence')
   }
 })
 
-test('a message the child sends while parked is kept for the reader from the same pull, and the session stays resumable', async () => {
+test('a message the child sends while parked is kept for the reader from the same pull, and the session stays alive', async () => {
   const child = scriptedChild()
   const session = sessionOver(child)
-  session.expect(['toolu_1'])
   session.watchParked(isBeat)
 
   child.say('early')
   await Promise.resolve()
-  assert.equal(session.resumable, true, 'a child that speaks is not one that ended')
+  assert.equal(session.alive, true, 'a child that speaks is not one that ended')
 
   const reading = session.startReading()
   assert.deepEqual(await within(session.read(reading)), { done: false, value: 'early' })
@@ -557,7 +517,6 @@ test('a message the child sends while parked is kept for the reader from the sam
 test('a child that ends after a reader took over is that reader\'s to report, not the session\'s', async () => {
   const child = scriptedChild()
   const session = sessionOver(child)
-  session.expect(['toolu_1'])
   session.watchParked(isBeat)
 
   const reading = session.startReading()
@@ -565,7 +524,7 @@ test('a child that ends after a reader took over is that reader\'s to report, no
   child.end()
 
   assert.deepEqual(await within(pending), { done: true, value: undefined })
-  assert.equal(session.resumable, true, 'the reader, not the watch, answers for what the child did')
+  assert.equal(session.alive, true, 'the reader, not the watch, answers for what the child did')
   assert.equal(child.nexts, 1)
 })
 
@@ -584,20 +543,19 @@ test('a parked session keeps watching past heartbeats and finds the end that fol
   for (const [way, end] of endings) {
     const child = scriptedChild()
     const session = sessionOver(child)
-    session.expect(['toolu_1'])
     session.watchParked(isBeat)
 
     child.say(BEAT)
     await Promise.resolve()
     child.say(BEAT)
     await Promise.resolve()
-    assert.equal(session.resumable, true, 'heartbeats are not an end')
+    assert.equal(session.alive, true, 'heartbeats are not an end')
     assert.equal(child.nexts, 3, 'the watch looked again after each heartbeat')
 
     end(child)
     await Promise.resolve()
 
-    assert.equal(session.resumable, false, `a child that ${way} after its heartbeats is found`)
+    assert.equal(session.alive, false, `a child that ${way} after its heartbeats is found`)
     assert.equal(child.nexts, 3)
   }
 })
@@ -605,7 +563,6 @@ test('a parked session keeps watching past heartbeats and finds the end that fol
 test('a parked session stops watching at the first message that is not a heartbeat, and leaves it for the reader', async () => {
   const child = scriptedChild()
   const session = sessionOver(child)
-  session.expect(['toolu_1'])
   session.watchParked(isBeat)
 
   child.say(BEAT)
@@ -622,13 +579,12 @@ test('a parked session stops watching at the first message that is not a heartbe
   assert.equal(session.accept(reading), true)
   assert.equal(child.nexts, 2)
   assert.deepEqual(await within(session.read(reading)), { done: false, value: BEAT })
-  assert.equal(session.resumable, true, 'the end behind a message is the reader\'s to find')
+  assert.equal(session.alive, true, 'the end behind a message is the reader\'s to find')
 })
 
 test('a reader that starts while the watch holds a heartbeat gets that heartbeat from the same pull, and the watch looks no further', async () => {
   const child = scriptedChild()
   const session = sessionOver(child)
-  session.expect(['toolu_1'])
   session.watchParked(isBeat)
 
   child.say(BEAT)
@@ -642,10 +598,91 @@ test('a reader that starts while the watch holds a heartbeat gets that heartbeat
 test('a session closed while the watch holds a heartbeat does not look at its child again', async () => {
   const child = scriptedChild()
   const session = sessionOver(child)
-  session.expect(['toolu_1'])
   session.watchParked(isBeat)
 
   child.say(BEAT)
   await within(session.close())
   assert.equal(child.nexts, 1)
+})
+
+const INPUT = text => ({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] }, parent_tool_use_id: null })
+
+test('an input stream hands out the messages written to it in order, whether they were written before or after the read', async () => {
+  const input = new UserInput()
+  const reader = input[Symbol.asyncIterator]()
+  input.write(INPUT('first'))
+  input.write(INPUT('second'))
+  assert.equal((await within(reader.next())).value.message.content[0].text, 'first')
+  assert.equal((await within(reader.next())).value.message.content[0].text, 'second')
+
+  const waiting = reader.next()
+  input.write(INPUT('third'))
+  assert.equal((await within(waiting)).value.message.content[0].text, 'third')
+})
+
+test('ending the input stream releases a read that waits and drops what was not read, and a write after the end is lost', async () => {
+  const input = new UserInput()
+  const reader = input[Symbol.asyncIterator]()
+  const waiting = reader.next()
+  input.end()
+  assert.deepEqual(await within(waiting), { value: undefined, done: true })
+
+  input.write(INPUT('late'))
+  assert.deepEqual(await within(reader.next()), { value: undefined, done: true })
+
+  const unread = new UserInput()
+  unread.write(INPUT('never read'))
+  unread.end()
+  assert.deepEqual(await within(unread[Symbol.asyncIterator]().next()), { value: undefined, done: true })
+})
+
+test('ending the input stream with no read waiting is harmless, and the SDK returning from its read ends the stream too', async () => {
+  const input = new UserInput()
+  input.end()
+  const reader = input[Symbol.asyncIterator]()
+  assert.deepEqual(await within(reader.next()), { value: undefined, done: true })
+
+  const returned = new UserInput()
+  const returning = returned[Symbol.asyncIterator]()
+  assert.deepEqual(await within(returning.return()), { value: undefined, done: true })
+  returned.write(INPUT('after return'))
+  assert.deepEqual(await within(returning.next()), { value: undefined, done: true })
+})
+
+test('a handler the child has asked for is taken, whether its result was waiting or not, and one it never asked for is not', async () => {
+  const session = new BridgeSession()
+  session.deliver('toolu_1', RESULT('early'))
+  assert.equal(session.taken.has('toolu_1'), false, 'a delivered result is not a call the child asked for')
+
+  await within(session.awaitResult('toolu_1'))
+  const parked = session.awaitResult('toolu_2')
+  assert.deepEqual([...session.taken], ['toolu_1', 'toolu_2'])
+  session.deliver('toolu_2', RESULT('late'))
+  await within(parked)
+  assert.equal(session.taken.has('toolu_3'), false)
+})
+
+test('a call that arrives after close is not taken: nothing will answer it with a result', async () => {
+  const session = new BridgeSession()
+  await within(session.close())
+  await within(session.awaitResult('toolu_1'))
+  assert.equal(session.taken.has('toolu_1'), false)
+})
+
+test('the calls the child answered itself are kept as they are noted, and none is answered twice', () => {
+  const session = new BridgeSession()
+  session.noteAnswered(['toolu_1'])
+  session.noteAnswered(['toolu_1', 'toolu_2'])
+  assert.deepEqual([...session.answered], ['toolu_1', 'toolu_2'])
+})
+
+test('a session is alive until it is killed or closed, and closing it ends its input stream', async () => {
+  const session = new BridgeSession()
+  assert.equal(session.alive, true)
+  const reader = session.input[Symbol.asyncIterator]()
+  const waiting = reader.next()
+
+  await within(session.close())
+  assert.equal(session.alive, false)
+  assert.deepEqual(await within(waiting), { value: undefined, done: true }, 'the CLI is told its input is over')
 })
