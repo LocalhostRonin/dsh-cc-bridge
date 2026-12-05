@@ -276,6 +276,7 @@ const MALFORMED_COUNTS = {
   'a half-migrated entry': { uncovered: 2, covered: 98, total: 100 },
   'a bare number': 90,
   'a legacy covered/total entry': { covered: 90, total: 100 },
+  'a legacy entry missing its total': { covered: 90 },
 }
 
 const COMMITTED = 'coverage-floor.json'
