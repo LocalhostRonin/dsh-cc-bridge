@@ -1,5 +1,6 @@
 /**
  * The README's long-context tiers hold the same models as MODELS, so a tier moved in src/models.ts cannot leave the README saying the old thing.
+ * Its two child-environment paragraphs hold the same variables as CHILD_ENV and AUTH_REDIRECTS in src/adapter.ts.
  */
 
 import { test } from 'node:test'
@@ -9,6 +10,7 @@ import { join } from 'node:path'
 import { MODELS } from '../src/models.ts'
 
 const README = readFileSync(join(import.meta.dirname, '..', 'README.md'), 'utf8')
+const ADAPTER = readFileSync(join(import.meta.dirname, '..', 'src', 'adapter.ts'), 'utf8')
 
 const shortName = entry => entry.name.replace(/^Claude /, '')
 const CATALOGUE = MODELS.map(shortName)
@@ -71,10 +73,61 @@ const readmeProblems = readme => {
   return problems
 }
 
-const mutated = (...edits) => edits.reduce((text, [from, to]) => {
-  assert.ok(text.includes(from), `README no longer contains "${from}", so this mutation tests nothing`)
-  return text.replace(from, to)
-}, README)
+const replaced = (text, edits) => edits.reduce((current, [from, to]) => {
+  assert.ok(current.includes(from), `the text no longer contains "${from}", so this mutation tests nothing`)
+  return current.replace(from, to)
+}, text)
+
+const mutated = (...edits) => replaced(README, edits)
+const mutatedAdapter = (...edits) => replaced(ADAPTER, edits)
+
+/** The adapter keeps both consts private, so the test reads their literals; a literal it cannot find or read throws instead of leaving the check with nothing to hold. */
+const entriesOf = (source, literal, entry, what) => {
+  const block = source.match(literal)
+  if (block === null) throw new Error(`src/adapter.ts no longer has ${what}`)
+  const entries = block[1].split('\n').map(line => line.trim()).filter(Boolean).map(line => {
+    const found = line.match(entry)
+    if (found === null) throw new Error(`${what} has a line this test cannot read: ${line}`)
+    return found.slice(1)
+  })
+  if (entries.length === 0) throw new Error(`${what} has no entries`)
+  return entries
+}
+
+const childEnvOf = source => entriesOf(source, /^const CHILD_ENV = \{\n([\s\S]*?)^\}$/m, /^([A-Z][A-Z0-9_]*): '([^']*)',?$/, 'the CHILD_ENV literal')
+const authRedirectsOf = source => entriesOf(source, /^const AUTH_REDIRECTS = \[\n([\s\S]*?)^\] as const$/m, /^'([A-Z][A-Z0-9_]*)',?$/, 'the AUTH_REDIRECTS literal').map(([name]) => name)
+
+const paragraphStarting = (readme, start) => {
+  const paragraph = readme.split('\n').find(line => line.startsWith(start))
+  if (paragraph === undefined) throw new Error(`README no longer has the paragraph starting "${start}"`)
+  return paragraph
+}
+
+/** Every `NAME=value` the child is started with is in the paragraph, and the paragraph names no variable CHILD_ENV lacks. */
+const childEnvProblems = (readme, source) => {
+  const paragraph = paragraphStarting(readme, 'Some decisions are taken for you')
+  const pairs = childEnvOf(source)
+  const problems = pairs
+    .filter(([name, value]) => !paragraph.includes(`\`${name}=${value}\``))
+    .map(([name, value]) => `the README paragraph does not name ${name}=${value}`)
+  for (const [, name] of paragraph.matchAll(/`([A-Z][A-Z0-9_]*)=[^`]*`/g)) {
+    if (!pairs.some(([key]) => key === name)) problems.push(`the README names ${name}, which CHILD_ENV does not set`)
+  }
+  return problems
+}
+
+/** Every variable AUTH_REDIRECTS removes is in the paragraph, and the paragraph names no variable it leaves in. */
+const authRedirectsProblems = (readme, source) => {
+  const paragraph = paragraphStarting(readme, 'The variables that would move the child onto a different account')
+  const names = authRedirectsOf(source)
+  const problems = names
+    .filter(name => !paragraph.includes(`\`${name}\``))
+    .map(name => `the README paragraph does not name ${name}`)
+  for (const [, name] of paragraph.matchAll(/`([A-Z][A-Z0-9_]*)`/g)) {
+    if (!names.includes(name)) problems.push(`the README names ${name}, which AUTH_REDIRECTS does not remove`)
+  }
+  return problems
+}
 
 test('the README tiers and the Works paragraph hold exactly the models MODELS puts in each tier', () => {
   assert.deepEqual(readmeProblems(README), [])
@@ -103,4 +156,63 @@ test('a model in the wrong tier in the README is reported', () => {
 test('the Works paragraph naming a different never set than the none tier is reported', () => {
   const problems = readmeProblems(mutated(['never for Fable 5 and Haiku 4.5', 'never for Fable 5']))
   assert.deepEqual(problems, ['the Works paragraph says never Fable 5; MODELS has none for Fable 5, Haiku 4.5'])
+})
+
+test('the README paragraph names every variable CHILD_ENV starts the child with, at the value set', () => {
+  assert.deepEqual(childEnvProblems(README, ADAPTER), [])
+})
+
+test('a variable added to CHILD_ENV and not named in the README is reported', () => {
+  const source = mutatedAdapter(["  CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',\n", "  CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',\n  DISABLE_TELEMETRY: '1',\n"])
+  assert.deepEqual(childEnvProblems(README, source), ['the README paragraph does not name DISABLE_TELEMETRY=1'])
+})
+
+test('a variable dropped from the README paragraph is reported', () => {
+  const readme = mutated([' and `DISABLE_AUTO_COMPACT=1`', ''])
+  assert.deepEqual(childEnvProblems(readme, ADAPTER), ['the README paragraph does not name DISABLE_AUTO_COMPACT=1'])
+})
+
+test('a value the README paragraph gives differently from CHILD_ENV is reported', () => {
+  const readme = mutated(['`DISABLE_AUTO_COMPACT=1`', '`DISABLE_AUTO_COMPACT=0`'])
+  assert.deepEqual(childEnvProblems(readme, ADAPTER), ['the README paragraph does not name DISABLE_AUTO_COMPACT=1'])
+})
+
+test('a variable the README paragraph names and CHILD_ENV no longer sets is reported', () => {
+  const source = mutatedAdapter(["  DISABLE_AUTO_COMPACT: '1',\n", ''])
+  assert.deepEqual(childEnvProblems(README, source), ['the README names DISABLE_AUTO_COMPACT, which CHILD_ENV does not set'])
+})
+
+test('a CHILD_ENV literal that is missing, unreadable or empty throws instead of holding nothing', () => {
+  assert.throws(() => childEnvProblems(README, mutatedAdapter(['const CHILD_ENV = {', 'const CHILD_ENVIRONMENT = {'])), /no longer has the CHILD_ENV literal/)
+  assert.throws(() => childEnvProblems(README, mutatedAdapter(["  DISABLE_AUTO_COMPACT: '1',", '  DISABLE_AUTO_COMPACT: flag,'])), /cannot read: DISABLE_AUTO_COMPACT: flag,/)
+  assert.throws(() => childEnvProblems(README, mutatedAdapter([/const CHILD_ENV = \{[^}]*\}/.exec(ADAPTER)[0], 'const CHILD_ENV = {\n}'])), /has no entries/)
+})
+
+test('the README paragraph names every variable AUTH_REDIRECTS removes and no other', () => {
+  assert.deepEqual(authRedirectsProblems(README, ADAPTER), [])
+})
+
+test('a variable added to AUTH_REDIRECTS and not named in the README is reported', () => {
+  const source = mutatedAdapter(["  'CLAUDE_CODE_USE_VERTEX',\n", "  'CLAUDE_CODE_USE_VERTEX',\n  'CLAUDE_CODE_USE_FOUNDRY',\n"])
+  assert.deepEqual(authRedirectsProblems(README, source), ['the README paragraph does not name CLAUDE_CODE_USE_FOUNDRY'])
+})
+
+test('a variable dropped from the README paragraph on account redirects is reported', () => {
+  const readme = mutated(['`CLAUDE_CODE_USE_BEDROCK` and `CLAUDE_CODE_USE_VERTEX`', '`CLAUDE_CODE_USE_BEDROCK`'])
+  assert.deepEqual(authRedirectsProblems(readme, ADAPTER), ['the README paragraph does not name CLAUDE_CODE_USE_VERTEX'])
+})
+
+test('a variable the README paragraph names and AUTH_REDIRECTS no longer removes is reported', () => {
+  const source = mutatedAdapter(["  'ANTHROPIC_AUTH_TOKEN',\n", ''])
+  assert.deepEqual(authRedirectsProblems(README, source), ['the README names ANTHROPIC_AUTH_TOKEN, which AUTH_REDIRECTS does not remove'])
+})
+
+test('an AUTH_REDIRECTS literal that is missing or unreadable throws instead of holding nothing', () => {
+  assert.throws(() => authRedirectsProblems(README, mutatedAdapter(['const AUTH_REDIRECTS = [', 'const REDIRECTS = ['])), /no longer has the AUTH_REDIRECTS literal/)
+  assert.throws(() => authRedirectsProblems(README, mutatedAdapter(["  'ANTHROPIC_BASE_URL',", '  ANTHROPIC_BASE_URL,'])), /cannot read: ANTHROPIC_BASE_URL,/)
+})
+
+test('a README without either child-environment paragraph throws instead of holding nothing', () => {
+  assert.throws(() => childEnvProblems(mutated(['Some decisions are taken for you', 'Some decisions are made for you']), ADAPTER), /no longer has the paragraph starting "Some decisions are taken for you"/)
+  assert.throws(() => authRedirectsProblems(mutated(['The variables that would move the child onto a different account', 'The variables that would move the child']), ADAPTER), /no longer has the paragraph starting "The variables that would move the child onto a different account"/)
 })
