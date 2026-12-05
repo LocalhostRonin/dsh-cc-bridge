@@ -1,17 +1,18 @@
 import type { ToolSchema } from '@deepseek-ai/dsh-llm';
+import type { Part } from './images.ts';
 import type { BridgeSession } from './session.ts';
 import type { McpResult } from './tools.ts';
 export interface UserEntry {
     readonly role: 'user';
-    readonly text: string;
+    readonly parts: readonly Part[];
 }
 export interface AssistantEntry {
     readonly role: 'assistant';
-    readonly text: string;
+    readonly parts: readonly Part[];
 }
 export interface ToolEntry {
     readonly role: 'tool';
-    readonly text: string;
+    readonly parts: readonly Part[];
     readonly id: string;
     readonly result: McpResult;
 }

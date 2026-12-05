@@ -1,13 +1,15 @@
 /**
  * The README's long-context tiers hold the same models as MODELS, so a tier moved in src/models.ts cannot leave the README saying the old thing.
  * Its two child-environment paragraphs hold the same variables as CHILD_ENV and AUTH_REDIRECTS in src/adapter.ts.
+ * Its images paragraph holds the limits of src/images.ts and the image tiers of src/models.ts.
  */
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { MODELS } from '../src/models.ts'
+import { MODELS, imageTierFor } from '../src/models.ts'
+import { MAX_REQUEST_IMAGES, MAX_REQUEST_IMAGE_BASE64_BYTES, REQUEST_IMAGE_BYTES } from '../src/images.ts'
 
 const README = readFileSync(join(import.meta.dirname, '..', 'README.md'), 'utf8')
 const ADAPTER = readFileSync(join(import.meta.dirname, '..', 'src', 'adapter.ts'), 'utf8')
@@ -215,4 +217,46 @@ test('an AUTH_REDIRECTS literal that is missing or unreadable throws instead of 
 test('a README without either child-environment paragraph throws instead of holding nothing', () => {
   assert.throws(() => childEnvProblems(mutated(['Some decisions are taken for you', 'Some decisions are made for you']), ADAPTER), /no longer has the paragraph starting "Some decisions are taken for you"/)
   assert.throws(() => authRedirectsProblems(mutated(['The variables that would move the child onto a different account', 'The variables that would move the child']), ADAPTER), /no longer has the paragraph starting "The variables that would move the child onto a different account"/)
+})
+
+const MIB = 1024 * 1024
+
+/** The sizes and counts the images paragraph states are the constants the bridge asks dsh for, and the models it gives the smaller edge are the standard-resolution ones. */
+const imageProblems = readme => {
+  const paragraph = paragraphStarting(readme, '**Images.**')
+  const edges = expectMatch(paragraph, /(long edge of \d+ px, or \d+ px on .*?, and to [\d.]+ MiB)/, 'the long-edge sentence')
+  const [, high, standard, models, mib] = edges.match(/long edge of (\d+) px, or (\d+) px on (.*?), and to ([\d.]+) MiB/)
+  const carried = expectMatch(paragraph, /(at most \d+ images and \d+ MiB of base64)/, 'the request limits')
+  const [, images, base64] = carried.match(/at most (\d+) images and (\d+) MiB of base64/)
+  const problems = []
+  const highEdge = imageTierFor(MODELS.find(entry => entry.resolution === 'high').id).longEdge
+  const standardEdge = imageTierFor(MODELS.find(entry => entry.resolution === 'standard').id).longEdge
+  if (Number(high) !== highEdge) problems.push(`the README says a long edge of ${high} px; the high tier asks for ${highEdge}`)
+  if (Number(standard) !== standardEdge) problems.push(`the README says ${standard} px on the standard models; the tier asks for ${standardEdge}`)
+  const named = [...namesIn(models)].sort().join(', ')
+  const standardModels = MODELS.filter(entry => entry.resolution === 'standard').map(shortName).sort().join(', ')
+  if (named !== standardModels) problems.push(`the README gives ${named} the smaller edge; MODELS has ${standardModels}`)
+  if (Number(mib) * MIB !== REQUEST_IMAGE_BYTES) problems.push(`the README says ${mib} MiB per image; the bridge asks for ${REQUEST_IMAGE_BYTES} bytes`)
+  if (Number(images) !== MAX_REQUEST_IMAGES) problems.push(`the README says ${images} images; the bridge allows ${MAX_REQUEST_IMAGES}`)
+  if (Number(base64) * MIB !== MAX_REQUEST_IMAGE_BASE64_BYTES) problems.push(`the README says ${base64} MiB of base64; the bridge allows ${MAX_REQUEST_IMAGE_BASE64_BYTES} bytes`)
+  return problems
+}
+
+test('the README images paragraph states the sizes, the models of the smaller tier and the request limits the bridge uses', () => {
+  assert.deepEqual(imageProblems(README), [])
+})
+
+test('an image size, tier model or request limit the README states differently from the bridge is reported', () => {
+  assert.deepEqual(imageProblems(mutated(['long edge of 2000 px, or', 'long edge of 2576 px, or'])), ['the README says a long edge of 2576 px; the high tier asks for 2000'])
+  assert.deepEqual(imageProblems(mutated(['or 1568 px on', 'or 1500 px on'])), ['the README says 1500 px on the standard models; the tier asks for 1568'])
+  assert.deepEqual(imageProblems(mutated(['Opus 4.6, Sonnet 4.6 and Haiku 4.5, and to', 'Opus 4.6 and Haiku 4.5, and to'])), ['the README gives Haiku 4.5, Opus 4.6 the smaller edge; MODELS has Haiku 4.5, Opus 4.6, Sonnet 4.6'])
+  assert.deepEqual(imageProblems(mutated(['and to 3.75 MiB', 'and to 5 MiB'])), [`the README says 5 MiB per image; the bridge asks for ${REQUEST_IMAGE_BYTES} bytes`])
+  assert.deepEqual(imageProblems(mutated(['at most 100 images', 'at most 20 images'])), ['the README says 20 images; the bridge allows 100'])
+  assert.deepEqual(imageProblems(mutated(['and 20 MiB of base64', 'and 10 MiB of base64'])), [`the README says 10 MiB of base64; the bridge allows ${MAX_REQUEST_IMAGE_BASE64_BYTES} bytes`])
+})
+
+test('a README without the images paragraph or its sentences throws instead of holding nothing', () => {
+  assert.throws(() => imageProblems(mutated(['**Images.**', '**Pictures.**'])), /no longer has the paragraph starting "\*\*Images\.\*\*"/)
+  assert.throws(() => imageProblems(mutated(['long edge of', 'edge of'])), /no longer has the long-edge sentence/)
+  assert.throws(() => imageProblems(mutated(['at most 100 images', 'at most a hundred images'])), /no longer has the request limits/)
 })

@@ -25,6 +25,11 @@
       "branches": { "uncovered": 0 },
       "functions": { "uncovered": 0 }
     },
+    "src/images.ts": {
+      "lines": { "uncovered": 0 },
+      "branches": { "uncovered": 0 },
+      "functions": { "uncovered": 0 }
+    },
     "src/index.ts": {
       "lines": { "uncovered": 0 },
       "branches": { "uncovered": 0 },

@@ -1,22 +1,27 @@
 import { LlmAdapter } from '@deepseek-ai/dsh-llm';
-import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm';
+import type { GenerateOptions, LlmImageRequestPricing, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm';
 import type { BridgeConfig } from './config.ts';
+import type { ImageAttachments, ImageRef, ImageTarget } from './images.ts';
 export declare class ClaudeBridgeAdapter extends LlmAdapter {
     private readonly sessions;
     private readonly records;
     private hold;
     private readonly config;
     private readonly log;
-    constructor(config: BridgeConfig, log?: (line: string) => void);
+    private readonly attachments;
+    constructor(config: BridgeConfig, log?: (line: string) => void, attachments?: () => ImageAttachments | undefined);
     dispose(): Promise<void>;
     providerInfo(provider: string): LlmProviderInfo;
     listModels(provider: string): Promise<readonly LlmModelInfo[]>;
     resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo>;
+    imageRequestPricing(_provider: string, model: string): LlmImageRequestPricing;
+    imageRequestTarget(_provider: string, model: string, image: ImageRef): ImageTarget;
     prepareCall(provider: string, model: string, _signal?: AbortSignal): Promise<{
         model: LlmResolvedModelInfo;
         stream: (options: GenerateOptions) => AsyncIterable<StreamChunk>;
     }>;
     stream(options: GenerateOptions): AsyncIterable<StreamChunk>;
+    private readImages;
     private serve;
     private send;
     private begin;

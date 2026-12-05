@@ -4,7 +4,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { MODELS, offeredEffort, cliModelId, contextWindowFor, reasoningFor } from '../src/models.ts'
+import { MODELS, offeredEffort, cliModelId, contextWindowFor, imageTierFor, inputModalitiesFor, reasoningFor } from '../src/models.ts'
 
 test('the current Claude models are listed', () => {
   const ids = MODELS.map(entry => entry.id)
@@ -47,10 +47,10 @@ test('the model id asked of the CLI and the window reported follow the measured 
   }
 })
 
-test('catalogue entries carry an id, a name, a base window, a long-context mode and the effort levels, and no per-model cost: usage is billed to the plan', () => {
+test('catalogue entries carry an id, a name, a base window, a long-context mode, an image resolution and the effort levels, and no per-model cost: usage is billed to the plan', () => {
   for (const entry of MODELS) {
     const keys = Object.keys(entry).filter(key => key !== 'defaultEffort' && key !== 'efforts')
-    assert.deepEqual(keys.sort(), ['contextWindow', 'id', 'longContext', 'name'], entry.id)
+    assert.deepEqual(keys.sort(), ['contextWindow', 'id', 'longContext', 'name', 'resolution'], entry.id)
   }
 })
 
@@ -116,4 +116,26 @@ test('the CLI is given the level as named when the model advertises it, and neve
   assert.equal(offeredEffort('claude-opus-4-6', 'xhigh'), undefined, 'not sent as high or max')
   assert.equal(offeredEffort('claude-sonnet-4-6', 'xhigh'), undefined, 'not sent as high or max')
   assert.equal(offeredEffort('claude-opus-5-5', 'minimal'), undefined, 'not sent as low')
+})
+
+/**
+ * Anthropic's vision doc: Claude 4.7 and later take 2,576 px (4,784 visual tokens) and every other model 1,568 px
+ * (1,568 tokens). The bundled CLI 2.1.336 re-processes any image above 2,000 px, so the high tier asks for 2,000.
+ */
+const STANDARD_RESOLUTION = ['claude-opus-4-6', 'claude-sonnet-4-6', 'claude-haiku-4-5']
+
+test('the three models before Claude 4.7 take the standard image tier, every other model the high one', () => {
+  for (const { id, resolution } of MODELS) {
+    assert.equal(resolution, STANDARD_RESOLUTION.includes(id) ? 'standard' : 'high', id)
+    assert.deepEqual(imageTierFor(id), resolution === 'high' ? { longEdge: 2000, visualTokens: 4784 } : { longEdge: 1568, visualTokens: 1568 }, id)
+  }
+})
+
+test('a model the catalogue does not know gets the standard image tier and no declared input modalities', () => {
+  assert.deepEqual(imageTierFor('claude-unknown-9'), { longEdge: 1568, visualTokens: 1568 })
+  assert.equal(inputModalitiesFor('claude-unknown-9'), undefined)
+})
+
+test('every catalogue model declares text and image input, as every one of them reads images', () => {
+  for (const { id } of MODELS) assert.deepEqual(inputModalitiesFor(id), ['text', 'image'], id)
 })

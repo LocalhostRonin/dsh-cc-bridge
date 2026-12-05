@@ -15,9 +15,9 @@ import {
 const TEST_TIMEOUT_MS = 3000
 const test = (name, body) => nodeTest(name, { timeout: TEST_TIMEOUT_MS }, body)
 
-const user = text => ({ role: 'user', text: `<user>\n${text}\n</user>` })
-const assistant = text => ({ role: 'assistant', text: `<assistant>\n${text}\n</assistant>` })
-const tool = (id, text = id) => ({ role: 'tool', id, text: `<tool_result id="${id}">${text}</tool_result>`, result: { content: [{ type: 'text', text }] } })
+const user = text => ({ role: 'user', parts: [`<user>\n${text}\n</user>`] })
+const assistant = text => ({ role: 'assistant', parts: [`<assistant>\n${text}\n</assistant>`] })
+const tool = (id, text = id) => ({ role: 'tool', id, parts: [`<tool_result id="${id}">${text}</tool_result>`], result: { content: [{ type: 'text', text }] } })
 
 const INPUT = {
   model: 'claude-haiku-4-5', effort: undefined, cwd: '/work', instructions: ['be brief'], system: undefined,
@@ -79,6 +79,27 @@ test('what the session saw is the role and a digest of the text', () => {
   assert.match(one.digest, /^[0-9a-f]{64}$/)
   assert.notEqual(one.digest, seenOf([user('two')])[0].digest)
   assert.notEqual(seenOf([user('x')])[0].digest, seenOf([assistant('x')])[0].digest, 'the role is part of the digest')
+})
+
+const picture = (digest, mediaType = 'image/png') => ({ mediaType, data: 'ignored', digest })
+const shown = (...parts) => ({ role: 'user', parts: ['<user>\n', ...parts, '\n</user>'] })
+
+test('an image is part of an entry: its bytes and media type change the digest, its base64 text does not', () => {
+  const [base] = seenOf([shown(picture('aa'))])
+  assert.equal(seenOf([shown(picture('aa'))])[0].digest, base.digest, 'the same bytes are the same entry')
+  assert.equal(seenOf([shown({ ...picture('aa'), data: 'another encoding of nothing that matters' })])[0].digest, base.digest, 'the digest is of the bytes, which are summed once')
+  assert.notEqual(seenOf([shown(picture('bb'))])[0].digest, base.digest, 'other bytes')
+  assert.notEqual(seenOf([shown(picture('aa', 'image/jpeg'))])[0].digest, base.digest, 'another media type')
+  assert.notEqual(seenOf([shown('<user>\n')])[0].digest, base.digest, 'text is not an image')
+  assert.notEqual(seenOf([shown(picture('aa'), picture('aa'))])[0].digest, base.digest, 'a second image')
+  assert.notEqual(seenOf([{ role: 'user', parts: [picture('aa'), '<user>\n\n</user>'] }])[0].digest, base.digest, 'the same pieces in another order')
+})
+
+test('a history whose image changed parts from what the session saw at that entry, and a same-bytes history does not', () => {
+  const seen = seenOf([user('one'), shown(picture('aa'))])
+  assert.equal(divergence(seen, [user('one'), shown(picture('aa')), user('more')]), -1)
+  assert.equal(divergence(seen, [user('one'), shown(picture('bb'))]), 1)
+  assert.equal(divergence(seen, [user('one'), shown('[image omitted to fit request image limits]')]), 1, 'an image dsh offloaded since')
 })
 
 test('a history that extends what the session saw has no divergence, and one that parts names where', () => {

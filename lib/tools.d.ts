@@ -1,11 +1,16 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { ToolSchema } from '@deepseek-ai/dsh-llm';
 export declare const SERVER_NAME = "harness-tools";
+export type McpContentItem = {
+    type: 'text';
+    text: string;
+} | {
+    type: 'image';
+    data: string;
+    mimeType: string;
+};
 export interface McpResult {
-    content: {
-        type: 'text';
-        text: string;
-    }[];
+    content: McpContentItem[];
     isError?: boolean;
 }
 export interface ToolServer {

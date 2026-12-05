@@ -8,6 +8,7 @@
 import { test as nodeTest, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { FakeQuery } from './support/fake-query.mjs'
+import { FakeAttachments, imageBlock, imageRef } from './support/fake-attachments.mjs'
 
 const queries = []
 
@@ -28,13 +29,14 @@ const apply = entry.default
 const TEST_TIMEOUT_MS = 3000
 const test = (name, body) => nodeTest(name, { timeout: TEST_TIMEOUT_MS }, body)
 
-const harness = () => {
+const harness = (services = {}) => {
   const events = []
   const registrations = []
   const cleanups = []
   const logged = []
   const context = {
     logger: { info: (...args) => { logged.push(args) } },
+    get: name => { events.push(`get ${name}`); return services[name] },
     effect: setup => { cleanups.push(setup()) },
     llm: {
       registerAdapter: (providers, adapter) => {
@@ -111,5 +113,27 @@ test('the decision of a tool-path call goes to the harness log at info level, as
   query.pushClean()
   await turn
   assert.deepEqual(logged, [['%s', 'claude-bridge session: mode=fresh reason=no-record session=6f1e4a9c']])
+  await registrations[0].adapter.dispose()
+})
+
+test('the attachment service is the host\'s own, found by name when a call carries an image and not before', async () => {
+  const attachments = new FakeAttachments()
+  const { context, registrations, events } = harness({ attachments })
+  apply(context)
+  assert.ok(!events.some(event => event.startsWith('get')), 'nothing is looked up when the plugin is applied')
+
+  const turn = (async () => {
+    for await (const chunk of registrations[0].adapter.stream({
+      provider: 'claude-bridge', model: 'claude-haiku-4-5',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'see' }, imageBlock(imageRef('sha256:shot'))] }],
+    })) void chunk
+  })()
+  const count = queries.length
+  while (queries.length === count) await new Promise(resolve => setImmediate(resolve))
+  queries.at(-1).pushText('ok')
+  queries.at(-1).end()
+  await turn
+  assert.deepEqual(events.filter(event => event.startsWith('get')), ['get attachments'])
+  assert.deepEqual(attachments.reads.map(read => read.ref.attachmentId), ['sha256:shot'])
   await registrations[0].adapter.dispose()
 })

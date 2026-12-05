@@ -5,10 +5,10 @@ import { query } from '@anthropic-ai/claude-agent-sdk'
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { BlockAssembler, LlmAdapter, LlmError, QUOTA_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
 import type {
-  ContentBlock, GenerateOptions, LlmModelInfo, LlmProviderInfo,
+  ContentBlock, GenerateOptions, ImageBlock, LlmImageRequestPricing, LlmModelInfo, LlmProviderInfo,
   LlmResolvedModelInfo, RequestMessage, StreamChunk, TokenUsage, ToolResultMessage, ToolSchema,
 } from '@deepseek-ai/dsh-llm'
-import { MODELS, offeredEffort, cliModelId, contextWindowFor, reasoningFor } from './models.ts'
+import { MODELS, offeredEffort, cliModelId, contextWindowFor, inputModalitiesFor, reasoningFor } from './models.ts'
 import { createToolServer } from './tools.ts'
 import { BridgeSession, SessionStore } from './session.ts'
 import {
@@ -22,6 +22,10 @@ import {
   OUT_OF_EXTRA_USAGE_MESSAGE, classifyRateLimit, decide, isOutOfExtraUsage, resetOf, windowModelOf,
 } from './billing.ts'
 import { errorResultOf } from './failure.ts'
+import {
+  NO_IMAGES, imageBlocksOf, imagePricing, joinLines, joinParts, mcpContentOf, renderImages, requestTargetFor,
+} from './images.ts'
+import type { ImageAttachments, ImageRef, ImageTarget, Part, RenderedImages } from './images.ts'
 
 const CHILD_ENV = {
   ENABLE_CLAUDEAI_MCP_SERVERS: '0',
@@ -68,8 +72,9 @@ const linesOf = (
   content: readonly ContentBlock[],
   escape: (text: string) => string,
   other: (block: ContentBlock) => string,
-): string[] => {
-  const lines: string[] = []
+  images: RenderedImages,
+): Part[] => {
+  const lines: Part[] = []
   let run: string[] = []
   const endRun = (): void => {
     if (run.length > 0) lines.push(escape(run.join('\n')))
@@ -82,7 +87,10 @@ const linesOf = (
     }
     if (block.type === 'reasoning') continue
     endRun()
-    lines.push(other(block))
+    const rendered = images.get(block)
+    if (rendered === undefined) lines.push(other(block))
+    else if (rendered.image === undefined) lines.push(escape(rendered.text))
+    else lines.push(escape(rendered.text), rendered.image)
   }
   endRun()
   return lines
@@ -90,8 +98,12 @@ const linesOf = (
 
 const asWritten = (text: string): string => text
 
-const toolOutputOf = (content: readonly ContentBlock[], escape: (text: string) => string): string =>
-  linesOf(content, escape, omittedMarker).join('\n') || '(no output)'
+const toolOutputOf = (
+  content: readonly ContentBlock[], escape: (text: string) => string, images: RenderedImages,
+): Part[] => {
+  const lines = linesOf(content, escape, omittedMarker, images)
+  return lines.length > 0 ? lines : ['(no output)']
+}
 
 const PROMPT_NOTE = [
   '<dsh_note>',
@@ -106,35 +118,40 @@ interface Conversation {
   readonly entries: readonly Entry[]
 }
 
-const bodyEntry = (element: 'user' | 'assistant', content: readonly ContentBlock[]): Entry | undefined => {
+const wrapped = (open: string, body: readonly Part[], close: string): Part[] =>
+  joinParts([[open], body, [close]], '\n')
+
+const bodyEntry = (
+  element: 'user' | 'assistant', content: readonly ContentBlock[], images: RenderedImages,
+): Entry | undefined => {
   const body = linesOf(content, inText, block => block.type === 'tool-call'
     ? `<tool_call id="${inAttribute(String(block.id))}" name="${inAttribute(block.name)}">${inText(block.arguments)}</tool_call>`
-    : omittedMarker(block)).join('\n')
-  return body ? { role: element, text: `<${element}>\n${body}\n</${element}>` } : undefined
+    : omittedMarker(block), images)
+  return body.length > 0 ? { role: element, parts: wrapped(`<${element}>`, joinLines(body), `</${element}>`) } : undefined
 }
 
 const assistantEntries = (chunks: readonly StreamChunk[]): Entry[] => {
   const assembler = new BlockAssembler()
   for (const chunk of chunks) assembler.push(chunk)
-  const entry = bodyEntry('assistant', assembler.blocks())
+  const entry = bodyEntry('assistant', assembler.blocks(), NO_IMAGES)
   return entry === undefined ? [] : [entry]
 }
 
-const toolEntry = (message: ToolResultMessage): ToolEntry => {
+const toolEntry = (message: ToolResultMessage, images: RenderedImages): ToolEntry => {
   const status = message.isError === true ? 'error' : 'ok'
   const id = String(message.toolCallId)
   return {
     role: 'tool',
     id,
-    text: `<tool_result id="${inAttribute(id)}" status="${status}">\n${toolOutputOf(message.content, inText)}\n</tool_result>`,
+    parts: wrapped(`<tool_result id="${inAttribute(id)}" status="${status}">`, joinLines(toolOutputOf(message.content, inText, images)), '</tool_result>'),
     result: {
-      content: [{ type: 'text', text: toolOutputOf(message.content, asWritten) }],
+      content: mcpContentOf(joinLines(toolOutputOf(message.content, asWritten, images))),
       ...(message.isError === true ? { isError: true } : {}),
     },
   }
 }
 
-const splitMessages = (messages: readonly RequestMessage[]): Conversation => {
+const splitMessages = (messages: readonly RequestMessage[], images: RenderedImages): Conversation => {
   const instructions: string[] = []
   const entries: Entry[] = []
   for (const message of messages) {
@@ -145,29 +162,42 @@ const splitMessages = (messages: readonly RequestMessage[]): Conversation => {
       continue
     }
     if (message.role === 'tool') {
-      entries.push(toolEntry(message))
+      entries.push(toolEntry(message, images))
       continue
     }
-    const entry = bodyEntry(message.role === 'assistant' ? 'assistant' : 'user', message.content)
+    const entry = bodyEntry(message.role === 'assistant' ? 'assistant' : 'user', message.content, images)
     if (entry !== undefined) entries.push(entry)
   }
   return { instructions, entries }
 }
 
-const freshPrompt = ({ instructions, entries }: Conversation): string => {
-  const parts: string[] = []
-  if (instructions.length > 0) parts.push(`<dsh_instructions>\n${inText(instructions.join('\n\n'))}\n</dsh_instructions>`)
-  parts.push(`<conversation>\n${entries.map(entry => entry.text).join('\n')}\n</conversation>`, PROMPT_NOTE)
-  return parts.join('\n\n')
+const freshPrompt = ({ instructions, entries }: Conversation): Part[] => {
+  const groups: Part[][] = []
+  if (instructions.length > 0) groups.push([`<dsh_instructions>\n${inText(instructions.join('\n\n'))}\n</dsh_instructions>`])
+  groups.push(wrapped('<conversation>', joinParts(entries.map(entry => entry.parts), '\n'), '</conversation>'), [PROMPT_NOTE])
+  return joinParts(groups, '\n\n')
 }
 
-const inputMessage = (texts: readonly string[], uuid: UUID): SDKUserMessage => ({
+type InputBlock = Exclude<SDKUserMessage['message']['content'], string>[number]
+
+const inputBlock = (part: Part): InputBlock => typeof part === 'string'
+  ? { type: 'text', text: part }
+  : { type: 'image', source: { type: 'base64', media_type: part.mediaType, data: part.data } }
+
+const inputMessage = (groups: readonly (readonly Part[])[], uuid: UUID): SDKUserMessage => ({
   type: 'user',
-  message: { role: 'user', content: texts.map(text => ({ type: 'text', text })) },
+  message: { role: 'user', content: groups.flat().map(inputBlock) },
   parent_tool_use_id: null,
   uuid,
   priority: 'next',
 })
+
+const standalonePrompt = (session: BridgeSession, parts: readonly Part[]): string | AsyncIterable<SDKUserMessage> => {
+  const [only] = parts
+  if (parts.length === 1 && typeof only === 'string') return only
+  session.input.write(inputMessage([parts], randomUUID()))
+  return session.input
+}
 
 const usageFrom = (raw: Record<string, unknown> | undefined): TokenUsage => {
   const n = (key: string): number => (typeof raw?.[key] === 'number' ? raw[key] : 0)
@@ -266,11 +296,13 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
 
   private readonly config: BridgeConfig
   private readonly log: ((line: string) => void) | undefined
+  private readonly attachments: () => ImageAttachments | undefined
 
-  constructor(config: BridgeConfig, log?: (line: string) => void) {
+  constructor(config: BridgeConfig, log?: (line: string) => void, attachments: () => ImageAttachments | undefined = () => undefined) {
     super()
     this.config = config
     this.log = log
+    this.attachments = attachments
   }
 
   async dispose(): Promise<void> {
@@ -287,6 +319,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
       provider,
       id: model.id,
       name: model.name,
+      inputModalities: inputModalitiesFor(model.id),
     })))
   }
 
@@ -298,7 +331,16 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
       name: known?.name ?? model,
       context: { contextWindow: contextWindowFor(model, this.config.longContext === true) },
       reasoning: reasoningFor(model),
+      inputModalities: inputModalitiesFor(model),
     })
+  }
+
+  override imageRequestPricing(_provider: string, model: string): LlmImageRequestPricing {
+    return imagePricing(model)
+  }
+
+  override imageRequestTarget(_provider: string, model: string, image: ImageRef): ImageTarget {
+    return requestTargetFor(model, image)
   }
 
   override async prepareCall(
@@ -311,15 +353,22 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
   }
 
   async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    yield * this.serve(options, false)
+    const wanted = imageBlocksOf(options.messages)
+    const images = wanted.length === 0 ? NO_IMAGES : await this.readImages(wanted, options)
+    yield * this.serve(options, images, false)
   }
 
-  private async * serve(options: GenerateOptions, afterMiss: boolean): AsyncIterable<StreamChunk> {
+  private readImages(wanted: readonly ImageBlock[], options: GenerateOptions): Promise<RenderedImages> {
+    options.signal?.throwIfAborted()
+    return renderImages(wanted, options.model, this.attachments(), options.signal)
+  }
+
+  private async * serve(options: GenerateOptions, images: RenderedImages, afterMiss: boolean): AsyncIterable<StreamChunk> {
     options.signal?.throwIfAborted()
     const key = String(options.sessionId ?? 'default')
 
     const tools = options.purpose === undefined ? options.tools ?? [] : []
-    const conversation = splitMessages(options.messages)
+    const conversation = splitMessages(options.messages, images)
     const effort = effortFor(options)
     if (tools.length === 0) {
       const { session } = await this.begin(key, options, tools, conversation, effort, undefined)
@@ -359,7 +408,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     } catch (error) {
       if (!(error instanceof ResumeMiss)) throw error
     }
-    yield * this.serve(options, true)
+    yield * this.serve(options, images, true)
   }
 
   private send(record: SessionRecord, plan: DeliverPlan): void {
@@ -367,7 +416,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     if (plan.users.length > 0) {
       const uuid = randomUUID()
       record.awaitAck.set(uuid, plan.users)
-      session.input.write(inputMessage(plan.users.map(entry => entry.text), uuid))
+      session.input.write(inputMessage(plan.users.map(entry => entry.parts), uuid))
     }
     for (const entry of plan.results) session.deliver(entry.id, entry.result)
     record.seen.push(...seenOf(plan.results))
@@ -397,7 +446,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     const resumed = launch?.plan.mode === 'resume' ? launch.plan : undefined
     const record = launch === undefined ? undefined : this.recordFor(session, launch, conversation)
     const sdk = query({
-      prompt: record === undefined ? freshPrompt(conversation) : session.input,
+      prompt: record === undefined ? standalonePrompt(session, freshPrompt(conversation)) : session.input,
       options: {
         abortController: controller,
         cwd: this.config.cwd ?? process.cwd(),
@@ -448,8 +497,8 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     }
     const uuid = randomUUID()
     if (resumed !== undefined) record.awaitAck.set(uuid, resumed.users)
-    const texts = resumed === undefined ? [freshPrompt(conversation)] : resumed.users.map(entry => entry.text)
-    session.input.write(inputMessage(texts, uuid))
+    const groups = resumed === undefined ? [freshPrompt(conversation)] : resumed.users.map(entry => entry.parts)
+    session.input.write(inputMessage(groups, uuid))
     return record
   }
 

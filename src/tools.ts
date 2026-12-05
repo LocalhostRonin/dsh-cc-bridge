@@ -8,8 +8,10 @@ const TOOL_USE_ID_META = 'claudecode/toolUseId'
 
 export const SERVER_NAME = 'harness-tools'
 
+export type McpContentItem = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }
+
 export interface McpResult {
-  content: { type: 'text'; text: string }[]
+  content: McpContentItem[]
   isError?: boolean
 }
 

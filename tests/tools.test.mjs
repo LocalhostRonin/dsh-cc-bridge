@@ -80,6 +80,17 @@ test('a tools/call carrying the tool_use id is answered by the result awaited un
   assert.equal(result.isError, true)
 })
 
+test('an image in a result reaches the CLI as an MCP image beside its text, in order', async () => {
+  const content = [
+    { type: 'text', text: 'screenshot' },
+    { type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' },
+    { type: 'text', text: 'after' },
+  ]
+  const client = await connect([{ name: 'alpha', description: 'a', parameters: NESTED_SCHEMA }], () => Promise.resolve({ content }))
+  const result = await client.callTool({ name: 'alpha', arguments: {}, _meta: { 'claudecode/toolUseId': 'toolu_A' } })
+  assert.deepEqual(result.content, content)
+})
+
 test('a tools/call without _meta["claudecode/toolUseId"] fails loudly instead of pairing by call order', async () => {
   let awaited = 0
   const client = await connect([{ name: 'alpha', description: 'a', parameters: NESTED_SCHEMA }], () => {
