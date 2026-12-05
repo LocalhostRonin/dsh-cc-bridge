@@ -41,7 +41,6 @@ export declare class BridgeSession {
     private pull;
     private readonly waiting;
     private readonly delivered;
-    readonly outstanding: Set<string>;
     readonly taken: Set<string>;
     readonly answered: Set<string>;
     readonly input: UserInput;

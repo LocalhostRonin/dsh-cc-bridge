@@ -18,7 +18,6 @@ export interface ToolEntry {
 export type Entry = UserEntry | AssistantEntry | ToolEntry;
 export interface Seen {
     readonly role: Entry['role'];
-    readonly id: string | undefined;
     readonly digest: string;
 }
 declare const FINGERPRINT_FIELDS: readonly ["model", "effort", "cwd", "instructions", "system", "tools"];

@@ -132,7 +132,6 @@ export class BridgeSession {
   private pull: Promise<IteratorResult<unknown>> | undefined
   private readonly waiting = new Map<string, Waiter>()
   private readonly delivered = new Map<string, McpResult>()
-  readonly outstanding = new Set<string>()
   readonly taken = new Set<string>()
   readonly answered = new Set<string>()
   readonly input = new UserInput()
@@ -150,11 +149,9 @@ export class BridgeSession {
   awaitResult(toolUseId: string): Promise<McpResult> {
     if (this.state.kind === 'closed') return Promise.resolve(ended())
     this.taken.add(toolUseId)
-    this.outstanding.add(toolUseId)
     const early = this.delivered.get(toolUseId)
     if (early !== undefined) {
       this.delivered.delete(toolUseId)
-      this.outstanding.delete(toolUseId)
       return Promise.resolve(early)
     }
     return new Promise<McpResult>(resolve => { this.waiting.set(toolUseId, resolve) })
@@ -162,7 +159,6 @@ export class BridgeSession {
 
   deliver(toolUseId: string, result: McpResult): boolean {
     const waiter = this.waiting.get(toolUseId)
-    this.outstanding.delete(toolUseId)
     if (waiter === undefined) {
       this.delivered.set(toolUseId, result)
       return false
@@ -242,7 +238,6 @@ export class BridgeSession {
     }
     this.waiting.clear()
     this.delivered.clear()
-    this.outstanding.clear()
     const stop = this.interrupt
     const kill = this.abort
     this.interrupt = undefined

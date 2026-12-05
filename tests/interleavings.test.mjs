@@ -17,26 +17,24 @@
  * keeps a close in flight while the other sources go on. It says a tool round
  * piece by piece (message_start with the round's usage, each tool block whole,
  * message_stop) or all at once, so a call can arrive while an earlier one has
- * read only part of a round. A round has two or three calls: the takeover move
- * needs one still open, so rounds of one call are left to the example tests of
- * adapter.test.mjs. The child says only what the builders of tests/support/fake-query.mjs make or the recordings
+ * read only part of a round. A round has two or three calls: the partial move
+ * answers one and leaves the rest open, so rounds of one call are left to the
+ * example tests of adapter.test.mjs. The child says only what the builders of tests/support/fake-query.mjs make or the recordings
  * hold, and the last test here holds every message it says to the recorded wire.
  *
  * Calls on one key may overlap: the newest wins. A call a newer one superseded
- * while it waited starts no query and ends STREAM_CLOSED. A resume that takes a
- * child an earlier call still reads supersedes that call too: it ends
- * STREAM_CLOSED, and its signal no longer ends the child. A tool round whose
- * last message the child has handed over reaches the host through exactly one
- * call, whichever calls had read it when a resume took the child (see
- * checkNoRoundLost). The earlier call reports it when it had accepted that last
- * message, and the resume then reads on after it. Otherwise the resume reports
- * the whole round, the blocks the earlier call had read included, with the usage
- * the child gave for it. A call still reading a stored query when it is
- * interrupted before its child ended (a newer call, a dispose) is cut off: it
- * never finishes with a stop, which would read as a finished turn. So is a call
- * whose signal aborts while it waits on its child: it ends with the signal's
- * reason (or STREAM_CLOSED when a newer call or a dispose took it first), never
- * a stop.
+ * while it waited starts no query and ends STREAM_CLOSED. A call that finds
+ * another still reading the key's query (the record says running) takes no
+ * child over: it starts a query of its own, which closes the first, and the
+ * earlier call's signal never ends the newer query. A tool round whose last
+ * message the child has handed over reaches the host through exactly one call,
+ * the one that read the query when the round arrived (see checkNoRoundLost),
+ * with the usage the child gave for it. A call still reading a stored query
+ * when it is interrupted before its child ended (a newer call, a dispose) is
+ * cut off: it never finishes with a stop, which would read as a finished turn.
+ * So is a call whose signal aborts while it waits on its child: it ends with
+ * the signal's reason (or STREAM_CLOSED when a newer call or a dispose took it
+ * first), never a stop.
  *
  *   npm test                                       FC_RUNS_DEFAULT runs on FC_SEED_DEFAULT
  *   FC_RUNS=60000 node --experimental-test-module-mocks --test tests/interleavings.test.mjs
@@ -45,11 +43,11 @@
  * A failure is reported shrunk, with the moves its steps resolved to (a skipped
  * step leaves no line). The test also fails when the generator stops reaching
  * the flows the invariants guard: a property that never meets a parked round or
- * a held close proves nothing. The takeover move lands a resume on a child an
- * earlier call still reads at a place the step names (see TAKEOVER_PLACES), and
- * the guard counts the runs that reached each place. One place is the instant
- * the child crashes: the call that reads it ends STREAM_CLOSED when a newer
- * resume took the child, and the newest call reports the crash. The retake move
+ * a held close proves nothing. The takeover move lands a call on a key whose
+ * query an earlier call still reads, at a place in the child's round that the
+ * step names (see TAKEOVER_PLACES), and the guard counts the runs that reached
+ * each place. One place is the instant the child crashes: the newer call finds
+ * the record running and starts a query of its own. The retake move
  * resumes in the tick after the signal of the call reading a parked child fired:
  * the abort has killed the child, the call has not yet dropped it, and the resume
  * starts a fresh query instead of ending a stop with no query started.
@@ -994,9 +992,9 @@ class World {
   }
 
   /**
-   * What a call reports is a sequence of whole blocks, however many calls read the child before it: the host
-   * assembles a tool call from the start, the argument deltas and the end of one block, so a call that picks a
-   * round up midway has to report the blocks the call before it had read as well.
+   * What a call reports is a sequence of whole blocks: the host assembles a tool call from the start, the argument
+   * deltas and the end of one block, so a call that sends a delta outside a block, or its usage or finish inside
+   * one, leaves the host a block it cannot assemble.
    */
   checkBlocksFormed() {
     for (const call of this.calls) {

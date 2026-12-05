@@ -73,9 +73,9 @@ test('a tool\'s description and schema are in the fingerprint', () => {
   assert.notEqual(fingerprintOf({ ...INPUT, tools: [{ ...alpha, parameters: { type: 'object', properties: { a: {} } } }] }).tools, FINGERPRINT.tools)
 })
 
-test('what the session saw is the role, the id of a result and a digest of the text', () => {
+test('what the session saw is the role and a digest of the text', () => {
   const [one, two, result] = seenOf([user('one'), assistant('two'), tool('toolu_A')])
-  assert.deepEqual([one.role, one.id, two.role, two.id, result.role, result.id], ['user', undefined, 'assistant', undefined, 'tool', 'toolu_A'])
+  assert.deepEqual([one.role, two.role, result.role], ['user', 'assistant', 'tool'])
   assert.match(one.digest, /^[0-9a-f]{64}$/)
   assert.notEqual(one.digest, seenOf([user('two')])[0].digest)
   assert.notEqual(seenOf([user('x')])[0].digest, seenOf([assistant('x')])[0].digest, 'the role is part of the digest')

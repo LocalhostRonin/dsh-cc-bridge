@@ -426,7 +426,9 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     } as Parameters<typeof query>[0])
 
     session.iterator = (sdk as AsyncIterable<unknown>)[Symbol.asyncIterator]()
-    session.interrupt = async () => { await (sdk as { interrupt?: () => Promise<void> }).interrupt?.() }
+    session.interrupt = async () => {
+      await (sdk as { interrupt?: (options: { cancelQueued: true }) => Promise<unknown> }).interrupt?.({ cancelQueued: true })
+    }
     session.abort = () => controller.abort()
     if (record === undefined) return { session, turn: undefined }
     this.records.set(key, record)

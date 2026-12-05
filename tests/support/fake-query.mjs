@@ -81,6 +81,7 @@ export class FakeQuery {
     this.done = false
     this.failure = undefined
     this.interrupted = false
+    this.interruptOptions = []
     this.serial = 0
   }
 
@@ -166,7 +167,11 @@ export class FakeQuery {
     for (const waiter of this.pending.splice(0)) waiter.reject(error)
   }
 
-  async interrupt() { this.interrupted = true }
+  /** Records the options of every interrupt: the real CLI keeps entries queued behind a plain one and runs them as a turn. */
+  async interrupt(options) {
+    this.interrupted = true
+    this.interruptOptions.push(options)
+  }
 
   [Symbol.asyncIterator]() {
     return {

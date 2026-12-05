@@ -4053,9 +4053,22 @@ const injectedRound = async (adapter, extra = [TIME]) => {
 const nextTurn = (adapter, history, closed, session = 2) =>
   cleanTurn(adapter, { messages: [...history, assistantOf(closed.chunks), ask('next')] }, cliSession(session))
 
+/** The order in which a session's input is written and its results are delivered, from the moment of the call. */
+const watchSends = query => {
+  const order = []
+  const write = query.input.write.bind(query.input)
+  query.input.write = message => { order.push('write'); return write(message) }
+  const deliver = query.deliver.bind(query)
+  query.deliver = (id, result) => { order.push(`deliver ${id}`); return deliver(id, result) }
+  return order
+}
+
 test('injected_written_not_recorded: an entry the host added after the results is written to the CLI input before the results are delivered, and is not in the record until the CLI echoes it', async () => {
   const { adapter, lines } = loggedAdapter()
-  const { parked, closing, asked } = await injectedRound(adapter)
+  const parked = await parkTurn(adapter)
+  const order = watchSends(adapter.records.get('S').query)
+  const { closing, asked } = await callAgain(parked, answered(parked, answerA, TIME))
+  assert.deepEqual(order, ['write', 'deliver toolu_A'], 'the entry reaches the CLI input before the first result is delivered')
 
   const [, written] = await writtenTo(parked.round)
   assert.deepEqual(written, [TIME_ENTRY])
@@ -4133,6 +4146,7 @@ test('injected_unacked_fresh: an entry the CLI never echoed by the result means 
   assert.equal(closed.error, undefined)
   assert.deepEqual(textsOf(closed.chunks), ['done'])
   assert.equal(parked.round.aborted, true)
+  assert.deepEqual(parked.round.fake.interruptOptions, [{ cancelQueued: true }], 'the close cancels the entry the CLI never took')
   assert.equal(adapter.records.has('S'), false)
 
   const next = await nextTurn(adapter, history, closed)
@@ -4257,7 +4271,7 @@ test('an echo of a uuid the adapter did not write is not the echo of what it wro
   assert.equal(lines.at(-1), LOG('fresh', 'no-record'))
 })
 
-test('abort_with_queue: a host abort while an entry is written and not echoed deletes the record, so the next call is fresh', async () => {
+test('abort_with_queue: a host abort while an entry is written and not echoed deletes the record, and the close cancels the entry the CLI never took, so the next call is fresh', async () => {
   const { adapter, lines } = loggedAdapter()
   const stopped = new AbortController()
   const parked = await parkTurn(adapter)
@@ -4269,6 +4283,7 @@ test('abort_with_queue: a host abort while an entry is written and not echoed de
 
   assert.ok(error)
   assert.equal(parked.round.aborted, true)
+  assert.deepEqual(parked.round.fake.interruptOptions, [{ cancelQueued: true }], 'the close cancels the entry the CLI never took')
   assert.equal(adapter.records.has('S'), false)
   const next = await cleanTurn(adapter, { messages: [...history, assistantOf([]), ask('next')] }, cliSession(2))
   assertFresh(next.round)

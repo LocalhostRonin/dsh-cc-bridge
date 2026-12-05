@@ -26,7 +26,6 @@ export type Entry = UserEntry | AssistantEntry | ToolEntry
 
 export interface Seen {
   readonly role: Entry['role']
-  readonly id: string | undefined
   readonly digest: string
 }
 
@@ -104,7 +103,6 @@ export const fingerprintOf = (input: FingerprintInput): Fingerprint => {
 
 export const seenOf = (entries: readonly Entry[]): Seen[] => entries.map(entry => ({
   role: entry.role,
-  id: entry.role === 'tool' ? entry.id : undefined,
   digest: entryDigest(entry),
 }))
 
