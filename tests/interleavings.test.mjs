@@ -63,6 +63,12 @@
  * started a query after each kind of end, with and without heartbeats and with and without other skipped messages. A
  * child that spoke anything else after its round ended (content, a stop, a failed result) is the reader's to report,
  * as before.
+ * The adapter watches from the moment it accepts the round's last message, not from when the call that read that
+ * message has reported the round to the host (a round is watched from the moment its last message is accepted, in
+ * adapter.test.mjs). A request that lands after the watch took the child's end therefore starts a query even while that
+ * call has not finished its turn, and the call still reports the round. The world sees the adapter accept the round
+ * by its next read of the child, and the watch take an end by a microtask queued behind the watch's own reaction to it
+ * (see noteEndRead); a request that lands before that resumes the child, as it did before the end.
  * A scenario's `abortEnds` is how an aborted child shows it: its read ends done, or rejects with the SDK's AbortError
  * as sdk.mjs does. A call whose signal fired ends with the signal's reason either way.
  */
@@ -135,6 +141,8 @@ class ScriptedChild {
     this.held = []
     this.onInterrupt = () => {}
     this.onHandOut = () => {}
+    this.onRead = () => {}
+    this.onEndRead = () => {}
   }
 
   push(message) {
@@ -149,12 +157,16 @@ class ScriptedChild {
 
   end() {
     this.finished = true
-    for (const waiter of this.waiting.splice(0)) waiter.resolve({ value: undefined, done: true })
+    const reading = this.waiting.splice(0)
+    for (const waiter of reading) waiter.resolve({ value: undefined, done: true })
+    if (reading.length > 0) this.onEndRead()
   }
 
   crash(error) {
     this.failure = error
-    for (const waiter of this.waiting.splice(0)) waiter.reject(error)
+    const reading = this.waiting.splice(0)
+    for (const waiter of reading) waiter.reject(error)
+    if (reading.length > 0) this.onEndRead()
   }
 
   interrupt() {
@@ -171,13 +183,20 @@ class ScriptedChild {
   [Symbol.asyncIterator]() {
     return {
       next: () => {
+        this.onRead()
         if (this.queue.length > 0) {
           const message = this.queue.shift()
           this.onHandOut(message)
           return Promise.resolve({ value: message, done: false })
         }
-        if (this.failure !== undefined) return Promise.reject(this.failure)
-        if (this.finished) return Promise.resolve({ value: undefined, done: true })
+        if (this.failure !== undefined) {
+          this.onEndRead()
+          return Promise.reject(this.failure)
+        }
+        if (this.finished) {
+          this.onEndRead()
+          return Promise.resolve({ value: undefined, done: true })
+        }
         return new Promise((resolve, reject) => { this.waiting.push({ resolve, reject }) })
       },
       return: () => Promise.resolve({ value: undefined, done: true }),
@@ -258,9 +277,12 @@ class World {
       number: this.queries.length + 1, prompt, options, child, tag: options.systemPrompt.append, aborted: false,
       stored: options.mcpServers !== undefined, announced: [], rounds: [], dispatched: new Set(), expected: new Set(), cutOff: undefined,
       script: undefined, handed: { start: false, block: false }, quiet: false, murmured: new Set(),
+      roundUnaccepted: false, watching: false, endTaken: false,
     }
     child.onInterrupt = () => this.noteInterrupt(query)
     child.onHandOut = message => this.noteHandOut(query, message)
+    child.onRead = () => this.noteRead(query)
+    child.onEndRead = () => this.noteEndRead(query)
     options.abortController.signal.addEventListener('abort', () => {
       query.aborted = true
       if (this.abortEnds === 'reject') child.crash(ABORTED)
@@ -287,17 +309,40 @@ class World {
     const round = query.rounds.find(entry => entry.end === message.event)
     if (round !== undefined) round.handedOut = true
     if (round !== undefined) query.murmured.clear()
+    if (round !== undefined) Object.assign(query, { roundUnaccepted: true, watching: false })
     query.quiet = round !== undefined || (query.quiet && MURMURS.includes(message))
     if (query.quiet && round === undefined) query.murmured.add(message.type)
   }
 
   /**
+   * The adapter asks the child for a message. The first ask after the child handed over a round's last message is
+   * the adapter's watch: it has accepted that message, whichever call goes on to report the round, and reads on for
+   * what the child does next. A resume that takes the child reads its pending ask in the watch's place (see predictResume).
+   */
+  noteRead(query) {
+    if (!query.roundUnaccepted) return
+    Object.assign(query, { roundUnaccepted: false, watching: true })
+  }
+
+  /**
+   * The child's end reaches an ask. When it is the watch's, the adapter's reaction to it is already queued, and
+   * this microtask is queued right behind it: once it runs the adapter holds the session gone, and a request that
+   * lands later finds the child ended. A request that lands before it resumes the child, which the call then reads
+   * to its end.
+   */
+  noteEndRead(query) {
+    if (query.watching && query.quiet) queueMicrotask(() => { query.endTaken = true })
+  }
+
+  /**
    * A parked child that ended while nothing read it, having handed over nothing since its round's last message but
-   * murmurs: the adapter's reads of that silence came back done or rejected, so the session is not resumable.
+   * murmurs: the adapter's reads of that silence came back done or rejected, so the session is not resumable. Nothing
+   * reads it once the call that read the round has reported it, or earlier once the watch has taken the end: that
+   * call may not have reported the round yet, though the adapter has accepted it.
    */
   endedWhileParked(query) {
     const { child } = query
-    return query.quiet && !this.reads(query.holder) && child.queue.length === 0 && (child.finished || child.failure !== undefined)
+    return query.quiet && (query.endTaken || !this.reads(query.holder)) && child.queue.length === 0 && (child.finished || child.failure !== undefined)
   }
 
   /** The first interrupt of a stored query whose child has not ended cuts off the call still reading it. */
@@ -568,11 +613,13 @@ class World {
     if (query === undefined || !answered.some(id => query.expected.has(id))) return
     if (this.endedWhileParked(query)) {
       call.afterEnd = query.child.failure === undefined ? 'exit' : 'crash'
+      call.endedUnderReader = this.reads(query.holder)
       call.afterMurmurs = new Set(query.murmured)
       this.log(`${call.tag} finds query#${query.number} ended while parked`)
       return
     }
     for (const id of answered) query.expected.delete(id)
+    query.watching = false
     const reading = query.holder
     if (this.reads(reading)) {
       reading.supersededBy = call
@@ -1163,27 +1210,33 @@ const TAKEOVER_PLACES = ['before the child said anything', 'after message_start'
 const STOP_PLACE = 3
 const CRASH_PLACE = 4
 
+/** Play one scenario against a fresh world and check every invariant; hands back the world and the flows it reached. */
+const play = async scenario => {
+  world = new World(scenario.hold, scenario.abortEnds)
+  try {
+    for (const step of scenario.steps) {
+      const moving = world.apply(step)
+      if (moving instanceof Promise) await moving
+      if (step.pause === 'settle') {
+        await settle()
+        world.checkQuiescent()
+      } else {
+        await turns(step.pause)
+        world.check()
+      }
+    }
+    await world.teardown(scenario.ending)
+    return { world, reached: world.reached() }
+  } finally {
+    await world.cleanup()
+  }
+}
+
 test('no interleaving of child events, harness calls and teardown breaks the bridge', { timeout: Math.max(120_000, RUNS * 10) }, async () => {
   const reachedRuns = {}
   await fc.assert(fc.asyncProperty(SCENARIO, async scenario => {
-    world = new World(scenario.hold, scenario.abortEnds)
-    try {
-      for (const step of scenario.steps) {
-        const moving = world.apply(step)
-        if (moving instanceof Promise) await moving
-        if (step.pause === 'settle') {
-          await settle()
-          world.checkQuiescent()
-        } else {
-          await turns(step.pause)
-          world.check()
-        }
-      }
-      await world.teardown(scenario.ending)
-      for (const [flow, hit] of Object.entries(world.reached())) reachedRuns[flow] = (reachedRuns[flow] ?? 0) + (hit ? 1 : 0)
-    } finally {
-      await world.cleanup()
-    }
+    const { reached } = await play(scenario)
+    for (const [flow, hit] of Object.entries(reached)) reachedRuns[flow] = (reachedRuns[flow] ?? 0) + (hit ? 1 : 0)
   }), { seed: SEED, numRuns: RUNS })
 
   if (RUNS < COVERAGE_MIN_RUNS) return
@@ -1191,3 +1244,51 @@ test('no interleaving of child events, harness calls and teardown breaks the bri
     assert.ok(count >= RUNS * COVERAGE_MIN_FRACTION, `the generator reached "${flow}" in ${count} of ${RUNS} runs, under ${COVERAGE_MIN_FRACTION * 100}%`)
   }
 })
+
+const step = (kind, extra = {}) => ({ kind, key: 0, signal: 0, model: 0, which: 0, stop: 0, failed: false, pause: 'settle', ...extra })
+
+/** A takeover lands as the child crashes, after a resume has taken the child and the adapter has accepted its round's last message. */
+const TAKEOVER_AS_THE_ROUND_IS_ACCEPTED = [
+  step('call'),
+  step('toolUse', { which: 3 }),
+  step('advance', { which: 1 }),
+  step('takeover', { stop: 0 }),
+  step('toolUse'),
+  step('takeover', { stop: 1 }),
+  step('takeover', { stop: 7 }),
+  step('toolUse', { pause: 2 }),
+  step('takeover', { stop: 9 }),
+  step('call'),
+]
+
+/** A resume takes the parked child, which says a round whole and then ends; a host answer and a resume follow, each after its own pause. */
+const endAfterRound = (kind, pauses) => [
+  step('call'),
+  step('toolUse'),
+  step('answer'),
+  step('resume'),
+  step('advance'),
+  step('advance'),
+  step('advance'),
+  step('toolUse', { pause: pauses[0] }),
+  step(kind, { pause: pauses[1] }),
+  step('answer', { pause: pauses[2] }),
+  step('resume'),
+]
+
+const REGRESSIONS = [
+  ['a takeover as the child crashes, once the adapter accepted the round the earlier call has not reported', TAKEOVER_AS_THE_ROUND_IS_ACCEPTED, 'crash'],
+  ['a resume after the child crashed before the adapter accepted the round, once the watch took the crash', endAfterRound('crash', [0, 0, 2]), 'crash'],
+  ['a resume after the child exited before the adapter accepted the round, once the watch took the exit', endAfterRound('exit', [0, 0, 2]), 'exit'],
+  ['a resume before the watch took the crash resumes the child', endAfterRound('crash', [0, 0, 0]), undefined],
+]
+
+for (const [name, steps, afterEnd] of REGRESSIONS) {
+  test(`regression: ${name}`, async () => {
+    const { world: played } = await play({ hold: 'opus', ending: 'abort', abortEnds: 'end', steps })
+    const found = played.calls.filter(call => call.afterEnd !== undefined)
+    assert.deepEqual(found.map(call => call.afterEnd), afterEnd === undefined ? [] : [afterEnd])
+    if (afterEnd === undefined) assert.ok(played.calls.some(call => call.expectResume && call.supersededBy === undefined), 'no resume took the child')
+    else assert.ok(found.every(call => call.endedUnderReader), 'the earlier call had already reported the round')
+  })
+}
