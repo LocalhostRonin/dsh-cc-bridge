@@ -62,13 +62,18 @@
  * the world, as the CLI's messages and its end are never in one microtask burst. The guard counts the resumes that
  * started a query after each kind of end, with and without heartbeats and with and without other skipped messages. A
  * child that spoke anything else after its round ended (content, a stop, a failed result) is the reader's to report,
- * as before.
+ * as before. The linger move is the same silence with the child left alive: the host's request then resumes it, and the
+ * guard counts the resumes that came after heartbeats.
  * The adapter watches from the moment it accepts the round's last message, not from when the call that read that
  * message has reported the round to the host (a round is watched from the moment its last message is accepted, in
  * adapter.test.mjs). A request that lands after the watch took the child's end therefore starts a query even while that
  * call has not finished its turn, and the call still reports the round. The world sees the adapter accept the round
  * by its next read of the child, and the watch take an end by a microtask queued behind the watch's own reaction to it
- * (see noteEndRead); a request that lands before that resumes the child, as it did before the end.
+ * (see noteEndRead); a request that lands before that resumes the child, as it did before the end. The outrun move
+ * lands there: the child ends in the same tick as it says its round's last message, and the host's request follows
+ * after the turns the watch needs to take the end, while the call that read the round is still reporting it.
+ * Nothing in the world waits on a timer, so a timer or a setImmediate other than settle's that fires during a run fails
+ * it: settle's single turn drains the world only while none does.
  * A scenario's `abortEnds` is how an aborted child shows it: its read ends done, or rejects with the SDK's AbortError
  * as sdk.mjs does. A call whose signal fired ends with the signal's reason either way.
  */
@@ -77,6 +82,7 @@ import { test, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { isDeepStrictEqual } from 'node:util'
 import { getEventListeners } from 'node:events'
+import { createHook, executionAsyncResource } from 'node:async_hooks'
 import fc from 'fast-check'
 import { HEARTBEAT } from './support/fake-query.mjs'
 import { load } from './support/wire-contract.mjs'
@@ -206,6 +212,18 @@ class ScriptedChild {
 
 let world
 
+/** The world's one macrotask is settle's setImmediate; the first other timer or Immediate to fire fails the run in progress. */
+const settling = new WeakSet()
+createHook({
+  before() {
+    const resource = executionAsyncResource()
+    const kind = resource.constructor?.name
+    if (kind === 'Timeout' || (kind === 'Immediate' && !settling.has(resource))) {
+      world?.flag(`${kind} fired in the world, which settle's one turn assumes holds no timer and no other setImmediate`)
+    }
+  },
+}).enable()
+
 mock.module('@anthropic-ai/claude-agent-sdk', {
   namedExports: { query: ({ prompt, options }) => world.spawn(prompt, options) },
 })
@@ -218,8 +236,8 @@ const TOOL = name => ({
   parameters: { type: 'object', properties: {}, additionalProperties: false },
 })
 
-/** One macrotask turn drains every microtask chain; no timer runs in the world, so a second turn finds nothing left to do. */
-const settle = () => new Promise(resolve => setImmediate(resolve))
+/** One macrotask turn drains every microtask chain; no timer runs in the world (the hook above fails a run in which one does), so a second turn finds nothing left to do. */
+const settle = () => new Promise(resolve => { settling.add(setImmediate(resolve)) })
 const turns = async count => { for (let turn = 0; turn < count; turn += 1) await Promise.resolve() }
 
 /** A step's `stop` of 9 or more makes the host stop reading after 1 or 2 chunks, or once it has read a round's usage chunk. */
@@ -469,6 +487,10 @@ class World {
         const taking = takeable[step.which % takeable.length]
         return [`takeover on ${taking.key}, ${TAKEOVER_PLACES[step.stop % TAKEOVER_PLACES.length]}`, () => this.takeOver(taking, step, count)]
       })(),
+      outrun: takeable.length === 0 ? undefined : (() => {
+        const taking = takeable[step.which % takeable.length]
+        return [`outrun on ${taking.key}: the child says message_stop and ${step.stop % 2 === 0 ? 'exits' : 'crashes'}`, () => this.takeOver(taking, step, count, END_PLACE)]
+      })(),
       retake: takeable.length === 0 ? undefined : (() => {
         const retaking = takeable[step.which % takeable.length]
         return [`retake on ${retaking.key}`, () => this.retake(retaking, step)]
@@ -476,6 +498,10 @@ class World {
       lapse: lapsable.length === 0 ? undefined : (() => {
         const lapsing = lapsable[step.which % lapsable.length]
         return [`lapse on ${lapsing.key}: the child ${step.which % 2 === 0 ? 'exits' : 'crashes'}, the host resumes`, () => this.lapse(lapsing, step)]
+      })(),
+      linger: lapsable.length === 0 ? undefined : (() => {
+        const lingering = lapsable[step.which % lapsable.length]
+        return [`linger on ${lingering.key}: the child stays alive, the host resumes`, () => this.lapse(lingering, step, 'stays')]
       })(),
       murmur: lapsable.length === 0 ? undefined : (() => {
         const murmuring = lapsable[step.which % lapsable.length]
@@ -618,6 +644,7 @@ class World {
       this.log(`${call.tag} finds query#${query.number} ended while parked`)
       return
     }
+    call.resumedAfterBeats = query.quiet && query.murmured.has(HEARTBEAT.type)
     for (const id of answered) query.expected.delete(id)
     query.watching = false
     const reading = query.holder
@@ -733,10 +760,11 @@ class World {
    * answers one of the round's calls and calls again. The child then says as much of its next round as the place
    * names and the world settles, so the earlier call has read all of it. Last the host answers another call of the
    * round and calls again, as the child says its message_stop when the place is the last. The world settles again
-   * so a call that took a round over has reported it by the time the next step runs.
+   * so a call that took a round over has reported it by the time the next step runs. The place is the step's `stop`
+   * unless the caller names one; END_PLACE has the child end right after message_stop, and the request follows once
+   * the watch has had the turns it needs to take that end.
    */
-  async takeOver({ key, query, ids }, step, count) {
-    const place = step.stop % TAKEOVER_PLACES.length
+  async takeOver({ key, query, ids }, step, count, place = step.stop % TAKEOVER_PLACES.length) {
     const unaborted = offset => this.signals.map((_, index) => (step.signal + offset + index) % SIGNAL_COUNT)
       .find(index => !this.signals[index].signal.aborted) ?? step.signal
     const spec = (signal, stopAfter) => ({ key, mode: 'tools', model: MODEL_NAMES[step.model], signal, stopAfter })
@@ -750,9 +778,14 @@ class World {
       query.child.crash(CRASH)
       await turns(step.which % 2)
     } else {
-      if (query.child.failure === undefined) this.speak(query, count, [0, 1, 2, Infinity][place])
+      if (query.child.failure === undefined) this.speak(query, count, place < STOP_PLACE ? place : Infinity)
       await settle()
-      if (place === STOP_PLACE && query.child.failure === undefined) this.advance(query, count)
+      if ((place === STOP_PLACE || place === END_PLACE) && query.child.failure === undefined) this.advance(query, count)
+      if (place === END_PLACE) {
+        if (step.stop % 2 === 0) query.child.end()
+        else query.child.crash(CRASH)
+        await turns(WATCH_TURNS + (step.which >> 1))
+      }
     }
     this.answer(key, step.failed, open)
     this.call(spec(unaborted(1), stopAfterOf(step)))
@@ -783,14 +816,15 @@ class World {
   }
 
   /**
-   * The child of a parked round ends on its own, or crashes, while nothing reads it; the host's next request
-   * answers the round some turns later. The adapter's read of the silent child has come back done or rejected, so
-   * the request starts a query instead of resuming the dead one.
+   * The child of a parked round ends on its own, crashes, or stays alive while nothing reads it; the host's next
+   * request answers the round some turns later. When the child ended, the adapter's read of the silent child has come
+   * back done or rejected, so the request starts a query instead of resuming the dead one. When it stayed, the request
+   * resumes it, whatever heartbeats and other murmurs it sent first.
    */
-  async lapse({ key, query, ids }, step) {
+  async lapse({ key, query, ids }, step, ending = step.which % 2 === 0 ? 'exits' : 'crashes') {
     for (let murmurs = 0; murmurs < LAPSE_MURMURS[step.stop % LAPSE_MURMURS.length]; murmurs += 1) await this.murmur(query, step.stop + murmurs)
-    if (step.which % 2 === 0) query.child.end()
-    else query.child.crash(CRASH)
+    if (ending === 'exits') query.child.end()
+    else if (ending === 'crashes') query.child.crash(CRASH)
     await turns(step.which >> 1)
     this.answer(key, step.failed, ids[0])
     const signal = this.signals.map((_, index) => (step.signal + index) % SIGNAL_COUNT).find(index => !this.signals[index].signal.aborted) ?? step.signal
@@ -1164,6 +1198,8 @@ class World {
       'a resume of a parked round whose child sent heartbeats and crashed, that started a query': this.calls.some(call => call.afterEnd === 'crash' && call.afterMurmurs.has(HEARTBEAT.type) && started(call)),
       'a resume of a parked round whose child sent a message other than a heartbeat and exited, that started a query': this.calls.some(call => call.afterEnd === 'exit' && hearsOther(call) && started(call)),
       'a resume of a parked round whose child sent a message other than a heartbeat and crashed, that started a query': this.calls.some(call => call.afterEnd === 'crash' && hearsOther(call) && started(call)),
+      'a resume of a parked round whose child, still alive, had sent heartbeats': this.calls.some(call => call.resumedAfterBeats === true),
+      'a request after the watch took the child\'s end that started a query while the call that read the round still reported it': this.calls.some(call => call.endedUnderReader === true && started(call)),
     }
   }
 
@@ -1180,8 +1216,8 @@ class World {
 const PAUSES = fc.constantFrom('settle', 0, 1, 2, 4)
 
 const MOVE_WEIGHTS = {
-  call: 32, resume: 14, toolUse: 22, advance: 5, takeover: 60, retake: 12, lapse: 32, murmur: 8, dispatch: 11, answer: 10, text: 4, say: 22, toolless: 3,
-  detached: 3, exit: 3, hang: 4, release: 5, abort: 6, limit: 2, develop: 1, dispose: 1, crash: 1, failure: 1,
+  call: 40, resume: 15, toolUse: 26, advance: 5, takeover: 56, retake: 12, lapse: 34, linger: 11, outrun: 9, murmur: 8, dispatch: 14, answer: 10, text: 4, say: 19,
+  toolless: 3, detached: 3, exit: 3, hang: 4, release: 5, abort: 6, limit: 2, develop: 1, dispose: 1, crash: 1, failure: 1,
 }
 
 const STEP = fc.record({
@@ -1209,6 +1245,10 @@ const LAPSE_MURMURS = [0, 2, 2, 3]
 const TAKEOVER_PLACES = ['before the child said anything', 'after message_start', 'between tool blocks', 'as the child says message_stop', 'as the child crashes']
 const STOP_PLACE = 3
 const CRASH_PLACE = 4
+const END_PLACE = 5
+
+/** The turns after a child's end before the watch has taken it (see noteEndRead); a request that lands sooner resumes the child. */
+const WATCH_TURNS = 3
 
 /** Play one scenario against a fresh world and check every invariant; hands back the world and the flows it reached. */
 const play = async scenario => {
@@ -1242,6 +1282,20 @@ test('no interleaving of child events, harness calls and teardown breaks the bri
   if (RUNS < COVERAGE_MIN_RUNS) return
   for (const [flow, count] of Object.entries(reachedRuns)) {
     assert.ok(count >= RUNS * COVERAGE_MIN_FRACTION, `the generator reached "${flow}" in ${count} of ${RUNS} runs, under ${COVERAGE_MIN_FRACTION * 100}%`)
+  }
+})
+
+test('the macrotask guard flags a timer and an Immediate that is not settle\'s, and lets settle pass', async () => {
+  const flags = []
+  world = { flag: message => flags.push(message) }
+  try {
+    await settle()
+    assert.deepEqual(flags, [])
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(flags.map(flag => /^(\w+) fired/.exec(flag)?.[1]), ['Timeout', 'Immediate'])
+  } finally {
+    world = undefined
   }
 })
 
