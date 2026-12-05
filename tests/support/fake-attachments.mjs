@@ -1,6 +1,7 @@
 /**
  * The host's attachment service as far as the bridge uses it: `readImageRequest`, over the images a test names.
- * What dsh answers is a request version of the stored image fitted to the target the bridge asked for.
+ * What dsh answers is a request version of the stored image fitted to the target the bridge asked for: the target's size unless
+ * the test gives another, as dsh does when the byte target forces a smaller version than the long-edge box.
  */
 
 import { Buffer } from 'node:buffer'
@@ -23,7 +24,7 @@ export class FakeAttachments {
     this.answers = new Map()
   }
 
-  /** What one attachment answers: `data`, `bytes`, `mediaType`, a `failure` to reject with, or a `gate` promise to wait for first. */
+  /** What one attachment answers: `data`, `bytes`, `mediaType`, `width`, `height`, a `failure` to reject with, or a `gate` promise to wait for first. */
   answer(attachmentId, answer) {
     this.answers.set(attachmentId, answer)
     return this
@@ -39,8 +40,8 @@ export class FakeAttachments {
       data: new Uint8Array(data),
       mediaType: answer.mediaType ?? ref.mediaType,
       bytes: answer.bytes ?? data.length,
-      width: target.width,
-      height: target.height,
+      width: answer.width ?? target.width,
+      height: answer.height ?? target.height,
     }
   }
 }

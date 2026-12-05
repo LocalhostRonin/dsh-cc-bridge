@@ -85,6 +85,18 @@ test('a live image is read once per attachment, as the target asks, and carries 
   assert.match(map.get(second).text, /"second\.png"/, 'each occurrence is named by its own reference')
 })
 
+test('the text beside a live image names the version dsh served, not the box the bridge asked for', async () => {
+  const ref = imageRef('sha256:a', { width: 4000, height: 3000, name: 'big.png' })
+  const attachments = new FakeAttachments().answer('sha256:a', { width: 1000, height: 750 })
+  const block = imageBlock(ref)
+  const map = await rendered([block], attachments)
+
+  assert.deepEqual(attachments.reads[0].target, { width: 2000, height: 1500, maxBytes: REQUEST_IMAGE_BYTES })
+  assert.equal(map.get(block).text, requestImageHandleText(ref, { width: 1000, height: 750 }))
+  assert.match(map.get(block).text, /1000x750px/)
+  assert.doesNotMatch(map.get(block).text, /2000x1500/)
+})
+
 test('the reads of different attachments run together, and carry the call\'s signal', async () => {
   let release
   const gate = new Promise(resolve => { release = resolve })
