@@ -1,11 +1,13 @@
-# dsh-claude-bridge
+# dsh-cc-bridge
 
 Use a Claude Pro or Max subscription as a [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) model provider, by driving the Claude Code CLI through the Agent SDK.
+
+Started from Shane Conner's [dsh-claude-bridge](https://github.com/shaneconner/dsh-claude-bridge/tree/c9fa57c8eff5cbca03a890b050c8056da5d7a291) (MIT).
 
 ## Install
 
 ```sh
-dsh plugin --profile web add dsh-claude-bridge
+dsh plugin --profile web add dsh-cc-bridge
 ```
 
 Restart `dsh`. It registers one provider route, `claude-bridge`, and does not disable anything: it sits beside whatever else serves models and is chosen per agent by provider id.
@@ -59,7 +61,7 @@ What a parked round is waiting for is the set of calls the adapter reported to t
 
 ```yaml
 - id: claude-bridge
-  name: 'dsh-claude-bridge'
+  name: 'dsh-cc-bridge'
   config:
     # Also ask for the 1M window on Opus 4.6 and Sonnet 4.6, where it is plan
     # gated or paid by Extra Usage. Opus 4.6 is free on Max but not on Pro;

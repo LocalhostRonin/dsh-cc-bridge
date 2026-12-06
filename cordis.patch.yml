@@ -2,5 +2,5 @@
 # beside whatever else serves models, and is selected per agent by provider id.
 - insert:
     - id: claude-bridge
-      name: 'dsh-claude-bridge'
+      name: 'dsh-cc-bridge'
       inject: [llm]

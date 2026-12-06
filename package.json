@@ -1,5 +1,5 @@
 {
-  "name": "dsh-claude-bridge",
+  "name": "dsh-cc-bridge",
   "version": "0.2.0",
   "description": "Use a Claude Pro or Max subscription as a DeepSeek Harness model provider, by driving the Claude Code CLI through the Agent SDK.",
   "keywords": [
@@ -28,7 +28,7 @@
     "LICENSE"
   ],
   "license": "MIT",
-  "author": "Shane Conner",
+  "author": "LocalhostRonin",
   "engines": {
     "node": "^22.19.0 || >=24.0.0"
   },
@@ -70,10 +70,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/shaneconner/dsh-claude-bridge.git"
+    "url": "git+https://github.com/LocalhostRonin/dsh-cc-bridge.git"
   },
-  "bugs": "https://github.com/shaneconner/dsh-claude-bridge/issues",
-  "homepage": "https://github.com/shaneconner/dsh-claude-bridge#readme",
+  "bugs": "https://github.com/LocalhostRonin/dsh-cc-bridge/issues",
+  "homepage": "https://github.com/LocalhostRonin/dsh-cc-bridge#readme",
   "overrides": {
     "@deepseek-ai/dsh-llm": {
       "zod": "^4.6.6"
