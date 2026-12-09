@@ -21,14 +21,10 @@ You need Node 22.19 or later in the 22 line, or Node 24 and up; dsh; and a Claud
    ```sh
    dsh plugin --profile web add dsh-cc-bridge
    ```
-   It is not published yet. Until it is, add it from a local checkout. dsh passes the package spec on to its package manager, and the local form to try is the absolute path of the clone:
+   It is not published yet. Until it is, add it straight from GitHub:
    ```sh
-   git clone https://github.com/LocalhostRonin/dsh-claude-bridge
-   cd dsh-claude-bridge
-   npm ci
-   dsh plugin --profile web add "$PWD"
+   dsh plugin --profile web add github:LocalhostRonin/dsh-cc-bridge
    ```
-   The dsh command line is not part of this repository. If it refuses a path, check `dsh plugin --help` for what your version accepts.
 3. **Restart dsh.** The plugin registers one route, `claude-bridge`, and disables nothing: it sits beside whatever else serves models.
 4. **Pick a model per agent.** In dsh, an agent names a provider and a model. Use provider `claude-bridge` with a model id, for example `claude-bridge/claude-sonnet-5-5` or `claude-bridge/claude-opus-5-5`. The [model list](docs/configuration.md#models) has every id.
 
