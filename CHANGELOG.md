@@ -1,0 +1,47 @@
+# Changelog
+
+All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## Unreleased
+
+Changes since Shane Conner's original [dsh-claude-bridge](https://github.com/shaneconner/dsh-claude-bridge/tree/c9fa57c8eff5cbca03a890b050c8056da5d7a291), which this project started from.
+
+### Added
+
+- The Claude 5.5 models (Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5) in the model list.
+- Images. An image you attach, or a tool returns, now reaches Claude as an image instead of an omitted marker. Each image is fitted to the model's size limit through dsh's attachment service, with at most 100 images and 20 MiB of base64 per request.
+- Session continuity. One dsh conversation now continues one Claude Code session, so a call sends only what is new instead of the whole conversation. A parked tool round gets its results delivered; a finished turn resumes the session. Anything that makes the history differ from what Claude Code has seen starts a fresh session.
+- A log line for every session decision (`mode`, `reason`, `from`, `session`), with no message text in it.
+- A guard against Extra Usage. A request that Extra Usage would pay for is stopped with a non-retryable `QUOTA` error that names the plan's reset time, and new requests are refused until then. The new `allowExtraUsage` option lets Extra Usage pay.
+- Reasoning effort per model. Each model advertises the levels the CLI sends as named, and a level it does not offer is refused with `UNSUPPORTED_REASONING_EFFORT` before the CLI starts.
+- Typed errors for CLI failures. A failed result from the CLI now ends the turn with a code (`AUTH`, `QUOTA`, `CONTEXT_WINDOW_EXCEEDED`, `UNKNOWN`) and the CLI's own detail, instead of a silent stop.
+- `INVALID_TOOL_USE` for a tool call with no usable id or name, and `INVALID_TOOL_SCHEMA` for a tool whose parameter schema is not an object.
+- An opt-in live smoke check, `npm run smoke:live`, that runs one real tool round on your Claude login.
+- Documentation: a short README, and `docs/` with how it works, configuration, troubleshooting, development and decision records.
+- A formal model of the session rules in `specs/session-continuity`, written in Quint.
+
+### Changed
+
+- The prompt is rendered as tagged text (`<dsh_instructions>`, `<conversation>`, `<user>`, `<assistant>`, `<tool_call>`, `<tool_result>`) instead of `Human:` and `Assistant:` lines, so the model can tell dsh's instructions, your words and tool results apart. Tag-like text in a message is escaped.
+- Every query now asks the CLI for summarized thinking, so reasoning streams on every model, not only when an effort level is sent.
+- Each model gets a context window from measured behaviour. Models where the one-million-token window costs nothing extra now get it with no setting. `longContext` is now only for Opus 4.6 and Sonnet 4.6, and Fable 5 and Haiku 4.5 stay at 200K.
+- Effort levels are no longer renamed. The old list offered `minimal` and `xhigh` and sent them as `low` and `max`.
+- The bundled Agent SDK and Claude Code CLI moved to SDK 0.3.336 and CLI 2.1.336.
+- The CLI no longer sends a second request on each query only to name its session.
+- Closing a query now also cancels input that was queued for it, so a queued message no longer runs as a turn of its own that nobody streams and your plan pays for.
+- The package is renamed `dsh-cc-bridge`, and the credits name both authors.
+- The Node requirement and dependency floors were raised to clear audit advisories.
+
+### Fixed
+
+- A tool round now resumes the parked query. The harness delivers each result as its own `tool` message, which the original did not recognise, so every round started a new CLI query and a failed result lost its error flag.
+- A new prompt after a stopped tool round no longer lands in the cancelled turn. It starts a fresh query.
+- A cancelled call now reaps its parked round, and a call that was already aborted starts no query.
+- Calls that offer no tools, or name a purpose such as compaction or a session title, no longer take the live session's key, so they can no longer end a parked round.
+- The newest call on a session now wins. An older call ends with `STREAM_CLOSED` without orphaning its child, and a new call waits for the old child to end first.
+- A tool round is no longer lost when a second call takes over the query part-way through it.
+- A parked child that exits while it waits is now noticed, including after the CLI sent heartbeats or other messages. The next call starts a fresh query instead of finishing empty.
+- A host abort now ends the call with the abort's reason, not a normal stop that looks like a finished turn.
+- Tool results that hold only media, or mix text with media, are named in the prompt instead of rendering as "(no output)" or dropping the media.
+- A tag opener split across two text blocks could reach the prompt unescaped. It is now escaped.
+- Test coverage grew from two files to property tests over event orderings, replays of recorded SDK streams and a coverage floor that only rises. CI runs on Node 22.19, 24 and 25.

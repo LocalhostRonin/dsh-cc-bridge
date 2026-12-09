@@ -1,25 +1,46 @@
 /**
- * The README's long-context tiers hold the same models as MODELS, so a tier moved in src/models.ts cannot leave the README saying the old thing.
- * Its two child-environment paragraphs hold the same variables as CHILD_ENV and AUTH_REDIRECTS in src/adapter.ts.
- * Its images paragraph holds the limits of src/images.ts and the image tiers of src/models.ts.
+ * The docs state facts the code owns, so each is held to the code here and cannot be left saying the old thing.
+ *
+ * docs/configuration.md: its long-context tiers hold the same models as MODELS, its model table holds the effort levels, defaults,
+ * windows and image edges of MODELS, its two child-environment paragraphs hold the same variables as CHILD_ENV and AUTH_REDIRECTS in
+ * src/adapter.ts, and its options hold the keys of BridgeConfig.
+ * docs/how-it-works.md: its image paragraph holds the limits of src/images.ts and the image tiers of src/models.ts, its table of
+ * reasons holds the FreshReason of src/continuity.ts, and its interrupt wait holds the one in src/session.ts.
+ * docs/troubleshooting.md: it names every error code the source raises.
+ * docs/development.md: it names every npm script.
+ * Every session log line the README or the docs show is a line describePlan prints.
+ * Every relative link in the Markdown files points at a file, and at a heading that exists in it.
  */
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { dirname, join, relative, resolve } from 'node:path'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, IMAGE_OFFLOAD_REQUIRED_CODE, QUOTA_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
+import { describePlan, fresh } from '../src/continuity.ts'
 import { MODELS, imageTierFor } from '../src/models.ts'
 import { MAX_REQUEST_IMAGES, MAX_REQUEST_IMAGE_BASE64_BYTES, REQUEST_IMAGE_BYTES } from '../src/images.ts'
 
-const README = readFileSync(join(import.meta.dirname, '..', 'README.md'), 'utf8')
-const ADAPTER = readFileSync(join(import.meta.dirname, '..', 'src', 'adapter.ts'), 'utf8')
+const ROOT = join(import.meta.dirname, '..')
+const read = (...path) => readFileSync(join(ROOT, ...path), 'utf8')
+
+const README = read('README.md')
+const CONFIGURATION = read('docs', 'configuration.md')
+const HOW_IT_WORKS = read('docs', 'how-it-works.md')
+const TROUBLESHOOTING = read('docs', 'troubleshooting.md')
+const DEVELOPMENT = read('docs', 'development.md')
+const ADAPTER = read('src', 'adapter.ts')
+const CONFIG_SOURCE = read('src', 'config.ts')
+const CONTINUITY = read('src', 'continuity.ts')
+const SESSION = read('src', 'session.ts')
+const SCRIPTS = JSON.parse(read('package.json')).scripts
 
 const shortName = entry => entry.name.replace(/^Claude /, '')
 const CATALOGUE = MODELS.map(shortName)
 
 const expectMatch = (text, pattern, what) => {
   const found = text.match(pattern)
-  if (found === null) throw new Error(`README no longer has ${what}`)
+  if (found === null) throw new Error(`the document no longer has ${what}`)
   return found[1]
 }
 
@@ -44,11 +65,11 @@ const namesIn = clause => {
   return names
 }
 
-const readmeProblems = readme => {
-  const lines = readme.split('\n')
+const tierProblems = document => {
+  const lines = document.split('\n')
   const start = lines.findIndex(line => line.includes('# Also ask for the 1M window'))
   const end = lines.findIndex((line, index) => index > start && /^\s*longContext:/.test(line))
-  if (start === -1 || end === -1) throw new Error('README no longer has the longContext comment block')
+  if (start === -1 || end === -1) throw new Error('the document no longer has the longContext comment block')
   const block = lines.slice(start, end).map(line => line.replace(/^\s*#\s?/, '')).join(' ')
   const sentences = block.split(/\.(?=\s[A-Z])/).map(sentence => sentence.trim())
   const tiers = {
@@ -60,17 +81,17 @@ const readmeProblems = readme => {
   for (const entry of MODELS) {
     const where = Object.keys(tiers).filter(tier => tiers[tier].has(shortName(entry)))
     if (where.length !== 1) problems.push(`${shortName(entry)} is in ${where.length === 0 ? 'no tier' : where.join(' and ')}; MODELS says ${entry.longContext}`)
-    else if (where[0] !== entry.longContext) problems.push(`${shortName(entry)} is ${where[0]} in the README; MODELS says ${entry.longContext}`)
+    else if (where[0] !== entry.longContext) problems.push(`${shortName(entry)} is ${where[0]} in the document; MODELS says ${entry.longContext}`)
   }
   for (const name of Object.values(tiers).flatMap(names => [...names])) {
-    if (!CATALOGUE.includes(name)) problems.push(`the README names ${name}, which MODELS does not list`)
+    if (!CATALOGUE.includes(name)) problems.push(`the document names ${name}, which MODELS does not list`)
   }
-  const works = lines.find(line => line.startsWith('**Works.**'))
-  if (works === undefined) throw new Error('README no longer has the Works paragraph')
-  const never = namesIn(expectMatch(works.split(/\.(?=\s[A-Z])/).find(sentence => sentence.includes('never for')) ?? '', /never for (.*?)\.?$/, 'the "never for" clause of the Works paragraph'))
+  const longContext = lines.find(line => line.startsWith('**Long context.**'))
+  if (longContext === undefined) throw new Error('the document no longer has the Long context paragraph')
+  const never = namesIn(expectMatch(longContext.split(/\.(?=\s[A-Z])/).find(sentence => sentence.includes('never for')) ?? '', /never for (.*?)\.?$/, 'the "never for" clause of the Long context paragraph'))
   const none = MODELS.filter(entry => entry.longContext === 'none').map(shortName)
   if ([...never].sort().join('|') !== [...none].sort().join('|')) {
-    problems.push(`the Works paragraph says never ${[...never].join(', ')}; MODELS has none for ${none.join(', ')}`)
+    problems.push(`the Long context paragraph says never ${[...never].join(', ')}; MODELS has none for ${none.join(', ')}`)
   }
   return problems
 }
@@ -80,8 +101,13 @@ const replaced = (text, edits) => edits.reduce((current, [from, to]) => {
   return current.replace(from, to)
 }, text)
 
-const mutated = (...edits) => replaced(README, edits)
-const mutatedAdapter = (...edits) => replaced(ADAPTER, edits)
+const mutatedIn = document => (...edits) => replaced(document, edits)
+const mutatedReadme = mutatedIn(README)
+const mutatedConfiguration = mutatedIn(CONFIGURATION)
+const mutatedHowItWorks = mutatedIn(HOW_IT_WORKS)
+const mutatedTroubleshooting = mutatedIn(TROUBLESHOOTING)
+const mutatedDevelopment = mutatedIn(DEVELOPMENT)
+const mutatedAdapter = mutatedIn(ADAPTER)
 
 /** The adapter keeps both consts private, so the test reads their literals; a literal it cannot find or read throws instead of leaving the check with nothing to hold. */
 const entriesOf = (source, literal, entry, what) => {
@@ -99,131 +125,131 @@ const entriesOf = (source, literal, entry, what) => {
 const childEnvOf = source => entriesOf(source, /^const CHILD_ENV = \{\n([\s\S]*?)^\}$/m, /^([A-Z][A-Z0-9_]*): '([^']*)',?$/, 'the CHILD_ENV literal')
 const authRedirectsOf = source => entriesOf(source, /^const AUTH_REDIRECTS = \[\n([\s\S]*?)^\] as const$/m, /^'([A-Z][A-Z0-9_]*)',?$/, 'the AUTH_REDIRECTS literal').map(([name]) => name)
 
-const paragraphStarting = (readme, start) => {
-  const paragraph = readme.split('\n').find(line => line.startsWith(start))
-  if (paragraph === undefined) throw new Error(`README no longer has the paragraph starting "${start}"`)
+const paragraphStarting = (document, start) => {
+  const paragraph = document.split('\n').find(line => line.startsWith(start))
+  if (paragraph === undefined) throw new Error(`the document no longer has the paragraph starting "${start}"`)
   return paragraph
 }
 
 /** Every `NAME=value` the child is started with is in the paragraph, and the paragraph names no variable CHILD_ENV lacks. */
-const childEnvProblems = (readme, source) => {
-  const paragraph = paragraphStarting(readme, 'Some decisions are taken for you')
+const childEnvProblems = (document, source) => {
+  const paragraph = paragraphStarting(document, 'Some decisions are taken for you')
   const pairs = childEnvOf(source)
   const problems = pairs
     .filter(([name, value]) => !paragraph.includes(`\`${name}=${value}\``))
-    .map(([name, value]) => `the README paragraph does not name ${name}=${value}`)
+    .map(([name, value]) => `the paragraph does not name ${name}=${value}`)
   for (const [, name] of paragraph.matchAll(/`([A-Z][A-Z0-9_]*)=[^`]*`/g)) {
-    if (!pairs.some(([key]) => key === name)) problems.push(`the README names ${name}, which CHILD_ENV does not set`)
+    if (!pairs.some(([key]) => key === name)) problems.push(`the paragraph names ${name}, which CHILD_ENV does not set`)
   }
   return problems
 }
 
 /** Every variable AUTH_REDIRECTS removes is in the paragraph, and the paragraph names no variable it leaves in. */
-const authRedirectsProblems = (readme, source) => {
-  const paragraph = paragraphStarting(readme, 'The variables that would move the child onto a different account')
+const authRedirectsProblems = (document, source) => {
+  const paragraph = paragraphStarting(document, 'The variables that would move the child onto a different account')
   const names = authRedirectsOf(source)
   const problems = names
     .filter(name => !paragraph.includes(`\`${name}\``))
-    .map(name => `the README paragraph does not name ${name}`)
+    .map(name => `the paragraph does not name ${name}`)
   for (const [, name] of paragraph.matchAll(/`([A-Z][A-Z0-9_]*)`/g)) {
-    if (!names.includes(name)) problems.push(`the README names ${name}, which AUTH_REDIRECTS does not remove`)
+    if (!names.includes(name)) problems.push(`the paragraph names ${name}, which AUTH_REDIRECTS does not remove`)
   }
   return problems
 }
 
-test('the README tiers and the Works paragraph hold exactly the models MODELS puts in each tier', () => {
-  assert.deepEqual(readmeProblems(README), [])
+test('the configuration tiers and the Long context paragraph hold exactly the models MODELS puts in each tier', () => {
+  assert.deepEqual(tierProblems(CONFIGURATION), [])
 })
 
-test('a model moved to opt-in in the README while MODELS keeps it default is reported', () => {
-  const problems = readmeProblems(mutated(['Opus 4.6 and Sonnet 4.6, where', 'Opus 4.6, Sonnet 4.6 and Haiku 5.5, where']))
+test('a model moved to opt-in in the document while MODELS keeps it default is reported', () => {
+  const problems = tierProblems(mutatedConfiguration(['Opus 4.6 and Sonnet 4.6, where', 'Opus 4.6, Sonnet 4.6 and Haiku 5.5, where']))
   assert.deepEqual(problems, ['Haiku 5.5 is in opt-in and default; MODELS says default'])
 })
 
-test('a model dropped from the README tiers is reported', () => {
-  const problems = readmeProblems(mutated([' and Haiku 5.5 get 1M', ' get 1M']))
+test('a model dropped from the tiers is reported', () => {
+  const problems = tierProblems(mutatedConfiguration([' and Haiku 5.5 get 1M', ' get 1M']))
   assert.deepEqual(problems, ['Haiku 5.5 is in no tier; MODELS says default'])
 })
 
-test('a model the README names and MODELS does not list is reported', () => {
-  const problems = readmeProblems(mutated(['Fable 5 and Haiku 4.5 stay', 'Fable 5, Haiku 4.5 and Haiku 9 stay']))
-  assert.deepEqual(problems, ['the README names Haiku 9, which MODELS does not list'])
+test('a model the document names and MODELS does not list is reported', () => {
+  const problems = tierProblems(mutatedConfiguration(['Fable 5 and Haiku 4.5 stay', 'Fable 5, Haiku 4.5 and Haiku 9 stay']))
+  assert.deepEqual(problems, ['the document names Haiku 9, which MODELS does not list'])
 })
 
-test('a model in the wrong tier in the README is reported', () => {
-  const problems = readmeProblems(mutated(['Fable 5 and Haiku 4.5 stay', 'Fable 5 stay'], ['Opus 4.6 and Sonnet 4.6, where', 'Opus 4.6, Sonnet 4.6 and Haiku 4.5, where']))
-  assert.deepEqual(problems, ['Haiku 4.5 is opt-in in the README; MODELS says none'])
+test('a model in the wrong tier is reported', () => {
+  const problems = tierProblems(mutatedConfiguration(['Fable 5 and Haiku 4.5 stay', 'Fable 5 stay'], ['Opus 4.6 and Sonnet 4.6, where', 'Opus 4.6, Sonnet 4.6 and Haiku 4.5, where']))
+  assert.deepEqual(problems, ['Haiku 4.5 is opt-in in the document; MODELS says none'])
 })
 
-test('the Works paragraph naming a different never set than the none tier is reported', () => {
-  const problems = readmeProblems(mutated(['never for Fable 5 and Haiku 4.5', 'never for Fable 5']))
-  assert.deepEqual(problems, ['the Works paragraph says never Fable 5; MODELS has none for Fable 5, Haiku 4.5'])
+test('the Long context paragraph naming a different never set than the none tier is reported', () => {
+  const problems = tierProblems(mutatedConfiguration(['never for Fable 5 and Haiku 4.5', 'never for Fable 5']))
+  assert.deepEqual(problems, ['the Long context paragraph says never Fable 5; MODELS has none for Fable 5, Haiku 4.5'])
 })
 
-test('the README paragraph names every variable CHILD_ENV starts the child with, at the value set', () => {
-  assert.deepEqual(childEnvProblems(README, ADAPTER), [])
+test('the paragraph names every variable CHILD_ENV starts the child with, at the value set', () => {
+  assert.deepEqual(childEnvProblems(CONFIGURATION, ADAPTER), [])
 })
 
-test('a variable added to CHILD_ENV and not named in the README is reported', () => {
+test('a variable added to CHILD_ENV and not named in the document is reported', () => {
   const source = mutatedAdapter(["  CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',\n", "  CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',\n  DISABLE_TELEMETRY: '1',\n"])
-  assert.deepEqual(childEnvProblems(README, source), ['the README paragraph does not name DISABLE_TELEMETRY=1'])
+  assert.deepEqual(childEnvProblems(CONFIGURATION, source), ['the paragraph does not name DISABLE_TELEMETRY=1'])
 })
 
-test('a variable dropped from the README paragraph is reported', () => {
-  const readme = mutated([' and `DISABLE_AUTO_COMPACT=1`', ''])
-  assert.deepEqual(childEnvProblems(readme, ADAPTER), ['the README paragraph does not name DISABLE_AUTO_COMPACT=1'])
+test('a variable dropped from the paragraph is reported', () => {
+  const document = mutatedConfiguration([' and `DISABLE_AUTO_COMPACT=1`', ''])
+  assert.deepEqual(childEnvProblems(document, ADAPTER), ['the paragraph does not name DISABLE_AUTO_COMPACT=1'])
 })
 
-test('a value the README paragraph gives differently from CHILD_ENV is reported', () => {
-  const readme = mutated(['`DISABLE_AUTO_COMPACT=1`', '`DISABLE_AUTO_COMPACT=0`'])
-  assert.deepEqual(childEnvProblems(readme, ADAPTER), ['the README paragraph does not name DISABLE_AUTO_COMPACT=1'])
+test('a value the paragraph gives differently from CHILD_ENV is reported', () => {
+  const document = mutatedConfiguration(['`DISABLE_AUTO_COMPACT=1`', '`DISABLE_AUTO_COMPACT=0`'])
+  assert.deepEqual(childEnvProblems(document, ADAPTER), ['the paragraph does not name DISABLE_AUTO_COMPACT=1'])
 })
 
-test('a variable the README paragraph names and CHILD_ENV no longer sets is reported', () => {
+test('a variable the paragraph names and CHILD_ENV no longer sets is reported', () => {
   const source = mutatedAdapter(["  DISABLE_AUTO_COMPACT: '1',\n", ''])
-  assert.deepEqual(childEnvProblems(README, source), ['the README names DISABLE_AUTO_COMPACT, which CHILD_ENV does not set'])
+  assert.deepEqual(childEnvProblems(CONFIGURATION, source), ['the paragraph names DISABLE_AUTO_COMPACT, which CHILD_ENV does not set'])
 })
 
 test('a CHILD_ENV literal that is missing, unreadable or empty throws instead of holding nothing', () => {
-  assert.throws(() => childEnvProblems(README, mutatedAdapter(['const CHILD_ENV = {', 'const CHILD_ENVIRONMENT = {'])), /no longer has the CHILD_ENV literal/)
-  assert.throws(() => childEnvProblems(README, mutatedAdapter(["  DISABLE_AUTO_COMPACT: '1',", '  DISABLE_AUTO_COMPACT: flag,'])), /cannot read: DISABLE_AUTO_COMPACT: flag,/)
-  assert.throws(() => childEnvProblems(README, mutatedAdapter([/const CHILD_ENV = \{[^}]*\}/.exec(ADAPTER)[0], 'const CHILD_ENV = {\n}'])), /has no entries/)
+  assert.throws(() => childEnvProblems(CONFIGURATION, mutatedAdapter(['const CHILD_ENV = {', 'const CHILD_ENVIRONMENT = {'])), /no longer has the CHILD_ENV literal/)
+  assert.throws(() => childEnvProblems(CONFIGURATION, mutatedAdapter(["  DISABLE_AUTO_COMPACT: '1',", '  DISABLE_AUTO_COMPACT: flag,'])), /cannot read: DISABLE_AUTO_COMPACT: flag,/)
+  assert.throws(() => childEnvProblems(CONFIGURATION, mutatedAdapter([/const CHILD_ENV = \{[^}]*\}/.exec(ADAPTER)[0], 'const CHILD_ENV = {\n}'])), /has no entries/)
 })
 
-test('the README paragraph names every variable AUTH_REDIRECTS removes and no other', () => {
-  assert.deepEqual(authRedirectsProblems(README, ADAPTER), [])
+test('the paragraph names every variable AUTH_REDIRECTS removes and no other', () => {
+  assert.deepEqual(authRedirectsProblems(CONFIGURATION, ADAPTER), [])
 })
 
-test('a variable added to AUTH_REDIRECTS and not named in the README is reported', () => {
+test('a variable added to AUTH_REDIRECTS and not named in the document is reported', () => {
   const source = mutatedAdapter(["  'CLAUDE_CODE_USE_VERTEX',\n", "  'CLAUDE_CODE_USE_VERTEX',\n  'CLAUDE_CODE_USE_FOUNDRY',\n"])
-  assert.deepEqual(authRedirectsProblems(README, source), ['the README paragraph does not name CLAUDE_CODE_USE_FOUNDRY'])
+  assert.deepEqual(authRedirectsProblems(CONFIGURATION, source), ['the paragraph does not name CLAUDE_CODE_USE_FOUNDRY'])
 })
 
-test('a variable dropped from the README paragraph on account redirects is reported', () => {
-  const readme = mutated(['`CLAUDE_CODE_USE_BEDROCK` and `CLAUDE_CODE_USE_VERTEX`', '`CLAUDE_CODE_USE_BEDROCK`'])
-  assert.deepEqual(authRedirectsProblems(readme, ADAPTER), ['the README paragraph does not name CLAUDE_CODE_USE_VERTEX'])
+test('a variable dropped from the paragraph on account redirects is reported', () => {
+  const document = mutatedConfiguration(['`CLAUDE_CODE_USE_BEDROCK` and `CLAUDE_CODE_USE_VERTEX`', '`CLAUDE_CODE_USE_BEDROCK`'])
+  assert.deepEqual(authRedirectsProblems(document, ADAPTER), ['the paragraph does not name CLAUDE_CODE_USE_VERTEX'])
 })
 
-test('a variable the README paragraph names and AUTH_REDIRECTS no longer removes is reported', () => {
+test('a variable the paragraph names and AUTH_REDIRECTS no longer removes is reported', () => {
   const source = mutatedAdapter(["  'ANTHROPIC_AUTH_TOKEN',\n", ''])
-  assert.deepEqual(authRedirectsProblems(README, source), ['the README names ANTHROPIC_AUTH_TOKEN, which AUTH_REDIRECTS does not remove'])
+  assert.deepEqual(authRedirectsProblems(CONFIGURATION, source), ['the paragraph names ANTHROPIC_AUTH_TOKEN, which AUTH_REDIRECTS does not remove'])
 })
 
 test('an AUTH_REDIRECTS literal that is missing or unreadable throws instead of holding nothing', () => {
-  assert.throws(() => authRedirectsProblems(README, mutatedAdapter(['const AUTH_REDIRECTS = [', 'const REDIRECTS = ['])), /no longer has the AUTH_REDIRECTS literal/)
-  assert.throws(() => authRedirectsProblems(README, mutatedAdapter(["  'ANTHROPIC_BASE_URL',", '  ANTHROPIC_BASE_URL,'])), /cannot read: ANTHROPIC_BASE_URL,/)
+  assert.throws(() => authRedirectsProblems(CONFIGURATION, mutatedAdapter(['const AUTH_REDIRECTS = [', 'const REDIRECTS = ['])), /no longer has the AUTH_REDIRECTS literal/)
+  assert.throws(() => authRedirectsProblems(CONFIGURATION, mutatedAdapter(["  'ANTHROPIC_BASE_URL',", '  ANTHROPIC_BASE_URL,'])), /cannot read: ANTHROPIC_BASE_URL,/)
 })
 
-test('a README without either child-environment paragraph throws instead of holding nothing', () => {
-  assert.throws(() => childEnvProblems(mutated(['Some decisions are taken for you', 'Some decisions are made for you']), ADAPTER), /no longer has the paragraph starting "Some decisions are taken for you"/)
-  assert.throws(() => authRedirectsProblems(mutated(['The variables that would move the child onto a different account', 'The variables that would move the child']), ADAPTER), /no longer has the paragraph starting "The variables that would move the child onto a different account"/)
+test('a document without either child-environment paragraph throws instead of holding nothing', () => {
+  assert.throws(() => childEnvProblems(mutatedConfiguration(['Some decisions are taken for you', 'Some decisions are made for you']), ADAPTER), /no longer has the paragraph starting "Some decisions are taken for you"/)
+  assert.throws(() => authRedirectsProblems(mutatedConfiguration(['The variables that would move the child onto a different account', 'The variables that would move the child']), ADAPTER), /no longer has the paragraph starting "The variables that would move the child onto a different account"/)
 })
 
 const MIB = 1024 * 1024
 
 /** The sizes and counts the images paragraph states are the constants the bridge asks dsh for, and the models it gives the smaller edge are the standard-resolution ones. */
-const imageProblems = readme => {
-  const paragraph = paragraphStarting(readme, '**Images.**')
+const imageProblems = document => {
+  const paragraph = paragraphStarting(document, '**Image limits.**')
   const edges = expectMatch(paragraph, /(long edge of \d+ px, or \d+ px on .*?, and to [\d.]+ MiB)/, 'the long-edge sentence')
   const [, high, standard, models, mib] = edges.match(/long edge of (\d+) px, or (\d+) px on (.*?), and to ([\d.]+) MiB/)
   const carried = expectMatch(paragraph, /(at most \d+ images and \d+ MiB of base64)/, 'the request limits')
@@ -231,32 +257,301 @@ const imageProblems = readme => {
   const problems = []
   const highEdge = imageTierFor(MODELS.find(entry => entry.resolution === 'high').id).longEdge
   const standardEdge = imageTierFor(MODELS.find(entry => entry.resolution === 'standard').id).longEdge
-  if (Number(high) !== highEdge) problems.push(`the README says a long edge of ${high} px; the high tier asks for ${highEdge}`)
-  if (Number(standard) !== standardEdge) problems.push(`the README says ${standard} px on the standard models; the tier asks for ${standardEdge}`)
+  if (Number(high) !== highEdge) problems.push(`the document says a long edge of ${high} px; the high tier asks for ${highEdge}`)
+  if (Number(standard) !== standardEdge) problems.push(`the document says ${standard} px on the standard models; the tier asks for ${standardEdge}`)
   const named = [...namesIn(models)].sort().join(', ')
   const standardModels = MODELS.filter(entry => entry.resolution === 'standard').map(shortName).sort().join(', ')
-  if (named !== standardModels) problems.push(`the README gives ${named} the smaller edge; MODELS has ${standardModels}`)
-  if (Number(mib) * MIB !== REQUEST_IMAGE_BYTES) problems.push(`the README says ${mib} MiB per image; the bridge asks for ${REQUEST_IMAGE_BYTES} bytes`)
-  if (Number(images) !== MAX_REQUEST_IMAGES) problems.push(`the README says ${images} images; the bridge allows ${MAX_REQUEST_IMAGES}`)
-  if (Number(base64) * MIB !== MAX_REQUEST_IMAGE_BASE64_BYTES) problems.push(`the README says ${base64} MiB of base64; the bridge allows ${MAX_REQUEST_IMAGE_BASE64_BYTES} bytes`)
+  if (named !== standardModels) problems.push(`the document gives ${named} the smaller edge; MODELS has ${standardModels}`)
+  if (Number(mib) * MIB !== REQUEST_IMAGE_BYTES) problems.push(`the document says ${mib} MiB per image; the bridge asks for ${REQUEST_IMAGE_BYTES} bytes`)
+  if (Number(images) !== MAX_REQUEST_IMAGES) problems.push(`the document says ${images} images; the bridge allows ${MAX_REQUEST_IMAGES}`)
+  if (Number(base64) * MIB !== MAX_REQUEST_IMAGE_BASE64_BYTES) problems.push(`the document says ${base64} MiB of base64; the bridge allows ${MAX_REQUEST_IMAGE_BASE64_BYTES} bytes`)
   return problems
 }
 
-test('the README images paragraph states the sizes, the models of the smaller tier and the request limits the bridge uses', () => {
-  assert.deepEqual(imageProblems(README), [])
+test('the images paragraph states the sizes, the models of the smaller tier and the request limits the bridge uses', () => {
+  assert.deepEqual(imageProblems(HOW_IT_WORKS), [])
 })
 
-test('an image size, tier model or request limit the README states differently from the bridge is reported', () => {
-  assert.deepEqual(imageProblems(mutated(['long edge of 2000 px, or', 'long edge of 2576 px, or'])), ['the README says a long edge of 2576 px; the high tier asks for 2000'])
-  assert.deepEqual(imageProblems(mutated(['or 1568 px on', 'or 1500 px on'])), ['the README says 1500 px on the standard models; the tier asks for 1568'])
-  assert.deepEqual(imageProblems(mutated(['Opus 4.6, Sonnet 4.6 and Haiku 4.5, and to', 'Opus 4.6 and Haiku 4.5, and to'])), ['the README gives Haiku 4.5, Opus 4.6 the smaller edge; MODELS has Haiku 4.5, Opus 4.6, Sonnet 4.6'])
-  assert.deepEqual(imageProblems(mutated(['and to 3.75 MiB', 'and to 5 MiB'])), [`the README says 5 MiB per image; the bridge asks for ${REQUEST_IMAGE_BYTES} bytes`])
-  assert.deepEqual(imageProblems(mutated(['at most 100 images', 'at most 20 images'])), ['the README says 20 images; the bridge allows 100'])
-  assert.deepEqual(imageProblems(mutated(['and 20 MiB of base64', 'and 10 MiB of base64'])), [`the README says 10 MiB of base64; the bridge allows ${MAX_REQUEST_IMAGE_BASE64_BYTES} bytes`])
+test('an image size, tier model or request limit the document states differently from the bridge is reported', () => {
+  assert.deepEqual(imageProblems(mutatedHowItWorks(['long edge of 2000 px, or', 'long edge of 2576 px, or'])), ['the document says a long edge of 2576 px; the high tier asks for 2000'])
+  assert.deepEqual(imageProblems(mutatedHowItWorks(['or 1568 px on', 'or 1500 px on'])), ['the document says 1500 px on the standard models; the tier asks for 1568'])
+  assert.deepEqual(imageProblems(mutatedHowItWorks(['Opus 4.6, Sonnet 4.6 and Haiku 4.5, and to', 'Opus 4.6 and Haiku 4.5, and to'])), ['the document gives Haiku 4.5, Opus 4.6 the smaller edge; MODELS has Haiku 4.5, Opus 4.6, Sonnet 4.6'])
+  assert.deepEqual(imageProblems(mutatedHowItWorks(['and to 3.75 MiB', 'and to 5 MiB'])), [`the document says 5 MiB per image; the bridge asks for ${REQUEST_IMAGE_BYTES} bytes`])
+  assert.deepEqual(imageProblems(mutatedHowItWorks(['at most 100 images', 'at most 20 images'])), ['the document says 20 images; the bridge allows 100'])
+  assert.deepEqual(imageProblems(mutatedHowItWorks(['and 20 MiB of base64', 'and 10 MiB of base64'])), [`the document says 10 MiB of base64; the bridge allows ${MAX_REQUEST_IMAGE_BASE64_BYTES} bytes`])
 })
 
-test('a README without the images paragraph or its sentences throws instead of holding nothing', () => {
-  assert.throws(() => imageProblems(mutated(['**Images.**', '**Pictures.**'])), /no longer has the paragraph starting "\*\*Images\.\*\*"/)
-  assert.throws(() => imageProblems(mutated(['long edge of', 'edge of'])), /no longer has the long-edge sentence/)
-  assert.throws(() => imageProblems(mutated(['at most 100 images', 'at most a hundred images'])), /no longer has the request limits/)
+test('a document without the images paragraph or its sentences throws instead of holding nothing', () => {
+  assert.throws(() => imageProblems(mutatedHowItWorks(['**Image limits.**', '**Pictures.**'])), /no longer has the paragraph starting "\*\*Image limits\.\*\*"/)
+  assert.throws(() => imageProblems(mutatedHowItWorks(['long edge of', 'edge of'])), /no longer has the long-edge sentence/)
+  assert.throws(() => imageProblems(mutatedHowItWorks(['at most 100 images', 'at most a hundred images'])), /no longer has the request limits/)
+})
+
+const WINDOW_CELL = { default: 'by default', 'opt-in': 'with `longContext`', none: 'never' }
+
+/** One row of the model table per catalogue model, each cell the value MODELS holds. */
+const modelTableProblems = document => {
+  const rows = document.split('\n').filter(line => /^\| .*\| `claude-[\w-]+` \|/.test(line))
+    .map(line => line.split('|').slice(1, -1).map(cell => cell.trim()))
+  if (rows.length === 0) throw new Error('the document no longer has the model table')
+  const problems = []
+  for (const entry of MODELS) {
+    const row = rows.find(cells => cells[1] === `\`${entry.id}\``)
+    if (row === undefined) {
+      problems.push(`the table has no row for ${entry.id}`)
+      continue
+    }
+    const expected = [
+      shortName(entry),
+      `\`${entry.id}\``,
+      entry.efforts.length === 0 ? 'none' : entry.efforts.join(', '),
+      entry.defaultEffort ?? 'none',
+      WINDOW_CELL[entry.longContext],
+      `${imageTierFor(entry.id).longEdge} px`,
+    ]
+    for (const [index, column] of ['name', 'id', 'effort levels', 'default effort', '1M window', 'image long edge'].entries()) {
+      if (row[index] !== expected[index]) problems.push(`${entry.id} has ${column} "${row[index]}" in the table; MODELS has "${expected[index]}"`)
+    }
+  }
+  for (const [, id] of rows) {
+    if (!MODELS.some(entry => `\`${entry.id}\`` === id)) problems.push(`the table has a row for ${id}, which MODELS does not list`)
+  }
+  return problems
+}
+
+test('the model table holds the effort levels, defaults, windows and image edges of every model in MODELS', () => {
+  assert.deepEqual(modelTableProblems(CONFIGURATION), [])
+})
+
+test('a model table cell that differs from MODELS, a missing row or an extra row is reported', () => {
+  assert.deepEqual(modelTableProblems(mutatedConfiguration(['| low, medium, high, max | high | with `longContext` | 1568 px |\n| Sonnet 4.6', '| low, medium, high, xhigh, max | high | with `longContext` | 1568 px |\n| Sonnet 4.6'])),
+    ['claude-opus-4-6 has effort levels "low, medium, high, xhigh, max" in the table; MODELS has "low, medium, high, max"'])
+  assert.deepEqual(modelTableProblems(mutatedConfiguration(['| medium | by default | 2000 px |\n| Opus 5.5', '| high | by default | 2000 px |\n| Opus 5.5'])),
+    ['claude-fable-5-2 has default effort "high" in the table; MODELS has "medium"'])
+  assert.deepEqual(modelTableProblems(mutatedConfiguration(['| high | never | 2000 px |', '| high | by default | 2000 px |'])),
+    ['claude-fable-5 has 1M window "by default" in the table; MODELS has "never"'])
+  assert.deepEqual(modelTableProblems(mutatedConfiguration(['| none | none | never | 1568 px |', '| none | none | never | 2000 px |'])),
+    ['claude-haiku-4-5 has image long edge "2000 px" in the table; MODELS has "1568 px"'])
+  assert.deepEqual(modelTableProblems(mutatedConfiguration(['| Haiku 4.5 | `claude-haiku-4-5` | none | none | never | 1568 px |\n', ''])),
+    ['the table has no row for claude-haiku-4-5'])
+  assert.deepEqual(modelTableProblems(mutatedConfiguration(['| Haiku 4.5 | `claude-haiku-4-5` | none | none | never | 1568 px |\n', '| Haiku 4.5 | `claude-haiku-4-5` | none | none | never | 1568 px |\n| Haiku 9 | `claude-haiku-9` | none | none | never | 1568 px |\n'])),
+    ['the table has a row for `claude-haiku-9`, which MODELS does not list'])
+})
+
+test('a document without the model table throws instead of holding nothing', () => {
+  assert.throws(() => modelTableProblems('# Nothing here\n'), /no longer has the model table/)
+})
+
+/** The keys of BridgeConfig, the options table and the example in docs/configuration.md name the same four options. */
+const optionProblems = (document, configSource) => {
+  const keys = [...configSource.matchAll(/^ {2}(\w+)\?: /gm)].map(found => found[1])
+  if (keys.length === 0) throw new Error('src/config.ts no longer has any option')
+  const section = expectMatch(document, /^## Options\n([\s\S]*?)^## /m, 'the Options section')
+  const table = [...section.matchAll(/^\| `(\w+)` \|/gm)].map(found => found[1])
+  const example = expectMatch(section, /^```yaml\n([\s\S]*?)^```/m, 'the YAML example')
+  const written = [...example.matchAll(/^ {4}(\w+): /gm)].map(found => found[1])
+  const problems = []
+  for (const [where, names] of [['options table', table], ['example', written]]) {
+    for (const key of keys.filter(key => !names.includes(key))) problems.push(`the ${where} does not name ${key}`)
+    for (const name of names.filter(name => !keys.includes(name))) problems.push(`the ${where} names ${name}, which BridgeConfig does not have`)
+  }
+  return problems
+}
+
+test('the options table and the example name every option BridgeConfig has, and no other', () => {
+  assert.deepEqual(optionProblems(CONFIGURATION, CONFIG_SOURCE), [])
+})
+
+test('an option added to BridgeConfig or named only in the document is reported', () => {
+  assert.deepEqual(optionProblems(CONFIGURATION, CONFIG_SOURCE.replace('  cwd?: string\n', '  cwd?: string\n  retries?: number\n')),
+    ['the options table does not name retries', 'the example does not name retries'])
+  assert.deepEqual(optionProblems(mutatedConfiguration(['| `allowExtraUsage` | boolean', '| `allowExtraBill` | boolean']), CONFIG_SOURCE),
+    ['the options table does not name allowExtraUsage', 'the options table names allowExtraBill, which BridgeConfig does not have'])
+  assert.deepEqual(optionProblems(mutatedConfiguration(['    cwd: /home/you/project', '    workdir: /home/you/project']), CONFIG_SOURCE),
+    ['the example does not name cwd', 'the example names workdir, which BridgeConfig does not have'])
+})
+
+test('a document or source without the options throws instead of holding nothing', () => {
+  assert.throws(() => optionProblems(CONFIGURATION, 'export interface BridgeConfig {}\n'), /no longer has any option/)
+  assert.throws(() => optionProblems(mutatedConfiguration(['## Options', '## Settings']), CONFIG_SOURCE), /no longer has the Options section/)
+})
+
+/** Every npm script in package.json is named in the first column of the scripts table, and the table names no other. */
+const scriptProblems = (document, scripts) => {
+  const section = expectMatch(document, /^## Scripts\n([\s\S]*?)^## /m, 'the Scripts section')
+  const named = [...section.matchAll(/^\| `npm (?:run )?([\w:-]+)[^`]*` \|/gm)].map(found => found[1])
+  const problems = Object.keys(scripts).filter(name => !named.includes(name)).map(name => `the table does not name the ${name} script`)
+  for (const name of named.filter(name => !(name in scripts))) problems.push(`the table names the ${name} script, which package.json does not have`)
+  return problems
+}
+
+test('the scripts table names every npm script in package.json, and no other', () => {
+  assert.deepEqual(scriptProblems(DEVELOPMENT, SCRIPTS), [])
+})
+
+test('a script added to package.json or named only in the table is reported', () => {
+  assert.deepEqual(scriptProblems(DEVELOPMENT, { ...SCRIPTS, bench: 'node bench.mjs' }), ['the table does not name the bench script'])
+  assert.deepEqual(scriptProblems(mutatedDevelopment(['| `npm run lint` |', '| `npm run linting` |']), SCRIPTS),
+    ['the table does not name the lint script', 'the table names the linting script, which package.json does not have'])
+})
+
+test('a document without the scripts table throws instead of holding nothing', () => {
+  assert.throws(() => scriptProblems(mutatedDevelopment(['## Scripts', '## Commands']), SCRIPTS), /no longer has the Scripts section/)
+})
+
+/** The codes the source raises: its quoted code literals, minus the variable names AUTH_REDIRECTS lists, plus the codes it takes from dsh-llm. */
+const raisedCodes = () => {
+  const redirects = authRedirectsOf(ADAPTER)
+  const literals = readdirSync(join(ROOT, 'src')).filter(file => file.endsWith('.ts'))
+    .flatMap(file => [...read('src', file).matchAll(/'([A-Z][A-Z_]+)'/g)].map(found => found[1]))
+    .filter(name => !redirects.includes(name))
+  return [...new Set([...literals, QUOTA_EXCEEDED_CODE, CONTEXT_WINDOW_EXCEEDED_CODE, IMAGE_OFFLOAD_REQUIRED_CODE])].sort()
+}
+
+const codeProblems = (document, codes) => codes.filter(code => !document.includes(`\`${code}\``)).map(code => `the document does not name ${code}`)
+
+test('troubleshooting names every error code the source raises', () => {
+  const codes = raisedCodes()
+  for (const code of ['AUTH', 'UNKNOWN', 'QUOTA', 'CONTEXT_WINDOW_EXCEEDED', 'STREAM_CLOSED', 'UNSUPPORTED_REASONING_EFFORT', 'UNSUPPORTED_CONTENT', 'IMAGE_OFFLOAD_REQUIRED', 'INVALID_TOOL_USE', 'INVALID_TOOL_SCHEMA']) {
+    assert.ok(codes.includes(code), `${code} is no longer raised, so this test does not hold it`)
+  }
+  assert.deepEqual(codeProblems(TROUBLESHOOTING, codes), [])
+})
+
+test('an error code the document does not name is reported', () => {
+  assert.deepEqual(codeProblems(TROUBLESHOOTING.replaceAll('`STREAM_CLOSED`', 'STREAM_CLOSED'), raisedCodes()), ['the document does not name STREAM_CLOSED'])
+  assert.deepEqual(codeProblems(TROUBLESHOOTING, [...raisedCodes(), 'SOMETHING_NEW']), ['the document does not name SOMETHING_NEW'])
+})
+
+/** Every reason a call can go fresh, from the FreshReason type: a plain reason is named in backticks, a templated one by its prefix. */
+const reasonProblems = (document, source) => {
+  const block = expectMatch(source, /export type FreshReason =([\s\S]*?)\n\n/, 'the FreshReason type')
+  const plain = [...block.matchAll(/'([a-z][a-z-]*)'/g)].map(found => found[1])
+  const prefixes = [...block.matchAll(/`([a-z][a-z-]*):\$\{\w+\}`/g)].map(found => found[1])
+  if (plain.length === 0 || prefixes.length === 0) throw new Error('the FreshReason type has no plain reason or no templated one')
+  return [
+    ...plain.filter(reason => !document.includes(`\`${reason}\``)).map(reason => `the document does not name the ${reason} reason`),
+    ...prefixes.filter(prefix => !document.includes(`\`${prefix}:<`)).map(prefix => `the document does not name the ${prefix} reason`),
+  ]
+}
+
+test('the table of reasons names every reason a call can go fresh', () => {
+  assert.deepEqual(reasonProblems(HOW_IT_WORKS, CONTINUITY), [])
+})
+
+test('a reason added to FreshReason or dropped from the document is reported', () => {
+  assert.deepEqual(reasonProblems(HOW_IT_WORKS, CONTINUITY.replace("| 'miss-fallback'", "| 'miss-fallback' | 'brand-new'")), ['the document does not name the brand-new reason'])
+  assert.deepEqual(reasonProblems(HOW_IT_WORKS, CONTINUITY.replace('| `chain-mismatch:${number}`', '| `chain-mismatch:${number}` | `epoch-mismatch:${number}`')), ['the document does not name the epoch-mismatch reason'])
+  assert.deepEqual(reasonProblems(mutatedHowItWorks(['| `tail-empty` |', '| `tail-none` |']), CONTINUITY), ['the document does not name the tail-empty reason'])
+  assert.deepEqual(reasonProblems(mutatedHowItWorks(['| `chain-mismatch:<n>` |', '| `chain-mismatch` |']), CONTINUITY), ['the document does not name the chain-mismatch reason'])
+})
+
+test('a source without the FreshReason type throws instead of holding nothing', () => {
+  assert.throws(() => reasonProblems(HOW_IT_WORKS, CONTINUITY.replace('export type FreshReason =', 'export type Reason =')), /no longer has the FreshReason type/)
+})
+
+const WORD_SECONDS = { three: 3, four: 4, five: 5, ten: 10 }
+
+/** The wait the document gives for an interrupt is the one session.ts uses. */
+const interruptProblems = (document, source) => {
+  const milliseconds = Number(expectMatch(source, /INTERRUPT_TIMEOUT_MS = ([\d_]+)/, 'INTERRUPT_TIMEOUT_MS').replaceAll('_', ''))
+  const stated = expectMatch(document, /waits up to (\w+) seconds/, 'the interrupt wait')
+  return WORD_SECONDS[stated] * 1000 === milliseconds ? [] : [`the document waits ${stated} seconds; session.ts waits ${milliseconds / 1000}`]
+}
+
+test('the interrupt wait the document states is the one session.ts applies', () => {
+  assert.deepEqual(interruptProblems(HOW_IT_WORKS, SESSION), [])
+})
+
+test('an interrupt wait that differs from session.ts is reported', () => {
+  assert.deepEqual(interruptProblems(mutatedHowItWorks(['waits up to five seconds', 'waits up to ten seconds']), SESSION), ['the document waits ten seconds; session.ts waits 5'])
+  assert.deepEqual(interruptProblems(HOW_IT_WORKS, SESSION.replace('INTERRUPT_TIMEOUT_MS = 5_000', 'INTERRUPT_TIMEOUT_MS = 3_000')), ['the document waits five seconds; session.ts waits 3'])
+  assert.throws(() => interruptProblems(mutatedHowItWorks(['waits up to five seconds', 'waits briefly']), SESSION), /no longer has the interrupt wait/)
+})
+
+const LOG_LINE = /^claude-bridge session: mode=(\w+) reason=(\S+?)(?: from=(\d+))? session=(\w{8})$/
+
+const logLinesIn = document => document.split('\n').map(line => line.trim()).filter(line => line.startsWith('claude-bridge session: '))
+
+/** A log line the document shows is rebuilt through describePlan and must come out the same. */
+const logLineProblems = document => {
+  const lines = logLinesIn(document)
+  if (lines.length === 0) throw new Error('the document no longer shows a session log line')
+  return lines.flatMap(line => {
+    const found = LOG_LINE.exec(line)
+    if (found === null) return [`cannot read the log line "${line}"`]
+    const [, mode, reason, from, key] = found
+    const plan = mode === 'fresh' ? fresh(reason) : { mode, reason, record: { seen: { length: Number(from) } } }
+    const printed = describePlan(plan, `0000${key}`)
+    return printed === line ? [] : [`the document shows "${line}"; describePlan prints "${printed}"`]
+  })
+}
+
+test('every session log line the README and the docs show is one describePlan prints', () => {
+  for (const document of [README, HOW_IT_WORKS, TROUBLESHOOTING]) assert.deepEqual(logLineProblems(document), [])
+})
+
+test('a log line that describePlan would not print is reported', () => {
+  assert.deepEqual(logLineProblems(mutatedHowItWorks(['mode=resume reason=prefix from=14 session=a1b2c3d4', 'mode=resume reason=prefix session=a1b2c3d4'])),
+    ['the document shows "claude-bridge session: mode=resume reason=prefix session=a1b2c3d4"; describePlan prints "claude-bridge session: mode=resume reason=prefix from=NaN session=a1b2c3d4"'])
+  assert.deepEqual(logLineProblems(mutatedTroubleshooting(['mode=fresh reason=fingerprint:tools session=a1b2c3d4', 'mode=fresh reason=fingerprint:tools from=3 session=a1b2c3d4'])),
+    ['the document shows "claude-bridge session: mode=fresh reason=fingerprint:tools from=3 session=a1b2c3d4"; describePlan prints "claude-bridge session: mode=fresh reason=fingerprint:tools session=a1b2c3d4"'])
+  assert.deepEqual(logLineProblems(mutatedReadme(['session=a1b2c3d4\n```', 'sess=a1b2c3d4\n```'])),
+    ['cannot read the log line "claude-bridge session: mode=resume reason=prefix from=14 sess=a1b2c3d4"'])
+  assert.throws(() => logLineProblems('no log line here\n'), /no longer shows a session log line/)
+})
+
+const slugOf = heading => heading.toLowerCase().replaceAll('`', '').replace(/[^\w\s-]/g, '').trim().replaceAll(' ', '-')
+
+/** The headings of a Markdown text, outside fenced code, as the anchors GitHub gives them. */
+const anchorsIn = text => {
+  let fenced = false
+  const anchors = []
+  for (const line of text.split('\n')) {
+    if (/^\s*```/.test(line)) fenced = !fenced
+    else if (!fenced) {
+      const heading = /^#{1,6}\s+(.*)$/.exec(line)
+      if (heading !== null) anchors.push(slugOf(heading[1]))
+    }
+  }
+  return anchors
+}
+
+const markdownFiles = () => [
+  'README.md', 'CHANGELOG.md',
+  ...['docs', 'specs'].flatMap(directory => readdirSync(join(ROOT, directory), { recursive: true })
+    .filter(path => path.endsWith('.md')).map(path => join(directory, path))),
+]
+
+/** Every relative link of a Markdown file points at something that exists, and an anchor at a heading in that file. */
+const linkProblems = (file, text) => {
+  const problems = []
+  for (const [, target] of text.matchAll(/\]\(([^)\s]+)\)/g)) {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(target)) continue
+    const [path, anchor] = target.split('#')
+    const resolved = path === '' ? join(ROOT, file) : resolve(dirname(join(ROOT, file)), path)
+    if (!existsSync(resolved)) {
+      problems.push(`${file} links to ${target}, which does not exist`)
+      continue
+    }
+    if (anchor === undefined || !resolved.endsWith('.md')) continue
+    const own = path === '' ? text : readFileSync(resolved, 'utf8')
+    if (!anchorsIn(own).includes(anchor)) problems.push(`${file} links to ${target}, but ${relative(ROOT, resolved)} has no such heading`)
+  }
+  return problems
+}
+
+test('every relative link in the Markdown files points at a file and a heading that exist', () => {
+  const files = markdownFiles()
+  assert.ok(files.length >= 14, `only ${files.length} Markdown files found`)
+  for (const file of files) assert.deepEqual(linkProblems(file, read(file)), [])
+})
+
+test('a link to a missing file or a missing heading is reported', () => {
+  assert.deepEqual(linkProblems('README.md', mutatedReadme(['(docs/configuration.md#models)', '(docs/configuration.md#modelz)'])),
+    ['README.md links to docs/configuration.md#modelz, but docs/configuration.md has no such heading'])
+  assert.deepEqual(linkProblems('README.md', mutatedReadme(['(docs/troubleshooting.md)', '(docs/troubleshoot.md)'])),
+    ['README.md links to docs/troubleshoot.md, which does not exist'])
+  assert.deepEqual(linkProblems('docs/how-it-works.md', mutatedHowItWorks(['(decisions/)', '(decision/)'])),
+    ['docs/how-it-works.md links to decision/, which does not exist'])
 })
