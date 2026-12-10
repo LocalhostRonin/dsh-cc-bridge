@@ -1,0 +1,27 @@
+#!/usr/bin/env node
+/**
+ * Runs the live-compat main in its own process against a fake dsh, so a test can interrupt it, and see what a run leaves
+ * behind. The install of dsh is the one thing replaced: HARNESS_INSTALL_FAILS=1 makes it fail, as a registry that is down does.
+ */
+
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { main } from '../../scripts/live-compat/main.ts'
+
+const FAKE_DSH = join(import.meta.dirname, 'fake-dsh.mjs')
+
+const installer = {
+  installDsh: async sandbox => {
+    if (process.env.HARNESS_INSTALL_FAILS === '1') throw new Error('npm install of @deepseek-ai/dsh failed: the registry is down')
+    mkdirSync(join(sandbox.dshRoot, 'node_modules', '.bin'), { recursive: true })
+    writeFileSync(sandbox.dshBin, `#!/bin/sh\nexec "${process.execPath}" "${FAKE_DSH}" "$@"\n`)
+    chmodSync(sandbox.dshBin, 0o755)
+    for (const name of ['dsh-llm', 'cordis']) {
+      const dir = join(sandbox.dshRoot, 'node_modules', '@deepseek-ai', name)
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ version: '0.0.0-fake' }))
+    }
+  },
+}
+
+process.exit(await main(process.argv.slice(2), installer))

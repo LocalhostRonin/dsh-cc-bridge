@@ -48,6 +48,8 @@ export interface Trace {
   readonly loaded: { readonly provider: string; readonly model: string; readonly offered: readonly string[] } | undefined
   readonly steps: readonly StepTrace[]
   readonly stoppedBecause: string | undefined
+  /** Set when the run had to cut a step off at the request cap. */
+  readonly budgetExceeded: string | undefined
   readonly parseErrors: readonly ParseError[]
   /** Warnings and errors the bridge itself logged. */
   readonly bridgeLogs: readonly string[]
@@ -258,6 +260,7 @@ export const WITHIN_MODEL_AND_BUDGET = (trace: Trace): Finding[] => {
   const found: Finding[] = []
   const attempts = trace.steps.reduce((sum, step) => sum + step.attempts, 0)
   if (attempts > REQUEST_CAP) found.push(finding('ambient', 'WITHIN_BUDGET (live)', undefined, `at most ${REQUEST_CAP} requests`, String(attempts)))
+  if (trace.budgetExceeded !== undefined) found.push(finding('ambient', 'WITHIN_BUDGET (live)', undefined, `no step past the cap of ${REQUEST_CAP} requests`, trace.budgetExceeded))
   for (const session of trace.sessions ?? []) {
     const wrong = [...session.models].filter(model => model !== MODEL && model !== '<synthetic>')
     if (wrong.length > 0) found.push(finding('ambient', 'MODEL_IS_HAIKU (live)', undefined, `only ${MODEL} in ${short(session.id)}`, wrong.join(', ')))

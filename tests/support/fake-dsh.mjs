@@ -3,15 +3,21 @@
  * A fake `dsh --profile acp`, for tests of the live-compat driver: it speaks ACP on stdio, writes the observer's events to
  * fd 3, and makes the decisions the continuity rule makes. FAKE_DSH_FLAW breaks it on purpose, one way per value:
  * `resume-after-cancel` (the call after a cancel resumes), `no-cancel` (the cancel is ignored and the reply ends), `garbage`
- * (a line on fd 3 that is not an event).
+ * (a line on fd 3 that is not an event), `bash-tool` (the tool round asks to run `bash`, not `read`), `loop-tools` (a tool step
+ * goes on making tool rounds until it is cancelled). FAKE_DSH_WRITES_INTO_HOME=1 makes it keep writing files into DSH_HOME, as
+ * a real dsh does while it runs.
  */
 
-import { writeSync } from 'node:fs'
+import { mkdirSync, writeFileSync, writeSync } from 'node:fs'
+import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 
 const flaw = process.env.FAKE_DSH_FLAW
 const DELTA_MS = 5
 const DELTAS = 400
+const WRITE_DIRS = 20
+const LOOP_ROUNDS = 40
+const tool = flaw === 'bash-tool' ? 'bash' : 'read'
 
 const observe = event => writeSync(3, `${JSON.stringify(event)}\n`)
 const send = message => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
@@ -45,6 +51,18 @@ const attempt = async body => {
 
 const say = text => update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
 
+const writeHome = home => {
+  let written = 0
+  const next = () => {
+    const dir = join(home, `cache-${written % WRITE_DIRS}`)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, `state-${written += 1}`), 'x')
+    setImmediate(next)
+  }
+  next()
+}
+if (process.env.FAKE_DSH_WRITES_INTO_HOME === '1' && process.env.DSH_HOME !== undefined) writeHome(process.env.DSH_HOME)
+
 const askPermission = callId => new Promise(resolve => {
   const id = 9000 + (calls += 1)
   answers.set(id, resolve)
@@ -55,10 +73,22 @@ const prompt = async text => {
   cancelled = false
   if (flaw === 'garbage') writeSync(3, 'this is not an observer event\n')
   const files = [...text.matchAll(/\/\S+\.txt/g)].map(found => found[0])
+  if (files.length > 0 && flaw === 'loop-tools') {
+    for (let round = 0; round < LOOP_ROUNDS && !cancelled; round++) {
+      const id = `call-${calls += 1}`
+      await attempt(async () => {
+        update(sessionId, { sessionUpdate: 'tool_call', toolCallId: id, title: tool, kind: 'other', status: 'in_progress' })
+        return 'tool-calls'
+      })
+      const outcome = await askPermission(id)
+      update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: id, status: outcome === 'allow-once' ? 'completed' : 'failed' })
+    }
+    return cancelled ? 'cancelled' : 'end_turn'
+  }
   if (files.length > 0) {
     const ids = files.map(() => `call-${calls += 1}`)
     await attempt(async () => {
-      for (const id of ids) update(sessionId, { sessionUpdate: 'tool_call', toolCallId: id, title: 'read', kind: 'other', status: 'in_progress' })
+      for (const id of ids) update(sessionId, { sessionUpdate: 'tool_call', toolCallId: id, title: tool, kind: 'other', status: 'in_progress' })
       return 'tool-calls'
     })
     for (const id of ids) {

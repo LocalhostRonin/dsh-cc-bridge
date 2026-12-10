@@ -20,10 +20,10 @@ import type { VersionRun } from './record.ts'
 import { play, readEvidence, sliceOf } from './run.ts'
 import { MODEL, PROVIDER, REQUEST_CAP, buildScenario, plannedRequests } from './scenario.ts'
 import {
-  RESERVED_PORT, acquireLock, addBridge, assertIsolated, createRunDir, createSandbox, descendantsOf, factsOf, installDsh,
+  RESERVED_PORT, acquireLock, addBridge, assertIsolated, createRunDir, createSandbox, createTeardown, descendantsOf, factsOf, installDsh,
   listeningPorts, packBridge, processTable, projectsDir, removeOwnTranscripts, sweepStale, workPathOf,
 } from './sandbox.ts'
-import type { RunDir } from './sandbox.ts'
+import type { RunDir, Sandbox, Teardown } from './sandbox.ts'
 import { startDsh } from './acp.ts'
 
 const REPO = resolve(import.meta.dirname, '..', '..')
@@ -66,26 +66,22 @@ export const parseArgs = (args: readonly string[], env: NodeJS.ProcessEnv, now: 
   return bad === undefined ? { versions: chosen, resultsDir, ...flags } : `${bad} is not a dsh version\n${USAGE}`
 }
 
-const cleanups = new Set<() => void | Promise<void>>()
-
-const runCleanups = async (): Promise<void> => {
-  for (const cleanup of [...cleanups]) {
-    cleanups.delete(cleanup)
-    try {
-      await cleanup()
-    } catch (error) {
-      console.error(`cleanup failed: ${(error as Error).message}`)
-    }
-  }
-}
-
 const SIGNAL_EXIT = { SIGINT: 130, SIGTERM: 143 } as const
+
+/** What main reaches outside the process through, so a test can stand in for the npm install of dsh. */
+export interface Installer {
+  installDsh(sandbox: Sandbox, version: string, signal: AbortSignal): Promise<void>
+}
 
 interface Context {
   readonly options: Options
   readonly runDir: RunDir
   readonly tarball: string | undefined
   readonly seed: string
+  readonly teardown: Teardown
+  /** Aborts when the run is interrupted, ending any install still in flight. */
+  readonly interrupt: AbortSignal
+  readonly installer: Installer
 }
 
 interface Executed {
@@ -96,7 +92,7 @@ interface Executed {
 }
 
 const executeVersion = async (context: Context, index: number, version: string): Promise<Executed> => {
-  const { options, runDir } = context
+  const { options, runDir, teardown } = context
   const live = !options.driverCheck
   const name = `v${index + 1}`
   const scenario = buildScenario(context.seed, workPathOf(runDir.path, name))
@@ -105,19 +101,19 @@ const executeVersion = async (context: Context, index: number, version: string):
     if (!options.keepTranscripts) removeOwnTranscripts(projectsDir(), sandbox.work)
     rmSync(sandbox.root, { recursive: true, force: true })
   }
-  cleanups.add(sandboxCleanup)
+  const withdrawSandbox = teardown.add(sandboxCleanup)
   assertIsolated(sandbox)
   console.log(`dsh ${version}: installing into the sandbox`)
-  await installDsh(sandbox, version)
-  if (live) await addBridge(sandbox, context.tarball as string)
+  await context.installer.installDsh(sandbox, version, context.interrupt)
+  if (live) await addBridge(sandbox, context.tarball as string, context.interrupt)
   const facts = factsOf(REPO, sandbox, version, live)
 
-  const dsh = startDsh(sandbox, group => runDir.addGroup(group), live)
-  const stopped = { exitCode: null as number | null, stderr: '' }
-  cleanups.add(async () => { await dsh.stop() })
+  const dsh = startDsh(sandbox, claim => { runDir.addGroup(claim) }, live)
+  const stopped = { exitCode: null as number | null, stderr: '', groupRefused: undefined as string | undefined }
+  const withdrawDsh = teardown.add(async () => { await dsh.stop() })
   const notes: string[] = []
   let loaded: Trace['loaded']
-  let played: Awaited<ReturnType<typeof play>> = { steps: [], stoppedBecause: undefined }
+  let played: Awaited<ReturnType<typeof play>> = { steps: [], stoppedBecause: undefined, budgetExceeded: undefined }
   console.log(`dsh ${version}: running ${plannedRequests(scenario)} planned requests`)
   try {
     await dsh.start()
@@ -128,13 +124,14 @@ const executeVersion = async (context: Context, index: number, version: string):
     notes.push(ports === undefined ? 'listeners: lsof is not available, so listening ports were not checked' : `listening ports in dsh's process tree: ${ports.length === 0 ? 'none' : ports.join(', ')}`)
     played = await play(dsh, scenario, REQUEST_CAP)
   } catch (error) {
-    played = { steps: played.steps, stoppedBecause: (error as Error).message }
+    played = { steps: played.steps, stoppedBecause: (error as Error).message, budgetExceeded: undefined }
   } finally {
     Object.assign(stopped, await dsh.stop())
+    withdrawDsh()
   }
   const evidence = live ? readEvidence(projectsDir(), sandbox.work) : undefined
   sandboxCleanup()
-  cleanups.delete(sandboxCleanup)
+  withdrawSandbox()
 
   const all = sliceOf(dsh.seen)
   const parseErrors: ParseError[] = [...all.parseErrors, ...(evidence?.errors ?? [])]
@@ -142,7 +139,7 @@ const executeVersion = async (context: Context, index: number, version: string):
     parseErrors.push({ source: 'transcript', why: 'no CLI transcript directory of this run was found, so the CLI session evidence is missing' })
   }
   const trace: Trace = {
-    live, loaded, steps: played.steps, stoppedBecause: played.stoppedBecause, parseErrors, bridgeLogs: all.bridgeLogs,
+    live, loaded, steps: played.steps, stoppedBecause: played.stoppedBecause, budgetExceeded: played.budgetExceeded, parseErrors, bridgeLogs: all.bridgeLogs,
     sessions: evidence?.found === true ? evidence.sessions : undefined,
   }
   const findings = evaluate(scenario, trace)
@@ -150,6 +147,7 @@ const executeVersion = async (context: Context, index: number, version: string):
   const cancelled = trace.steps.find(step => step.holdersAtCancel !== undefined)
   if (cancelled !== undefined) notes.push(`CLI processes under dsh at the moment of the cancel: ${cancelled.holdersAtCancel}; commands in its process tree: ${cancelled.processesAtCancel?.join(', ') ?? 'not read'}`)
   if (stopped.exitCode !== 0) notes.push(`dsh exited with ${stopped.exitCode ?? 'a signal'}`)
+  if (stopped.groupRefused !== undefined) notes.push(`dsh's process group was left alone: ${stopped.groupRefused}`)
   if (stopped.stderr.trim() !== '') notes.push(`dsh stderr, last part: ${stopped.stderr.trim().slice(-NOTE_LIMIT)}`)
   notes.push(...all.otherLogs.map(line => `dsh log: ${line.replaceAll(/\s+/g, ' ').slice(0, NOTE_LIMIT)}`))
   const requests = new Set(evidence?.sessions.flatMap(session => [...session.requests.keys()]))
@@ -187,7 +185,7 @@ export const exitCodeOf = (runs: readonly VersionRun[], broke: boolean): number 
   return statuses.includes('inconclusive') ? 3 : 0
 }
 
-export const main = async (args: readonly string[]): Promise<number> => {
+export const main = async (args: readonly string[], installer: Installer = { installDsh }): Promise<number> => {
   const parsed = parseArgs(args, process.env, new Date())
   if (typeof parsed === 'string') {
     console.error(parsed)
@@ -198,31 +196,43 @@ export const main = async (args: readonly string[]): Promise<number> => {
   console.log(`live-compat: model ${MODEL}; ${planned} requests planned per dsh version, cap ${REQUEST_CAP}; ${options.versions.length} versions, ${planned * options.versions.length} requests in all${options.driverCheck ? ' (driver check: a stub provider, 0 Claude requests)' : ''}`)
   console.log(`live-compat: results in ${options.resultsDir}`)
   const release = acquireLock()
-  cleanups.add(release)
+  const teardown = createTeardown(message => { console.error(`cleanup failed: ${message}`) })
+  teardown.add(release)
+  const interrupt = new AbortController()
+  let interruptedBy: keyof typeof SIGNAL_EXIT | undefined
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-    process.once(signal, () => { void runCleanups().then(() => process.exit(SIGNAL_EXIT[signal])) })
+    process.once(signal, () => {
+      interruptedBy ??= signal
+      interrupt.abort()
+      void teardown.run().then(() => process.exit(SIGNAL_EXIT[signal]))
+    })
   }
   const runs: VersionRun[] = []
   let broke = false
   try {
-    for (const removed of await sweepStale()) console.log(`swept a stale run directory: ${removed}`)
+    const swept = await sweepStale()
+    for (const removed of swept.removed) console.log(`swept a stale run directory: ${removed}`)
+    for (const refused of swept.refused) console.error(`sweep: ${refused}`)
     const runDir = createRunDir()
-    cleanups.add(() => { rmSync(runDir.path, { recursive: true, force: true }) })
-    const tarball = options.driverCheck ? undefined : await packBridge(REPO, join(runDir.path, 'pack'))
-    const context: Context = { options, runDir, tarball, seed: randomBytes(SEED_BYTES).toString('hex') }
+    teardown.add(() => { runDir.remove() })
+    const tarball = options.driverCheck ? undefined : await packBridge(REPO, join(runDir.path, 'pack'), interrupt.signal)
+    const context: Context = { options, runDir, tarball, seed: randomBytes(SEED_BYTES).toString('hex'), teardown, interrupt: interrupt.signal, installer }
     for (const [index, version] of options.versions.entries()) {
       const started = Date.now()
       try {
         const executed = await executeVersion(context, index, version)
+        if (interrupt.signal.aborted) break
         const { run } = executed
         runs.push(run)
         writeResults(options.resultsDir, executed)
         console.log(`dsh ${version}: ${statusOf(run.checks).toUpperCase()} (${run.attempts} requests, ${Math.round((Date.now() - started) / MS_PER_SECOND)} s) ${run.checks.map(check => `${check.id}=${check.verdict}`).join(' ')}`)
       } catch (error) {
+        if (interrupt.signal.aborted) break
         broke = true
         console.error(`dsh ${version}: the run broke: ${(error as Error).message}`)
       }
     }
+    if (interrupt.signal.aborted) return SIGNAL_EXIT[interruptedBy ?? 'SIGINT']
     mkdirSync(options.resultsDir, { recursive: true })
     writeFileSync(join(options.resultsDir, 'summary.md'), renderSummary(runs))
     if (options.writeRecord) {
@@ -234,7 +244,7 @@ export const main = async (args: readonly string[]): Promise<number> => {
       }
     }
   } finally {
-    await runCleanups()
+    await teardown.run()
   }
   return exitCodeOf(runs, broke)
 }

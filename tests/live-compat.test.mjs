@@ -8,8 +8,8 @@
 
 import { test as nodeTest } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import semver from 'semver'
@@ -31,7 +31,8 @@ import {
   CHECK_IDS, MODEL, MODEL_NAME, PROVIDER, REQUEST_CAP, buildScenario, plannedRequests, requestsOf,
 } from '../scripts/live-compat/scenario.ts'
 import {
-  RUN_PREFIX, acquireLock, assertIsolated, descendantsOf, encodeCwd, factsOf, killGroup, ownTranscriptDir, parsePs, removeOwnTranscripts, sweepStale,
+  RUN_PREFIX, acquireLock, assertIsolated, createRunDir, createTeardown, descendantsOf, encodeCwd, factsOf, killGroup, liveProcesses,
+  ownTranscriptDir, ownershipOf, parseMembers, parsePs, removeOwnTranscripts, signalGroup, sweepStale,
 } from '../scripts/live-compat/sandbox.ts'
 import { dynamicImportsOf, staticImportsOf } from './support/import-scan.mjs'
 
@@ -48,6 +49,17 @@ const SCENARIO = buildScenario(SEED, '/work')
 const WORD = `PLUM-${SEED}`
 const TOKEN_A = `TOKEN-A-${SEED}`
 const TOKEN_B = `TOKEN-B-${SEED}`
+
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+/** Polls `test` until it holds or the deadline passes, and says what it was waiting for. */
+const until = async (test, what, limitMs = 10_000) => {
+  const deadline = Date.now() + limitMs
+  while (!test()) {
+    assert.ok(Date.now() < deadline, `deadline passed waiting for ${what}`)
+    await pause(20)
+  }
+}
 
 test('the scenario is data: seven steps, nine requests, under the cap, on a 5.5 model that MODELS names', () => {
   assert.equal(SCENARIO.steps.length, 7)
@@ -260,6 +272,7 @@ const golden = () => ({
   loaded: { provider: PROVIDER, model: MODEL, offered: [`${PROVIDER}/${MODEL}`] },
   steps: goldenSteps(),
   stoppedBecause: undefined,
+  budgetExceeded: undefined,
   parseErrors: [],
   bridgeLogs: [],
   sessions: [
@@ -305,7 +318,14 @@ const MUTANTS = [
     trace.sessions = [cliSession('11111111-aaaa', { nonces: [1, 2, 3, 4, 5, 6, 7], requests: ['r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'r9'], toolUses: ['u1', 'u2', 'u3'] })]
   }],
   ['a request ran on another model', 'MODEL_IS_HAIKU (live)', trace => { trace.sessions[0].models.add('claude-sonnet-4-6') }],
-  ['the bridge was not the provider', 'LOADED (live)', trace => { trace.loaded = { provider: 'deepseek-official', model: MODEL, offered: [] } }],
+  ['the current model is on another provider', 'LOADED (live)', trace => { trace.loaded = { provider: 'deepseek-official', model: MODEL, offered: [`${PROVIDER}/${MODEL}`] } }],
+  ['the current model is another one of the bridge', 'LOADED (live)', trace => { trace.loaded = { provider: PROVIDER, model: 'claude-sonnet-5-5', offered: [`${PROVIDER}/${MODEL}`] } }],
+  ['the bridge model is current but not offered', 'LOADED (live)', trace => { trace.loaded = { provider: PROVIDER, model: MODEL, offered: [] } }],
+  ['a prompt reached the CLI twice inside one user block', 'SEEN_MATCHES', trace => {
+    trace.sessions[0].prompts[2] = `<user>\n[ref ${nonceOf(3)}] a prompt [ref ${nonceOf(3)}]\n</user>`
+  }],
+  ['the CLI made a tool call that dsh never saw', 'NO_LOST_RESULT', trace => { trace.sessions[0].toolUses.push('u4'); trace.sessions[0].toolResults.push('u4') }],
+  ['a step was cut off at the request cap', 'WITHIN_BUDGET (live)', trace => { trace.budgetExceeded = 'budget exceeded: step 4 went past the cap of 10 requests' }],
   ['a turn ended in max_tokens', 'STEP_ENDS (live)', trace => { trace.steps[1].stopReason = 'max_tokens' }],
   ['a reply lost what the tool returned', 'REPLY_CARRIES_DATA (live)', trace => { trace.steps[3].reply = 'I could not read it' }],
   ['the cancel was answered with another stop reason', 'ABORT_REACHES_CLI (live)', trace => { trace.steps[5].stopReason = 'refusal' }],
@@ -325,7 +345,9 @@ for (const [what, invariant, edit] of MUTANTS) {
 
 test('each fail mutant that breaks one rule is reported by that invariant alone', () => {
   const alone = ['a deliver became a resume', 'the call after the cancel resumed', 'a prompt reached the CLI session twice', 'a CLI process was left running after a turn',
-    'a tool result never reached dsh', 'the CLI session has a tool_use without a tool_result', 'a request ran on another model', 'a turn ended in max_tokens']
+    'a tool result never reached dsh', 'the CLI session has a tool_use without a tool_result', 'a request ran on another model', 'a turn ended in max_tokens',
+    'a prompt reached the CLI twice inside one user block', 'the CLI made a tool call that dsh never saw', 'the current model is on another provider',
+    'the current model is another one of the bridge', 'the bridge model is current but not offered', 'a step was cut off at the request cap']
   for (const [what, invariant, edit] of MUTANTS.filter(([what]) => alone.includes(what))) {
     assert.deepEqual(invariantsOf(mutant(edit)), [invariant], what)
   }
@@ -407,7 +429,7 @@ test('a stretch of the event log becomes a slice: decisions, attempts, deltas, t
 })
 
 const withTemp = async body => {
-  const dir = mkdtempSync(join(tmpdir(), 'live-compat-test-'))
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'live-compat-test-')))
   try {
     return await body(dir)
   } finally {
@@ -436,7 +458,7 @@ const playFake = async (flaw, cap = REQUEST_CAP) => {
     const model = await dsh.newSession(dir)
     const played = await play(dsh, SCENARIO, cap)
     const all = sliceOf(dsh.seen)
-    const trace = { live: false, loaded: model, steps: played.steps, stoppedBecause: played.stoppedBecause, parseErrors: all.parseErrors, bridgeLogs: all.bridgeLogs, sessions: undefined }
+    const trace = { live: false, loaded: model, steps: played.steps, stoppedBecause: played.stoppedBecause, budgetExceeded: played.budgetExceeded, parseErrors: all.parseErrors, bridgeLogs: all.bridgeLogs, sessions: undefined }
     return { trace, findings: evaluate(SCENARIO, trace), stopped: await dsh.stop(), seen: dsh.seen }
   } finally {
     await dsh.stop()
@@ -478,6 +500,61 @@ test('the player stops before a step that would take the run past the cap', asyn
   const { trace } = await playFake(undefined, 5)
   assert.equal(trace.steps.length, 4)
   assert.match(trace.stoppedBecause, /^budget: step 5 needs 2 more requests and 5 of 5 are used$/)
+})
+
+test('a tool step that keeps making tool rounds is cancelled at the request that would pass the cap, and the run fails', async () => {
+  const { trace, findings, stopped } = await playFake('loop-tools')
+  const made = trace.steps.reduce((sum, step) => sum + step.attempts, 0)
+  assert.equal(trace.steps.length, 4)
+  assert.equal(made, REQUEST_CAP)
+  assert.equal(trace.steps[3].stopReason, 'cancelled')
+  assert.equal(trace.budgetExceeded, `budget exceeded: step 4 went past the cap of ${REQUEST_CAP} requests (${made} made, the prompt was cancelled)`)
+  assert.ok(findings.some(item => item.invariant === 'WITHIN_BUDGET (live)' && item.verdict === 'fail'))
+  assert.equal(verdictsOf(SCENARIO, trace, findings).find(result => result.id === 'ambient').verdict, 'fail')
+  assert.equal(stopped.exitCode, 0)
+})
+
+/** A driver that sees every attempt of a step only after its answer, and so never cancels it. */
+const lateDsh = attempts => {
+  const seen = []
+  const event = body => seen.push({ src: 'obs', event: body })
+  return {
+    pid: 0,
+    seen,
+    async prompt() {
+      for (let attempt = 1; attempt <= attempts; attempt++) {
+        event({ t: 'log', level: 'info', logger: 'claude-bridge', text: 'claude-bridge session: mode=fresh reason=no-record session=deadbeef' })
+        event({ t: 'frame', frame: 'start', attempt: `a${attempt}`, outcome: undefined })
+        event({ t: 'frame', frame: 'end', attempt: `a${attempt}`, outcome: 'committed' })
+      }
+      return 'end_turn'
+    },
+    cancel() {},
+    async untilSeen(test, _limit, what, from = 0) {
+      const found = seen.slice(from).find(test)
+      if (found === undefined) throw new Error(`not seen: ${what}`)
+      return found
+    },
+    cliProcesses: () => undefined,
+    processNames: () => [],
+    async stop() { return { exitCode: 0, stderr: '', groupRefused: undefined } },
+  }
+}
+
+test('a step that ends over the cap ends the run over the cap, whether or not the driver cut it off', async () => {
+  const played = await play(lateDsh(2), { files: {}, steps: [SCENARIO.steps[0]] }, 1)
+  assert.equal(played.steps.length, 1)
+  assert.equal(played.budgetExceeded, 'budget exceeded: step 1 went past the cap of 1 requests (2 made)')
+  assert.equal(played.stoppedBecause, played.budgetExceeded)
+  assert.equal((await play(lateDsh(1), { files: {}, steps: [SCENARIO.steps[0]] }, 1)).budgetExceeded, undefined)
+})
+
+test('the driver allows the read tool and refuses a call to any other tool', async () => {
+  const { trace } = await playFake('bash-tool')
+  assert.deepEqual(trace.steps[3].toolCalls.map(call => call.title), ['bash'])
+  assert.deepEqual(trace.steps[3].toolDone.map(done => done.status), ['failed'])
+  const { trace: honest } = await playFake(undefined)
+  assert.deepEqual(honest.steps[3].toolDone.map(done => done.status), ['completed'])
 })
 
 test('a dsh that dies mid-run ends the run with the reason, not a hang', async () => {
@@ -639,18 +716,62 @@ test('encoding a working directory, finding its transcripts and removing only th
   for (const path of [own, other]) mkdirSync(path, { recursive: true })
   assert.equal(ownTranscriptDir(projects, work), own)
   assert.equal(ownTranscriptDir(join(dir, 'missing'), work), undefined)
-  assert.equal(ownTranscriptDir(projects, join(dir, 'not-ours', 'v1', 'work')), undefined)
-  const renamed = join(projects, `-other-spelling${encodeCwd(work.split('/').slice(-3).join('/'))}`)
+  const tail = encodeCwd(work.split('/').slice(-3).join('/'))
+  const renamed = join(projects, `-other-spelling-${tail}`)
   rmSync(own, { recursive: true })
   mkdirSync(renamed)
   assert.equal(ownTranscriptDir(projects, work), renamed)
-  mkdirSync(join(projects, `-yet-another${encodeCwd(work.split('/').slice(-3).join('/'))}`))
+  mkdirSync(join(projects, `-yet-another-${tail}`))
   assert.equal(ownTranscriptDir(projects, work), undefined)
-  rmSync(join(projects, `-yet-another${encodeCwd(work.split('/').slice(-3).join('/'))}`), { recursive: true })
+  rmSync(join(projects, `-yet-another-${tail}`), { recursive: true })
   assert.equal(removeOwnTranscripts(projects, work), true)
   assert.equal(existsSync(renamed), false)
   assert.equal(existsSync(other), true)
   assert.equal(removeOwnTranscripts(projects, work), false)
+}))
+
+test('a working directory that is not exactly a sandbox\'s own names no transcript directory, whatever the projects directory holds', () => withTemp(dir => {
+  const projects = join(dir, 'projects')
+  const run = join(dir, `${RUN_PREFIX}AbC123`)
+  const refused = [
+    `${run}/b/c/`, `${run}/v1/work/`, `${run}/v1/work/..`, `${run}/v1/../v1/work`, `${run}/./v1/work`,
+    join(run, 'v1'), join(run, 'v1', 'work', 'sub'), join(run, 'x1', 'work'), join(run, 'v1', 'workx'), join(run, 'vx', 'work'),
+    join(dir, 'not-a-run', 'v1', 'work'), join(dir, RUN_PREFIX, 'v1', 'work'), join(dir, `${RUN_PREFIX}a-b`, 'v1', 'work'),
+    `${RUN_PREFIX}AbC123/v1/work`, '/Users/someone/Projects/dsh-claude-bridge', '',
+  ]
+  const victims = new Set(['-Users-someone-Projects-b-c-', '-Users-someone-Projects-dsh-claude-bridge', '-Users-someone', ...refused.map(work => encodeCwd(work)).filter(name => name !== '')])
+  for (const victim of victims) mkdirSync(join(projects, victim), { recursive: true })
+  for (const work of refused) {
+    assert.equal(ownTranscriptDir(projects, work), undefined, JSON.stringify(work))
+    assert.equal(removeOwnTranscripts(projects, work), false, JSON.stringify(work))
+  }
+  assert.deepEqual(readdirSync(projects).toSorted(), [...victims].toSorted())
+}))
+
+test('a transcript entry that is a link is never followed or removed, and a link in the work path still finds the real entry', () => withTemp(dir => {
+  const projects = join(dir, 'projects')
+  const victim = join(dir, 'victim')
+  mkdirSync(projects)
+  mkdirSync(victim)
+  writeFileSync(join(victim, 'precious'), 'x')
+  const work = join(dir, `${RUN_PREFIX}AbC123`, 'v1', 'work')
+  const tail = encodeCwd(`${RUN_PREFIX}AbC123/v1/work`)
+  symlinkSync(victim, join(projects, encodeCwd(work)))
+  assert.equal(ownTranscriptDir(projects, work), undefined)
+  assert.equal(removeOwnTranscripts(projects, work), false)
+  rmSync(join(projects, encodeCwd(work)))
+  symlinkSync(victim, join(projects, `-elsewhere-${tail}`))
+  assert.equal(ownTranscriptDir(projects, work), undefined)
+  assert.equal(removeOwnTranscripts(projects, work), false)
+  assert.equal(existsSync(join(victim, 'precious')), true)
+  rmSync(join(projects, `-elsewhere-${tail}`))
+  mkdirSync(join(projects, `-x${tail}`))
+  assert.equal(ownTranscriptDir(projects, work), undefined, 'an entry that only ends with the same letters is not this run\'s')
+  const real = join(projects, `-private-${tail}`)
+  mkdirSync(real)
+  const link = join(dir, 'link')
+  symlinkSync(dir, link)
+  assert.equal(ownTranscriptDir(projects, join(link, `${RUN_PREFIX}AbC123`, 'v1', 'work')), real)
 }))
 
 test('the sandbox refuses an environment that would reach outside it or leave the login', () => {
@@ -689,14 +810,12 @@ test('ps output becomes a process table, and descendants are found through any d
   assert.deepEqual(descendantsOf(rows, 99), [])
 })
 
-test('a run directory whose owner is dead is swept with its transcripts and its process group; a live one is left alone', async () => withTemp(async dir => {
+test('a run directory whose owner is dead is swept with its transcripts; a live one is left alone', async () => withTemp(async dir => {
   const dead = spawnSync(process.execPath, ['-e', ''])
   const previous = process.env.CLAUDE_CONFIG_DIR
   process.env.CLAUDE_CONFIG_DIR = join(dir, 'claude')
   try {
     const projects = join(dir, 'claude', 'projects')
-    const survivor = spawnSync(process.execPath, ['-e', ''])
-    assert.equal(survivor.status, 0)
     const stale = join(dir, `${RUN_PREFIX}dead01`)
     const live = join(dir, `${RUN_PREFIX}live01`)
     const results = join(dir, 'dsh-bridge-live-compat-results-1')
@@ -704,13 +823,295 @@ test('a run directory whose owner is dead is swept with its transcripts and its 
     writeFileSync(join(stale, 'owner.json'), JSON.stringify({ pid: dead.pid, groups: [], works: [join(stale, 'v1', 'work')] }))
     writeFileSync(join(live, 'owner.json'), JSON.stringify({ pid: process.pid, groups: [], works: [] }))
     mkdirSync(join(projects, encodeCwd(join(stale, 'v1', 'work'))), { recursive: true })
-    assert.deepEqual(await sweepStale(dir), [stale])
+    assert.deepEqual(await sweepStale(dir), { removed: [stale], refused: [] })
     assert.deepEqual([existsSync(stale), existsSync(live), existsSync(results)], [false, true, true])
     assert.deepEqual(readdirSync(projects), [])
   } finally {
     if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
     else process.env.CLAUDE_CONFIG_DIR = previous
   }
+}))
+
+test('an owner file that is not the shape of one names nothing to signal or remove, and does not stop the sweep', async () => withTemp(async dir => {
+  const dead = spawnSync(process.execPath, ['-e', ''])
+  const bystander = spawn('/bin/sleep', ['60'], { detached: true, stdio: 'ignore' })
+  try {
+    for (const owner of ['not json', '[]', { pid: dead.pid }, { pid: dead.pid, groups: 'x', works: [] }, { pid: dead.pid, groups: [], works: 'x' }, { pid: 'x', groups: [bystander.pid], works: [] }, { pid: dead.pid, groups: [], works: [7, null, '/etc'] }]) {
+      const stale = join(dir, `${RUN_PREFIX}dead01`)
+      mkdirSync(stale)
+      writeFileSync(join(stale, 'owner.json'), typeof owner === 'string' ? owner : JSON.stringify(owner))
+      assert.deepEqual((await sweepStale(dir)).removed, [stale], JSON.stringify(owner))
+      assert.equal(groupAlive(bystander.pid), true, JSON.stringify(owner))
+    }
+  } finally {
+    reap(bystander.pid)
+  }
+}))
+
+test('ps output becomes members with their group, start and whole command line', () => {
+  const members = parseMembers('    1     1 Thu Dec  3 03:29:43 2026     /sbin/launchd\n  560   500 Fri Dec 11 00:15:40 2026     node /x/dsh --profile acp --patch /tmp/a b/p.yml\nnot a row\n')
+  assert.deepEqual(members, [
+    { pid: 1, pgid: 1, start: 'Thu Dec 3 03:29:43 2026', command: '/sbin/launchd' },
+    { pid: 560, pgid: 500, start: 'Fri Dec 11 00:15:40 2026', command: 'node /x/dsh --profile acp --patch /tmp/a b/p.yml' },
+  ])
+  assert.ok(liveProcesses().some(member => member.pid === process.pid && member.command.includes('--test')))
+})
+
+const START = 'Fri Dec 11 00:15:40 2026'
+const member = (pid, pgid, start, command) => ({ pid, pgid, start, command })
+
+test('a process group is the claim\'s only if its leader started when the claim says and names the sandbox, or, with no leader, every member runs from or works in it', () => {
+  const claim = { pgid: 500, start: START, root: '/tmp/run-x/v1' }
+  const works = new Map([[502, '/tmp/run-x/v1/work/sub'], [503, '/Users/someone/project'], [504, '/tmp/run-x/v10/work']])
+  const owned = (...members) => ownershipOf(claim, members, pid => works.get(pid))
+  const leader = command => member(500, 500, START, command)
+  const dsh = 'node /x/dsh --profile acp --patch /tmp/run-x/v1/live-compat.patch.yml'
+  assert.deepEqual(owned(member(9, 9, START, 'unrelated')), { proven: true, alive: false })
+  assert.deepEqual(owned(leader(dsh), member(501, 500, START, 'claude')), { proven: true, alive: true })
+  assert.match(owned(member(500, 500, 'Sun Jan 4 00:00:00 2026', dsh)).why, /started Sun Jan 4 00:00:00 2026, not Fri Dec 11 00:15:40 2026: the group id was reused/)
+  assert.match(owned(leader('/bin/sleep 60')).why, /does not name \/tmp\/run-x\/v1/)
+  assert.match(owned(leader('node /x/dsh --patch /tmp/run-x/v10/p.yml')).why, /does not name/)
+  assert.deepEqual(owned(member(502, 500, START, 'claude --print')), { proven: true, alive: true })
+  assert.deepEqual(owned(member(502, 500, START, 'claude'), member(505, 500, START, 'node /tmp/run-x/v1/helper.js')), { proven: true, alive: true })
+  assert.match(owned(member(502, 500, START, 'claude'), member(503, 500, START, 'sleep 30')).why, /pid 503 \(sleep 30\) neither runs from nor works in \/tmp\/run-x\/v1/)
+  assert.match(owned(member(504, 500, START, 'sleep 30')).why, /pid 504/)
+  assert.match(owned(member(506, 500, START, 'sleep 30')).why, /pid 506/)
+})
+
+/** Starts `script` as the leader of its own process group, with `root/leader` in its command line so the group can be told from others. */
+const startGroup = (script, root, options = {}) => spawn('/bin/sh', ['-c', script, join(root, 'leader')], { detached: true, stdio: ['pipe', 'ignore', 'ignore'], ...options })
+
+const claimOf = (child, root) => ({ pgid: child.pid, start: liveProcesses().find(candidate => candidate.pid === child.pid).start, root })
+
+const groupAlive = pgid => {
+  try {
+    process.kill(-pgid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+const reap = pgid => {
+  try {
+    process.kill(-pgid, 'SIGKILL')
+  } catch {
+    // already gone
+  }
+}
+
+test('a sweep never signals a process group it cannot prove is the dead run\'s, however the owner file lists it', async () => withTemp(async dir => {
+  const dead = spawnSync(process.execPath, ['-e', ''])
+  const bystander = spawn('/bin/sleep', ['60'], { detached: true, stdio: 'ignore' })
+  try {
+    const stale = join(dir, `${RUN_PREFIX}dead01`)
+    const truth = liveProcesses().find(candidate => candidate.pid === bystander.pid).start
+    const listings = [
+      bystander.pid,
+      { pgid: bystander.pid, start: truth, root: join(stale, 'v1') },
+      { pgid: bystander.pid, start: 'Thu Jan 1 00:00:00 1970', root: join(stale, 'v1') },
+      { pgid: bystander.pid, start: truth, root: join(dir, 'elsewhere', 'v1') },
+      { pgid: 1, start: truth, root: join(stale, 'v1') },
+      { pgid: 0, start: truth, root: join(stale, 'v1') },
+    ]
+    for (const entry of listings) {
+      mkdirSync(stale)
+      writeFileSync(join(stale, 'owner.json'), JSON.stringify({ pid: dead.pid, groups: [entry], works: [] }))
+      const swept = await sweepStale(dir)
+      assert.deepEqual(swept.removed, [stale], JSON.stringify(entry))
+      assert.equal(swept.refused.length, 1, JSON.stringify(entry))
+      assert.equal(groupAlive(bystander.pid), true, `${JSON.stringify(entry)} got the bystander killed`)
+    }
+  } finally {
+    reap(bystander.pid)
+  }
+}))
+
+test('a claim whose root is outside the dead run\'s own directory is not honoured, even when the process bears it out', async () => withTemp(async dir => {
+  const dead = spawnSync(process.execPath, ['-e', ''])
+  const stale = join(dir, `${RUN_PREFIX}dead01`)
+  const elsewhere = join(dir, 'elsewhere', 'v1')
+  mkdirSync(stale)
+  mkdirSync(elsewhere, { recursive: true })
+  const child = startGroup('sleep 30 & sleep 30', elsewhere)
+  try {
+    writeFileSync(join(stale, 'owner.json'), JSON.stringify({ pid: dead.pid, groups: [claimOf(child, elsewhere)], works: [] }))
+    const swept = await sweepStale(dir)
+    assert.deepEqual(swept.removed, [stale])
+    assert.equal(swept.refused.length, 1)
+    assert.match(swept.refused[0], /not a claim of this run/)
+    assert.equal(groupAlive(child.pid), true)
+  } finally {
+    reap(child.pid)
+  }
+}))
+
+test('a group that is proven the dead run\'s is ended by the sweep, with its leader or without it', async () => withTemp(async dir => {
+  const dead = spawnSync(process.execPath, ['-e', ''])
+  const stale = join(dir, `${RUN_PREFIX}dead01`)
+  const root = join(stale, 'v1')
+  mkdirSync(join(root, 'work'), { recursive: true })
+  const led = startGroup('sleep 30 & sleep 30', root, { cwd: root })
+  const orphaned = startGroup('sleep 30 & read line', root, { cwd: join(root, 'work') })
+  const foreign = startGroup('sleep 30 & read line', root, { cwd: dir })
+  try {
+    const claims = [led, orphaned, foreign].map(child => claimOf(child, root))
+    for (const child of [orphaned, foreign]) {
+      const gone = new Promise(resolve => child.once('exit', resolve))
+      child.stdin.end()
+      await gone
+    }
+    await until(() => groupAlive(orphaned.pid) && groupAlive(foreign.pid), 'the orphans to outlive their leaders')
+    writeFileSync(join(stale, 'owner.json'), JSON.stringify({ pid: dead.pid, groups: claims, works: [] }))
+    const swept = await sweepStale(dir)
+    assert.deepEqual(swept.removed, [stale])
+    assert.deepEqual([groupAlive(led.pid), groupAlive(orphaned.pid), groupAlive(foreign.pid)], [false, false, true])
+    assert.equal(swept.refused.length, 1)
+    assert.match(swept.refused[0], new RegExp(`group ${foreign.pid} left alone: pid \\d+ \\(sleep 30\\) neither runs from nor works in`))
+  } finally {
+    for (const child of [led, orphaned, foreign]) reap(child.pid)
+  }
+}))
+
+test('a process group is ended, and ending one that is gone is not an error', async () => withTemp(async dir => {
+  const child = startGroup('sleep 30 & sleep 30', dir)
+  const claim = claimOf(child, dir)
+  const gone = new Promise(resolve => child.once('exit', resolve))
+  assert.equal(await killGroup(claim), undefined)
+  await gone
+  assert.equal(groupAlive(claim.pgid), false)
+  assert.equal(await killGroup(claim), undefined)
+}))
+
+test('a process group that is not the claim\'s is refused with the reason, and left running', async () => withTemp(async dir => {
+  const child = startGroup('sleep 30 & sleep 30', dir)
+  try {
+    const claim = claimOf(child, dir)
+    assert.match(await killGroup({ ...claim, root: join(dir, 'other') }), /does not name/)
+    assert.match(await killGroup({ ...claim, start: 'Thu Jan 1 00:00:00 1970' }), /the group id was reused/)
+    assert.equal(groupAlive(child.pid), true)
+  } finally {
+    reap(child.pid)
+  }
+}))
+
+test('nothing is signalled when the process table cannot be read, and the second signal waits on a second proof', async () => withTemp(async dir => {
+  const child = startGroup('trap "" TERM; sleep 30 & while :; do sleep 1; done', dir)
+  try {
+    const claim = claimOf(child, dir)
+    assert.deepEqual(signalGroup(claim, 'SIGTERM', () => undefined), { refused: 'the process table could not be read' })
+    assert.equal(await killGroup(claim, () => undefined), 'the process table could not be read')
+    assert.equal(groupAlive(child.pid), true)
+    let reads = 0
+    const replaced = () => {
+      reads += 1
+      const table = liveProcesses()
+      return reads === 1 ? table : table.map(candidate => (candidate.pid === child.pid ? { ...candidate, start: 'Thu Jan 1 00:00:00 1970' } : candidate))
+    }
+    assert.match(await killGroup(claim, replaced, 100), /the group id was reused/)
+    assert.equal(reads, 2)
+    assert.equal(groupAlive(child.pid), true, 'the SIGKILL went out without a second proof')
+  } finally {
+    reap(child.pid)
+  }
+}))
+
+test('teardown undoes the last thing set up first, once, whatever fails, and takes no new work once it has begun', async () => {
+  const order = []
+  const reported = []
+  const teardown = createTeardown(message => { reported.push(message) })
+  teardown.add(() => { order.push('lock') })
+  teardown.add(() => { order.push('run directory') })
+  const withdrawn = teardown.add(() => { order.push('withdrawn') })
+  teardown.add(async () => {
+    await pause(5)
+    order.push('sandbox')
+  })
+  teardown.add(() => { throw new Error('dsh would not stop') })
+  withdrawn()
+  const first = teardown.run()
+  assert.throws(() => teardown.add(() => {}), /being torn down/)
+  await Promise.all([first, teardown.run()])
+  await teardown.run()
+  assert.deepEqual(order, ['sandbox', 'run directory', 'lock'])
+  assert.deepEqual(reported, ['dsh would not stop'])
+})
+
+test('a run directory is removed with its owner file last, so a removal that stops part way still leaves what a sweep needs', () => withTemp(dir => {
+  const previous = process.env.TMPDIR
+  process.env.TMPDIR = dir
+  try {
+    const runDir = createRunDir()
+    const locked = join(runDir.path, 'v1', 'locked')
+    mkdirSync(locked, { recursive: true })
+    writeFileSync(join(locked, 'file'), 'x')
+    writeFileSync(join(runDir.path, 'a-file'), 'x')
+    if (process.getuid?.() !== 0) {
+      chmodSync(locked, 0o500)
+      try {
+        assert.throws(() => runDir.remove())
+        assert.equal(existsSync(join(runDir.path, 'owner.json')), true)
+      } finally {
+        chmodSync(locked, 0o700)
+      }
+    }
+    runDir.remove()
+    assert.equal(existsSync(runDir.path), false)
+  } finally {
+    if (previous === undefined) delete process.env.TMPDIR
+    else process.env.TMPDIR = previous
+  }
+}))
+
+const RUN_MAIN = join(import.meta.dirname, 'support', 'run-main.mjs')
+
+/** Runs the live-compat main in its own process, over a fake dsh, with its temp dir and Claude config dir inside `dir`. */
+const runMain = (dir, env = {}) => {
+  const temp = join(dir, 'tmp')
+  mkdirSync(temp, { recursive: true })
+  const child = spawn(process.execPath, [RUN_MAIN, '--driver-check', '--versions', '0.2.2-rc.5', '--results-dir', join(dir, 'results')], {
+    env: { ...process.env, TMPDIR: temp, CLAUDE_CONFIG_DIR: join(dir, 'claude'), ...env }, stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const output = { out: '', err: '' }
+  child.stdout.on('data', chunk => { output.out += chunk })
+  child.stderr.on('data', chunk => { output.err += chunk })
+  const closed = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })))
+  const leftovers = () => ({
+    entries: readdirSync(temp).filter(name => name.startsWith(RUN_PREFIX) || name.endsWith('.lock')),
+    processes: liveProcesses().filter(candidate => candidate.command.includes(temp)).map(candidate => candidate.command),
+  })
+  return { child, temp, output, closed, leftovers }
+}
+
+test('a run that completes leaves no run directory, no lock and no process, and has written its report', () => withTemp(async dir => {
+  const run = runMain(dir)
+  const { code } = await run.closed
+  assert.equal(code, 0, run.output.err)
+  assert.deepEqual(run.leftovers(), { entries: [], processes: [] })
+  assert.ok(existsSync(join(dir, 'results', '0.2.2-rc.5.json')))
+}))
+
+test('a run that breaks leaves no run directory, no lock and no process, and exits 1 with the reason', () => withTemp(async dir => {
+  const run = runMain(dir, { HARNESS_INSTALL_FAILS: '1' })
+  const { code } = await run.closed
+  assert.equal(code, 1)
+  assert.match(run.output.err, /the run broke: npm install of @deepseek-ai\/dsh failed: the registry is down/)
+  assert.deepEqual(run.leftovers(), { entries: [], processes: [] })
+}))
+
+test('an interrupt while dsh is running stops dsh first, then removes the run directory, and leaves no lock and no report', () => withTemp(async dir => {
+  const run = runMain(dir, { FAKE_DSH_WRITES_INTO_HOME: '1' })
+  const written = () => {
+    const [runDir] = readdirSync(run.temp).filter(name => name.startsWith(RUN_PREFIX))
+    return runDir !== undefined && existsSync(join(run.temp, runDir, 'v1', 'home')) && readdirSync(join(run.temp, runDir, 'v1', 'home')).length > 0
+  }
+  await until(() => /running 9 planned requests/.test(run.output.out) && written(), 'dsh to be running and writing')
+  run.child.kill('SIGINT')
+  const { code } = await run.closed
+  assert.equal(code, 130, run.output.err)
+  assert.doesNotMatch(run.output.err, /cleanup failed/)
+  assert.deepEqual(run.leftovers(), { entries: [], processes: [] })
+  assert.equal(existsSync(join(dir, 'results')), false)
 }))
 
 test('the lock is taken once, refused while its holder lives, and taken over from a dead one', () => withTemp(dir => {
@@ -722,14 +1123,6 @@ test('the lock is taken once, refused while its holder lives, and taken over fro
   writeFileSync(join(dir, 'dsh-bridge-live-compat.lock'), String(dead.pid))
   acquireLock(dir)()
 }))
-
-test('a process group is ended, and ending one that is gone is not an error', async () => {
-  const child = (await import('node:child_process')).spawn('/bin/sh', ['-c', 'sleep 30 & sleep 30'], { detached: true, stdio: 'ignore' })
-  const gone = new Promise(resolve => child.once('exit', resolve))
-  await killGroup(child.pid)
-  await gone
-  await killGroup(child.pid)
-})
 
 const runEntry = (value, ...args) => {
   const env = { PATH: process.env.PATH }

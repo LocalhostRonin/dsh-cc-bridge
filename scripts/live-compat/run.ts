@@ -1,7 +1,7 @@
 /**
  * Plays the scenario through a driver and turns what came back into the typed trace the invariants read: each step's
  * slice of the event log becomes a StepTrace, and the CLI's own transcripts become the CC evidence. The request budget is
- * enforced here, before and after every step.
+ * enforced here: before a step, as each request of a step is seen, and after it.
  */
 
 import { readFileSync, readdirSync } from 'node:fs'
@@ -16,7 +16,6 @@ import { ownTranscriptDir } from './sandbox.ts'
 
 const REQUEST_LIMIT_MS = 120_000
 const STEP_SLACK_MS = 30_000
-const ARM_LIMIT_MS = 120_000
 const SETTLE_LIMIT_MS = 5_000
 const CLI_GONE_LIMIT_MS = 10_000
 const CLI_POLL_MS = 100
@@ -106,6 +105,9 @@ const waitUntilNoCli = async (dsh: Dsh): Promise<number | undefined> => {
 /** Tool rounds in a lifecycle: a run of `call` updates is one round. */
 const roundsOf = (order: readonly ('call' | 'done')[]): number => order.filter((kind, index) => kind === 'call' && order[index - 1] !== 'call').length
 
+/** The requests a step has made or is bound to make: the attempts started, and one more after every tool round it has announced. */
+const requestsSoFar = (slice: Slice): number => Math.max(slice.attempts, roundsOf(slice.toolOrder) + 1)
+
 /**
  * Waits until the observer's pipe has caught up with ACP. The two pipes are read independently, so a step's last
  * attempt can still be in flight on fd 3 when its answer has arrived on stdout. The answer says how many attempts there were
@@ -125,16 +127,31 @@ const settleStep = async (dsh: Dsh, from: number): Promise<void> => {
   }
 }
 
-const runStep = async (dsh: Dsh, step: Step, index: number): Promise<StepTrace> => {
+interface StepRun {
+  readonly trace: StepTrace
+  /** Whether the step had to be cancelled because it was about to make a request past the budget. */
+  readonly overBudget: boolean
+}
+
+/**
+ * Runs one step. `remaining` is what is left of the request budget: the moment the step has made, or announced a tool round that
+ * makes, a request beyond it, the driver cancels the prompt, so a model that loops tool rounds is cut off at the request boundary
+ * and not at the step's time limit.
+ */
+const runStep = async (dsh: Dsh, step: Step, index: number, remaining: number): Promise<StepRun> => {
   const from = dsh.seen.length
   const limit = requestsOf(step) * REQUEST_LIMIT_MS + STEP_SLACK_MS
-  const answered = dsh.prompt(step.prompt, limit)
+  let overBudget = false
+  const answered = dsh.prompt(step.prompt, limit, seen => {
+    overBudget = requestsSoFar(sliceOf(seen.slice(from))) > remaining
+    return overBudget
+  })
   let deltasAtCancel: number | undefined
   let holdersAtCancel: number | undefined
   let processesAtCancel: string[] | undefined
   if (step.kind === 'cancel') {
     const finished = answered.then(() => 'finished', () => 'finished')
-    const armed = dsh.untilSeen(item => item.src === 'obs' && item.event.t === 'chunk' && item.event.kind === 'text-delta' && sliceOf(dsh.seen.slice(from)).textDeltas >= step.afterTextDeltas, ARM_LIMIT_MS, `${step.afterTextDeltas} text deltas`, from)
+    const armed = dsh.untilSeen(item => item.src === 'obs' && item.event.t === 'chunk' && item.event.kind === 'text-delta' && sliceOf(dsh.seen.slice(from)).textDeltas >= step.afterTextDeltas, limit, `${step.afterTextDeltas} text deltas`, from)
       .then(() => 'armed', () => 'late')
     if (await Promise.race([finished, armed]) === 'armed') {
       deltasAtCancel = sliceOf(dsh.seen.slice(from)).textDeltas
@@ -146,30 +163,36 @@ const runStep = async (dsh: Dsh, step: Step, index: number): Promise<StepTrace> 
   const stopReason = await answered
   await settleStep(dsh, from)
   const holdersAfter = await waitUntilNoCli(dsh)
-  return stepTraceOf(index, sliceOf(dsh.seen.slice(from)), { stopReason, deltasAtCancel, holdersAtCancel, holdersAfter, processesAtCancel })
+  const trace = stepTraceOf(index, sliceOf(dsh.seen.slice(from)), { stopReason, deltasAtCancel, holdersAtCancel, holdersAfter, processesAtCancel })
+  return { trace, overBudget }
 }
 
 export interface Played {
   readonly steps: StepTrace[]
   readonly stoppedBecause: string | undefined
+  /** Set when a step made, or was cut off before it made, a request past the cap: a failure, where a step never started for lack of budget is only unfinished. */
+  readonly budgetExceeded: string | undefined
 }
 
-/** Runs the steps in order. A step that would take the run past the cap is not started; a step that fails ends the run, and the reason is kept. */
+/** Runs the steps in order. A step that would take the run past the cap is not started; a step that goes past it is cancelled; a step that fails ends the run, and the reason is kept. */
 export const play = async (dsh: Dsh, scenario: Scenario, cap: number): Promise<Played> => {
   const steps: StepTrace[] = []
   let used = 0
   for (const [position, step] of scenario.steps.entries()) {
-    if (used + requestsOf(step) > cap) return { steps, stoppedBecause: `budget: step ${position + 1} needs ${requestsOf(step)} more requests and ${used} of ${cap} are used` }
+    if (used + requestsOf(step) > cap) return { steps, stoppedBecause: `budget: step ${position + 1} needs ${requestsOf(step)} more requests and ${used} of ${cap} are used`, budgetExceeded: undefined }
     try {
-      const trace = await runStep(dsh, step, position + 1)
+      const { trace, overBudget } = await runStep(dsh, step, position + 1, cap - used)
       steps.push(trace)
       used += trace.attempts
-      if (used > cap) return { steps, stoppedBecause: `budget: ${used} requests, over the cap of ${cap}` }
+      if (overBudget || used > cap) {
+        const reason = `budget exceeded: step ${position + 1} went past the cap of ${cap} requests (${used} made${overBudget ? ', the prompt was cancelled' : ''})`
+        return { steps, stoppedBecause: reason, budgetExceeded: reason }
+      }
     } catch (error) {
-      return { steps, stoppedBecause: `step ${position + 1}: ${(error as Error).message}` }
+      return { steps, stoppedBecause: `step ${position + 1}: ${(error as Error).message}`, budgetExceeded: undefined }
     }
   }
-  return { steps, stoppedBecause: undefined }
+  return { steps, stoppedBecause: undefined, budgetExceeded: undefined }
 }
 
 export interface Evidence {

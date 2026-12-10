@@ -10,8 +10,8 @@ import { createInterface } from 'node:readline'
 import type { Readable } from 'node:stream'
 import { parseAcpLine, parseModelOptions, parseObserverLine } from './events.ts'
 import type { AcpMessage, ModelOptions, ObserverEvent, ParseError } from './events.ts'
-import { descendantsOf, killGroup, processTable } from './sandbox.ts'
-import type { Sandbox } from './sandbox.ts'
+import { descendantsOf, killGroup, liveProcesses, processTable, signalGroup } from './sandbox.ts'
+import type { GroupClaim, Sandbox } from './sandbox.ts'
 
 export type Seen =
   | { readonly src: 'obs'; readonly event: ObserverEvent }
@@ -42,36 +42,37 @@ export interface Dsh {
   readonly seen: readonly Seen[]
   start(): Promise<void>
   newSession(cwd: string): Promise<ModelOptions>
-  /** Sends one prompt and resolves with the stop reason when dsh answers it. */
-  prompt(text: string, limitMs: number): Promise<string>
+  /**
+   * Sends one prompt and resolves with the stop reason when dsh answers it. `overBudget` is asked as each event arrives while
+   * the prompt is out; the first time it says yes the prompt is cancelled, with no wait for anything else to be seen.
+   */
+  prompt(text: string, limitMs: number, overBudget?: (seen: readonly Seen[]) => boolean): Promise<string>
   cancel(): void
   untilSeen(test: (item: Seen) => boolean, limitMs: number, what: string, from?: number): Promise<Seen>
   /** CLI processes under dsh, or undefined when there is no CLI to count (the driver check). */
   cliProcesses(): number | undefined
   /** Every command name in dsh's process tree, for the record of what was and was not recognised. */
   processNames(): string[]
-  /** Closes dsh's input and waits for it to leave; kills the process group if it does not. */
-  stop(): Promise<{ readonly exitCode: number | null; readonly stderr: string }>
+  /** Closes dsh's input and waits for it to leave; ends its process group if anything of it is left, when that group is proven to be dsh's. */
+  stop(): Promise<{ readonly exitCode: number | null; readonly stderr: string; readonly groupRefused: string | undefined }>
 }
 
 const linesOf = (stream: Readable, onLine: (line: string) => void): void => {
   createInterface({ input: stream }).on('line', onLine)
 }
 
-export const startDsh = (sandbox: Sandbox, registerGroup: (group: number) => void, hasCli: boolean): Dsh => {
+export const startDsh = (sandbox: Sandbox, registerGroup: (claim: GroupClaim) => void, hasCli: boolean): Dsh => {
   const child = spawn(sandbox.dshBin, ['--profile', 'acp', '--patch', sandbox.patch], {
     cwd: sandbox.work, env: sandbox.env, detached: true, stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
   })
   const pid = child.pid
   if (pid === undefined) throw new Error('dsh did not start')
-  registerGroup(pid)
-  process.once('exit', () => {
-    try {
-      process.kill(-pid, 'SIGKILL')
-    } catch {
-      // the group is already gone
-    }
-  })
+  const start = liveProcesses()?.find(member => member.pid === pid)?.start
+  const claim: GroupClaim | undefined = start === undefined ? undefined : { pgid: pid, start, root: sandbox.root }
+  if (claim !== undefined) {
+    registerGroup(claim)
+    process.once('exit', () => { signalGroup(claim, 'SIGKILL') })
+  }
 
   const seen: Seen[] = []
   const waiters = new Set<Waiter>()
@@ -79,11 +80,16 @@ export const startDsh = (sandbox: Sandbox, registerGroup: (group: number) => voi
   const titles = new Map<string, string>()
   let nextId = 0
   let sessionId: string | undefined
+  let guard: ((seen: readonly Seen[]) => boolean) | undefined
   let stderr = ''
   let exited: { readonly code: number | null } | undefined
 
   const push = (item: Seen): void => {
     seen.push(item)
+    if (guard?.(seen) === true) {
+      guard = undefined
+      cancel()
+    }
     for (const waiter of [...waiters]) {
       if (waiter.test(item)) {
         waiters.delete(waiter)
@@ -94,6 +100,10 @@ export const startDsh = (sandbox: Sandbox, registerGroup: (group: number) => voi
 
   const write = (message: Record<string, unknown>): void => {
     if (child.stdin.writable) child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
+  }
+
+  const cancel = (): void => {
+    write({ method: 'session/cancel', params: { sessionId } })
   }
 
   const answer = (message: Extract<AcpMessage, { kind: 'request' }>): void => {
@@ -190,15 +200,18 @@ export const startDsh = (sandbox: Sandbox, registerGroup: (group: number) => voi
       if (!options.ok) throw new Error(options.error.why)
       return options.value
     },
-    async prompt(text, limitMs) {
-      const result = await request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] }, limitMs)
-      const stop = (result as { stopReason?: unknown } | null)?.stopReason
-      if (typeof stop !== 'string') throw new Error('session/prompt returned no stopReason')
-      return stop
+    async prompt(text, limitMs, overBudget) {
+      guard = overBudget
+      try {
+        const result = await request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] }, limitMs)
+        const stop = (result as { stopReason?: unknown } | null)?.stopReason
+        if (typeof stop !== 'string') throw new Error('session/prompt returned no stopReason')
+        return stop
+      } finally {
+        guard = undefined
+      }
     },
-    cancel() {
-      write({ method: 'session/cancel', params: { sessionId } })
-    },
+    cancel,
     untilSeen,
     cliProcesses: () => (hasCli ? descendantsOf(processTable(), pid).filter(row => row.comm === CLI_COMMAND).length : undefined),
     processNames: () => [...new Set(descendantsOf(processTable(), pid).map(row => row.comm))].sort(),
@@ -211,8 +224,8 @@ export const startDsh = (sandbox: Sandbox, registerGroup: (group: number) => voi
         await Promise.race([left, late])
         clearTimeout(timer)
       }
-      await killGroup(pid)
-      return { exitCode: exited?.code ?? null, stderr }
+      const groupRefused = claim === undefined ? undefined : await killGroup(claim)
+      return { exitCode: exited?.code ?? null, stderr, groupRefused }
     },
   }
 }
