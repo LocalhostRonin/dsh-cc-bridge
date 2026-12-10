@@ -168,10 +168,10 @@ test('every stop uses the harness quota code, which its default retry policy doe
   }
 })
 
-test('a billed or would-bill stop says Extra Usage, the local reset time, and how to opt in', () => {
+test('a billed or would-bill stop says usage credits, the local reset time, and how to opt in', () => {
   for (const state of ['billed', 'would-bill']) {
     const { message } = decide(state, false, PLAN_RESET * 1000)
-    assert.match(message, /Extra Usage/, state)
+    assert.match(message, /usage credits/i, state)
     assert.ok(message.includes(formatReset(PLAN_RESET * 1000)), `${state} omits the reset time: ${message}`)
     assert.match(message, /allowExtraUsage: true/, state)
   }
@@ -196,7 +196,7 @@ test('a refusal says no request was started and nothing was billed for it, after
 test('an exhausted stop says nothing was billed and offers no opt-in that would not help', () => {
   const { message } = decide('exhausted', false, PLAN_RESET * 1000)
   assert.match(message, /plan limit/i)
-  assert.match(message, /Extra Usage is off or empty/)
+  assert.match(message, /usage credits are off or empty/)
   assert.match(message, /nothing was billed/i)
   assert.ok(message.includes(formatReset(PLAN_RESET * 1000)), message)
   assert.doesNotMatch(message, /allowExtraUsage/)

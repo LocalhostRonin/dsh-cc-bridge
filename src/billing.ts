@@ -48,7 +48,7 @@ export const windowModelOf = (info: unknown): 'opus' | 'sonnet' | 'fable' | unde
 export const formatReset = (resetMs: number): string =>
   `${new Date(resetMs).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })} local time`
 
-const OPT_IN = 'To allow Extra Usage, set allowExtraUsage: true in the claude-bridge config.'
+const OPT_IN = 'To allow usage credits, set allowExtraUsage: true in the claude-bridge config.'
 
 const CONTINUE: BillingVerdict = { stop: false }
 
@@ -68,16 +68,16 @@ export const decide = (
       return CONTINUE
     case 'billed':
       return allowExtraUsage ? CONTINUE : stop(
-        `Extra Usage is paying for this request instead of your plan, so it was stopped and will not be retried. ${resets} ${OPT_IN}`,
-        `The last request was being paid by Extra Usage instead of your plan, so new requests are refused. ${unsent} ${resets} ${OPT_IN}`)
+        `Usage credits are paying for this request instead of your plan, so it was stopped and will not be retried. ${resets} ${OPT_IN}`,
+        `The last request was being paid by usage credits instead of your plan, so new requests are refused. ${unsent} ${resets} ${OPT_IN}`)
     case 'would-bill':
       return allowExtraUsage ? CONTINUE : stop(
-        `Your plan limit is reached and Extra Usage is on, so this request would bill Extra Usage. It was stopped and will not be retried; nothing was billed. ${resets} ${OPT_IN}`,
-        `Your plan limit is reached and Extra Usage is on, so a new request would bill Extra Usage. ${unsent} ${resets} ${OPT_IN}`)
+        `Your plan limit is reached and usage credits are on, so this request would bill usage credits. It was stopped and will not be retried; nothing was billed. ${resets} ${OPT_IN}`,
+        `Your plan limit is reached and usage credits are on, so a new request would bill usage credits. ${unsent} ${resets} ${OPT_IN}`)
     case 'exhausted':
       return stop(
-        `Your plan limit is reached and Extra Usage is off or empty, so nothing was billed. This request was stopped and will not be retried. ${resets}`,
-        `Your plan limit is reached and Extra Usage is off or empty. ${unsent} ${resets}`)
+        `Your plan limit is reached and usage credits are off or empty, so nothing was billed. This request was stopped and will not be retried. ${resets}`,
+        `Your plan limit is reached and usage credits are off or empty. ${unsent} ${resets}`)
   }
 }
 
@@ -93,6 +93,6 @@ export const isOutOfExtraUsage = (message: unknown): boolean => {
 
 export const OUT_OF_EXTRA_USAGE_MESSAGE =
   'Claude refused the request with "You\'re out of extra usage" (HTTP 400). '
-  + 'That normally means your plan limit is reached and Extra Usage is off or empty. '
+  + 'That normally means your plan limit is reached and usage credits (formerly Extra Usage) are off or empty. '
   + 'This request was not billed and will not be retried. '
   + 'If your plan limit is not reached, Anthropic may be treating the request as third-party use.'

@@ -1045,14 +1045,14 @@ const assertFinished = ({ chunks, error }, text) => {
   if (text !== undefined) assert.ok(chunks.some(chunk => chunk.type === 'text-delta' && chunk.text === text), 'the text arrived')
 }
 
-test('a billed report ends the turn with a non-retryable error naming Extra Usage and the reset, and no more text', async () => {
+test('a billed report ends the turn with a non-retryable error naming usage credits and the reset, and no more text', async () => {
   const resetsAt = nowSeconds() + HOUR
   const stopped = await runTurn(new ClaudeBridgeAdapter({}), fake => {
     fake.pushMessage(rateLimit(STOPPING_REPORTS(resetsAt).billed))
     fake.pushText('words that must not arrive')
   })
   assertStopped(stopped)
-  assert.match(stopped.error.message, /Extra Usage/)
+  assert.match(stopped.error.message, /usage credits/i)
   assert.ok(stopped.error.message.includes(localTime(resetsAt)), stopped.error.message)
   assert.match(stopped.error.message, /allowExtraUsage: true/)
 })
@@ -1063,23 +1063,23 @@ test('a billed report in the SDK-declared fields alone, a rejected window the CL
     fake.pushText('words that must not arrive')
   })
   assertStopped(stopped)
-  assert.match(stopped.error.message, /Extra Usage/)
+  assert.match(stopped.error.message, /usage credits/i)
 })
 
-test('a rejected window with Extra Usage available stops before it can bill, and says nothing was billed', async () => {
+test('a rejected window with usage credits available stops before it can bill, and says nothing was billed', async () => {
   const resetsAt = nowSeconds() + HOUR
   const stopped = await runTurn(new ClaudeBridgeAdapter({}), fake => {
     fake.pushMessage(rateLimit(STOPPING_REPORTS(resetsAt)['would-bill']))
     fake.pushText('words that must not arrive')
   })
   assertStopped(stopped)
-  assert.match(stopped.error.message, /would bill Extra Usage/)
+  assert.match(stopped.error.message, /would bill usage credits/)
   assert.match(stopped.error.message, /nothing was billed/i)
   assert.ok(stopped.error.message.includes(localTime(resetsAt)), stopped.error.message)
   assert.match(stopped.error.message, /allowExtraUsage: true/)
 })
 
-test('a rejected window with Extra Usage off or empty is a clear limit error, not a retryable rate limit', async () => {
+test('a rejected window with usage credits off or empty is a clear limit error, not a retryable rate limit', async () => {
   const resetsAt = nowSeconds() + HOUR
   const stopped = await runTurn(new ClaudeBridgeAdapter({}), fake => {
     fake.pushMessage(rateLimit(STOPPING_REPORTS(resetsAt).exhausted))
@@ -1087,7 +1087,7 @@ test('a rejected window with Extra Usage off or empty is a clear limit error, no
   })
   assertStopped(stopped)
   assert.match(stopped.error.message, /plan limit/i)
-  assert.match(stopped.error.message, /Extra Usage is off or empty/)
+  assert.match(stopped.error.message, /usage credits are off or empty/)
   assert.match(stopped.error.message, /nothing was billed/i)
   assert.ok(stopped.error.message.includes(localTime(resetsAt)), `the reset is printed as a time, not an epoch: ${stopped.error.message}`)
 })
@@ -1096,6 +1096,7 @@ test('the out-of-extra-usage refusal is a clear non-retryable error, not a silen
   const stopped = await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushMessage(failedResult(OUT_OF_EXTRA_USAGE)))
   assertStopped(stopped)
   assert.match(stopped.error.message, /out of extra usage/i)
+  assert.match(stopped.error.message, /usage credits \(formerly Extra Usage\)/)
   assert.match(stopped.error.message, /plan limit/i)
   assert.match(stopped.error.message, /was not billed/i)
 })

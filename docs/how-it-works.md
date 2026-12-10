@@ -119,7 +119,7 @@ A continuing query gets only the new entries, written the same way.
 
 The harness's system messages are not given to Claude as its system prompt. They are wrapped in `<dsh_instructions>` at the head of the prompt, which reaches the CLI as the first user turn, ahead of the conversation.
 
-The reason is billing. The notes of the Pi bridge this project follows report that the same harness text failed when sent as system prompt text and went through when moved into a user message, on a plan login. The failure was a refusal or a charge to Extra Usage. No test in this repository reproduces that, so treat it as a reported behaviour that could change with the CLI. See [decision 0003](decisions/0003-instructions-travel-in-the-user-turn.md).
+The reason is billing. The notes of the Pi bridge this project follows report that the same harness text failed when sent as system prompt text and went through when moved into a user message, on a plan login. The failure was a refusal or a charge to usage credits (formerly Extra Usage). No test in this repository reproduces that, so treat it as a reported behaviour that could change with the CLI. See [decision 0003](decisions/0003-instructions-travel-in-the-user-turn.md).
 
 A call that sets the harness's separate `system` option has that text appended to the `claude_code` preset's system prompt. That puts it in the system prompt, with the risk above. The option is part of the fingerprint.
 

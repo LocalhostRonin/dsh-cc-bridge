@@ -17,6 +17,8 @@ Anthropic's support page on [using the Claude Agent SDK with your Claude plan](h
 
 ## Billing
 
-dsh can also sign in to Anthropic directly, through the OAuth route that the [`dsh-provider-login`](https://www.npmjs.com/package/dsh-provider-login) package reaches. Pi, which uses the same underlying library, reports that third-party harness usage through that route is billed to Extra Usage per token. This bridge takes the Agent SDK route instead, so usage lands on your plan quota.
+dsh can also sign in to Anthropic directly, through the OAuth route that the [`dsh-provider-login`](https://www.npmjs.com/package/dsh-provider-login) package reaches. Pi, which uses the same underlying library, reports that third-party harness usage through that route is billed to usage credits (formerly Extra Usage) per token. This bridge takes the Agent SDK route instead, so usage lands on your plan quota.
 
-When your plan limit runs out, the bridge stops the request instead of letting Extra Usage pay, unless you set `allowExtraUsage: true`. Even with that set, a request stops when the plan limit is reached and Extra Usage is off or empty, because there is nothing to pay with, and nothing is billed. See [Extra Usage](configuration.md#extra-usage) and [troubleshooting](troubleshooting.md#quota).
+Anthropic's [login help page](https://support.claude.com/en/articles/13189465-log-in-to-your-claude-account) says it "reserves the right to draw use of such third-party tools from usage credits rather than subscription limits". The bridge runs the unmodified Claude Code CLI under your own login, but Anthropic decides what counts as a third-party tool, so a request it classes that way can be billed to usage credits if your plan has them on.
+
+When your plan limit runs out, the bridge stops the request instead of letting usage credits pay, unless you set `allowExtraUsage: true`. Even with that set, a request stops when the plan limit is reached and usage credits are off or empty, because there is nothing to pay with, and nothing is billed. See [Usage credits](configuration.md#usage-credits) and [troubleshooting](troubleshooting.md#quota).

@@ -1,7 +1,7 @@
 [
   {
     "file": "src/config.ts",
-    "text": "Also ask for the one-million-token window on the models where it is plan gated or paid by Extra Usage.",
+    "text": "Also ask for the one-million-token window on the models where it is plan gated or paid by usage credits.",
     "reason": "BridgeConfig field doc: editors show it from the published lib/index.d.ts, which consumers read instead of the README."
   },
   {
@@ -16,7 +16,7 @@
   },
   {
     "file": "src/config.ts",
-    "text": "Let Extra Usage pay for requests. Off by default: one it would pay for stops with a non-retryable error naming the plan's reset.",
+    "text": "Let usage credits pay for requests. Off by default: one it would pay for stops with a non-retryable error naming the plan's reset.",
     "reason": "BridgeConfig field doc: editors show it from the published lib/index.d.ts, which consumers read instead of the README."
   }
 ]

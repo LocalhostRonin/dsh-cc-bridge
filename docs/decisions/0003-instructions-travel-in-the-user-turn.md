@@ -4,7 +4,7 @@
 
 The harness sends system messages: its own instructions to the model. The CLI has a system prompt, either its `claude_code` preset or a replacement, and the SDK lets a caller append to it.
 
-The obvious mapping is to pass the harness's system messages as the CLI's system prompt. The notes of the Pi bridge this project follows report that on a plan login the same harness text failed when sent in the system prompt, and passed when moved into a user message. The failure was a refusal or a charge to Extra Usage. The behaviour is reported there, not reproduced by a test in this repository.
+The obvious mapping is to pass the harness's system messages as the CLI's system prompt. The notes of the Pi bridge this project follows report that on a plan login the same harness text failed when sent in the system prompt, and passed when moved into a user message. The failure was a refusal or a charge to usage credits (formerly Extra Usage). The behaviour is reported there, not reproduced by a test in this repository.
 
 ## Decision
 

@@ -47,19 +47,19 @@ The bridge never retries a result. dsh decides what to retry from the error code
 
 ## QUOTA
 
-Code `QUOTA`. dsh's default policy does not retry it, and the bridge raises it on purpose, because a retry could bill Extra Usage. Several different situations give this code. The message text tells them apart.
+Code `QUOTA`. dsh's default policy does not retry it, and the bridge raises it on purpose, because a retry could bill usage credits (formerly Extra Usage). Several different situations give this code. The message text tells them apart.
 
 | Message begins | Meaning |
 |---|---|
-| `Extra Usage is paying for this request instead of your plan, so it was stopped` | The request was being paid by Extra Usage and `allowExtraUsage` is off. |
-| `Your plan limit is reached and Extra Usage is on, so this request would bill Extra Usage` | The plan limit is hit and Extra Usage would pay. Stopped before anything was billed. |
-| `Your plan limit is reached and Extra Usage is off or empty, so nothing was billed` | The plan limit is hit and nothing can pay. This stops even with `allowExtraUsage: true`. |
-| `Claude refused the request with "You're out of extra usage" (HTTP 400)` | Anthropic's own refusal. It usually means the plan limit is reached and Extra Usage is off or empty. It can also mean Anthropic treated the request as third-party use. |
+| `Usage credits are paying for this request instead of your plan, so it was stopped` | The request was being paid by usage credits and `allowExtraUsage` is off. |
+| `Your plan limit is reached and usage credits are on, so this request would bill usage credits` | The plan limit is hit and usage credits would pay. Stopped before anything was billed. |
+| `Your plan limit is reached and usage credits are off or empty, so nothing was billed` | The plan limit is hit and nothing can pay. This stops even with `allowExtraUsage: true`. |
+| `Claude refused the request with "You're out of extra usage" (HTTP 400)` | Anthropic's own refusal. It usually means the plan limit is reached and usage credits are off or empty; Anthropic's text still uses the old name, Extra Usage. It can also mean Anthropic treated the request as third-party use. |
 | `Claude Code stopped on a usage or credit limit, and the request was not retried because a retry could bill` | Claude Code reported a usage or credit limit (HTTP 402, or wording such as "You've hit your weekly limit", "usage limit reached", "credit balance is too low", "requires usage credits"). |
 
 What to do depends on the cause:
 
-- For the first two rows, wait for the reset the message names, or set `allowExtraUsage: true` if you accept Extra Usage billing.
+- For the first two rows, wait for the reset the message names, or set `allowExtraUsage: true` if you accept usage credit charges.
 - For the third row, wait for the reset. `allowExtraUsage` cannot help.
 - The message names the plan's reset time in local time when the CLI reported one. Otherwise it says the time was not reported.
 - When the reset time is known and in the future, the bridge also refuses new requests until then. That message says `No request was started and nothing was billed for this one.` A weekly limit that belongs to one model family refuses only that family. The hold is kept in memory; reloading the plugin clears it.

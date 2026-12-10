@@ -6,10 +6,10 @@ The bridge reads four options. Everything else it decides for itself, and those 
 
 | Option | Type | Default | Effect |
 |---|---|---|---|
-| `longContext` | boolean | `false` | Also ask for the one-million-token window on the models where it is plan gated or paid by Extra Usage. |
+| `longContext` | boolean | `false` | Also ask for the one-million-token window on the models where it is plan gated or paid by usage credits (formerly Extra Usage). |
 | `pathToClaudeCodeExecutable` | string | unset: the CLI bundled with the Agent SDK | Run a different `claude` binary. `PATH` is never consulted. |
 | `cwd` | string | the dsh process's working directory | Working directory of the CLI child. It is part of the session fingerprint, so changing it starts a fresh session. |
-| `allowExtraUsage` | boolean | `false` | Let Extra Usage pay for requests. See [Extra Usage](#extra-usage). |
+| `allowExtraUsage` | boolean | `false` | Let usage credits pay for requests. See [Usage credits](#usage-credits). |
 
 An example with every option:
 
@@ -18,8 +18,8 @@ An example with every option:
   name: 'dsh-cc-bridge'
   config:
     # Also ask for the 1M window on Opus 4.6 and Sonnet 4.6, where it is plan
-    # gated or paid by Extra Usage. Opus 4.6 is free on Max but not on Pro;
-    # Sonnet 4.6 needs Extra Usage. Fable 5.2, Fable 5, Opus 5.5, Opus 5, 4.8
+    # gated or paid by usage credits. Opus 4.6 is free on Max but not on Pro;
+    # Sonnet 4.6 needs usage credits. Fable 5.2, Fable 5, Opus 5.5, Opus 5, 4.8
     # and 4.7, Sonnet 5 and 5.5 and Haiku 5.5 get 1M without this.
     # Haiku 4.5 stays at 200K.
     longContext: false
@@ -28,7 +28,7 @@ An example with every option:
     pathToClaudeCodeExecutable: /home/you/.local/bin/claude
     # Working directory for the CLI child. Defaults to the harness process's.
     cwd: /home/you/project
-    # Let Extra Usage pay for requests. Off by default.
+    # Let usage credits pay for requests. Off by default.
     allowExtraUsage: false
 ```
 
@@ -75,21 +75,21 @@ The levels and defaults were measured on Claude Code CLI 2.1.336, not copied fro
 
 ### Long context
 
-**Long context.** Where the one-million-token window costs nothing extra it is on by default; where it is plan gated or paid by Extra Usage it is opt-in through `longContext`; and it is never for Haiku 4.5.
+**Long context.** Where the one-million-token window costs nothing extra it is on by default; where it is plan gated or paid by usage credits it is opt-in through `longContext`; and it is never for Haiku 4.5.
 
-The by-default rows were measured with Extra Usage off on the plans tested. The Haiku 5.5 row rests on the CLI's own model catalogue and a probe that sent no prompt over 200K, so it is the least tested. A one-million-token request that Extra Usage would pay for is still stopped by the guard below unless `allowExtraUsage` is set.
+The by-default rows were measured with usage credits off on the plans tested, except Fable 5, whose 1M window rests on one request on a Max-tier-or-higher plan with credits not in use. The Haiku 5.5 row rests on the CLI's own model catalogue and a probe that sent no prompt over 200K, so it is the least tested. A one-million-token request that usage credits would pay for is still stopped by the guard below unless `allowExtraUsage` is set.
 
-## Extra Usage
+## Usage credits
 
-Extra Usage is Anthropic's pay-per-token overflow for plan limits. The bridge exists to keep usage on the plan, so by default it refuses to let Extra Usage pay.
+Usage credits (formerly Extra Usage) are Anthropic's prepaid, pay-per-token overflow for plan limits. You buy a balance in Settings > Usage on claude.ai, or with `/usage-credits` in Claude Code, and it is billed at standard API rates, up to a monthly spend limit if you set one. The bridge exists to keep usage on the plan, so by default it refuses to let usage credits pay.
 
-Unless you set `allowExtraUsage: true`, a request that Extra Usage is paying for, or would pay for because the plan limit is reached, is stopped with a non-retryable `QUOTA` error. The message names the plan's reset time when the CLI reports one. When the reset time is known and still in the future, new requests are refused until then. A weekly limit that belongs to one model family (Opus, Sonnet or Fable) refuses only that family.
+Unless you set `allowExtraUsage: true`, a request that usage credits are paying for, or would pay for because the plan limit is reached, is stopped with a non-retryable `QUOTA` error. The message names the plan's reset time when the CLI reports one. When the reset time is known and still in the future, new requests are refused until then. A weekly limit that belongs to one model family (Opus, Sonnet or Fable) refuses only that family.
 
-The refusal rests on the last state the bridge saw. A reset earlier than reported, or Extra Usage changed by hand, is not noticed until the reported reset passes or the plugin reloads. The refusal is held in memory per plugin instance.
+The refusal rests on the last state the bridge saw. A reset earlier than reported, or usage credits changed by hand, is not noticed until the reported reset passes or the plugin reloads. The refusal is held in memory per plugin instance.
 
-`allowExtraUsage: true` lets Extra Usage pay. It does not remove the stop when the plan limit is reached and Extra Usage is off or empty: there is nothing to pay with, so the request is stopped and nothing is billed.
+`allowExtraUsage: true` lets usage credits pay. It does not remove the stop when the plan limit is reached and usage credits are off or empty: there is nothing to pay with, so the request is stopped and nothing is billed.
 
-Anthropic's own "You're out of extra usage" refusal (HTTP 400) also ends the turn with a `QUOTA` error. It carries no reset time, so the bridge records no hold: the next request is tried again. See [troubleshooting](troubleshooting.md#quota).
+Anthropic's own "You're out of extra usage" refusal (HTTP 400, its server text still uses the old name) also ends the turn with a `QUOTA` error. It carries no reset time, so the bridge records no hold: the next request is tried again. See [troubleshooting](troubleshooting.md#quota).
 
 ## What the child runs with
 

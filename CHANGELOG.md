@@ -22,6 +22,7 @@ Changes since Shane Conner's original [dsh-claude-bridge](https://github.com/sha
 
 ### Changed
 
+- Docs and messages use Anthropic's current name for Extra Usage, usage credits. The `allowExtraUsage` option keeps its name.
 - The prompt is rendered as tagged text (`<dsh_instructions>`, `<conversation>`, `<user>`, `<assistant>`, `<tool_call>`, `<tool_result>`) instead of `Human:` and `Assistant:` lines, so the model can tell dsh's instructions, your words and tool results apart. Tag-like text in a message is escaped.
 - Every query now asks the CLI for summarized thinking, so reasoning streams on every model, not only when an effort level is sent.
 - Each model gets a context window from measured behaviour. Models where the one-million-token window costs nothing extra now get it with no setting. `longContext` is now only for Opus 4.6 and Sonnet 4.6, and Haiku 4.5 stays at 200K.

@@ -6,7 +6,7 @@
  * src/adapter.ts, and its options hold the keys of BridgeConfig.
  * docs/how-it-works.md: its image paragraph holds the limits of src/images.ts and the image tiers of src/models.ts, its table of
  * reasons holds the FreshReason of src/continuity.ts, and its interrupt wait holds the one in src/session.ts.
- * docs/troubleshooting.md: it names every error code the source raises.
+ * docs/troubleshooting.md: it names every error code the source raises, and its QUOTA table quotes how each message of src/billing.ts begins.
  * docs/development.md: it names every npm script.
  * Every session log line the README or the docs show is a line describePlan prints.
  * Every relative link in the Markdown files, written as Markdown or as an HTML href, src or srcset, points at a file, and at a heading that exists in it.
@@ -17,6 +17,7 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, IMAGE_OFFLOAD_REQUIRED_CODE, QUOTA_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
+import { OUT_OF_EXTRA_USAGE_MESSAGE, decide } from '../src/billing.ts'
 import { describePlan, fresh } from '../src/continuity.ts'
 import { MODELS, imageTierFor } from '../src/models.ts'
 import { MAX_REQUEST_IMAGES, MAX_REQUEST_IMAGE_BASE64_BYTES, REQUEST_IMAGE_BYTES } from '../src/images.ts'
@@ -421,6 +422,29 @@ test('troubleshooting names every error code the source raises', () => {
 test('an error code the document does not name is reported', () => {
   assert.deepEqual(codeProblems(TROUBLESHOOTING.replaceAll('`STREAM_CLOSED`', 'STREAM_CLOSED'), raisedCodes()), ['the document does not name STREAM_CLOSED'])
   assert.deepEqual(codeProblems(TROUBLESHOOTING, [...raisedCodes(), 'SOMETHING_NEW']), ['the document does not name SOMETHING_NEW'])
+})
+
+/** The messages the billing guard writes itself, as the QUOTA table must quote them. The CLI's and the API's own texts are not the bridge's to change. */
+const billingMessages = () => [
+  ...['billed', 'would-bill', 'exhausted'].map(state => decide(state, false, undefined).message),
+  OUT_OF_EXTRA_USAGE_MESSAGE,
+]
+
+const quotaMessageProblems = (document, messages) => {
+  const section = expectMatch(document, /\n## QUOTA\n([\s\S]*?)\n## /, 'the QUOTA section')
+  const quoted = [...section.matchAll(/^\| `([^`]+)` \|/gm)].map(found => found[1])
+  return messages.filter(message => !quoted.some(start => message.startsWith(start)))
+    .map(message => `the QUOTA table does not quote how "${message.slice(0, 48)}" begins`)
+}
+
+test('the QUOTA table quotes how every billing message begins', () => {
+  assert.equal(billingMessages().length, 4)
+  assert.deepEqual(quotaMessageProblems(TROUBLESHOOTING, billingMessages()), [])
+})
+
+test('a QUOTA row that no longer matches the billing message is reported', () => {
+  assert.deepEqual(quotaMessageProblems(mutatedTroubleshooting(['`Usage credits are paying for this request', '`Extra Usage is paying for this request']), billingMessages()),
+    ['the QUOTA table does not quote how "Usage credits are paying for this request instea" begins'])
 })
 
 /** Every reason a call can go fresh, from the FreshReason type: a plain reason is named in backticks, a templated one by its prefix. */
