@@ -9,13 +9,14 @@
  * docs/troubleshooting.md: it names every error code the source raises, and its QUOTA table quotes how each message of src/billing.ts begins.
  * docs/development.md: it names every npm script.
  * Every session log line the README or the docs show is a line describePlan prints.
+ * Every page of docs/ that mentions usage credits says "(formerly Extra Usage)" at its first mention.
  * Every relative link in the Markdown files, written as Markdown or as an HTML href, src or srcset, points at a file, and at a heading that exists in it.
  */
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
-import { dirname, join, relative, resolve } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, IMAGE_OFFLOAD_REQUIRED_CODE, QUOTA_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
 import { OUT_OF_EXTRA_USAGE_MESSAGE, decide } from '../src/billing.ts'
 import { describePlan, fresh } from '../src/continuity.ts'
@@ -584,4 +585,29 @@ test('a link to a missing file or a missing heading is reported', () => {
     ['README.md links to assets/banner-dark.png, which does not exist'])
   assert.deepEqual(linkProblems('docs/how-it-works.md', mutatedHowItWorks(['(decisions/)', '(decision/)'])),
     ['docs/how-it-works.md links to decision/, which does not exist'])
+})
+
+const docsPages = () => markdownFiles().filter(file => file.startsWith(`docs${sep}`))
+
+/** Anthropic renamed Extra Usage to usage credits, so a reader who knows only the old name must meet it at the first mention on each page. */
+const creditNameProblems = (file, text) => {
+  const first = /usage[- ]credits/i.exec(text)
+  if (first === null || /^usage credits \(formerly Extra Usage\)/i.test(text.slice(first.index))) return []
+  return [`${file} first mentions usage credits as "${text.slice(first.index, first.index + 40)}", without "(formerly Extra Usage)" right after it`]
+}
+
+test('the first mention of usage credits on every docs page says "(formerly Extra Usage)"', () => {
+  const pages = docsPages()
+  assert.ok(pages.length >= 13, `only ${pages.length} docs pages found`)
+  assert.ok(pages.filter(file => /usage[- ]credits/i.test(read(file))).length >= 7, 'fewer docs pages mention usage credits than before')
+  for (const file of pages) assert.deepEqual(creditNameProblems(file, read(file)), [])
+})
+
+test('a docs page that first mentions usage credits without the old name is reported', () => {
+  assert.deepEqual(creditNameProblems('docs/a.md', 'The usage-credits guard, and later usage credits (formerly Extra Usage).\n'),
+    ['docs/a.md first mentions usage credits as "usage-credits guard, and later usage cre", without "(formerly Extra Usage)" right after it'])
+  assert.deepEqual(creditNameProblems('docs/a.md', 'Paid by usage credits, not by usage credits (formerly Extra Usage).\n'),
+    ['docs/a.md first mentions usage credits as "usage credits, not by usage credits (for", without "(formerly Extra Usage)" right after it'])
+  assert.deepEqual(creditNameProblems('docs/a.md', 'Usage credits (formerly Extra Usage) first, usage credits later.\n'), [])
+  assert.deepEqual(creditNameProblems('docs/a.md', 'No mention here.\n'), [])
 })

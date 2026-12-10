@@ -38,7 +38,7 @@ All tests are in `tests/`, grouped by what they pin:
 | `adapter.test.mjs` | The adapter end to end, with the CLI replaced by a fake. A real MCP client drives the tool server the adapter builds, through the same handler and tool-use id pairing the CLI uses. |
 | `session.test.mjs`, `tools.test.mjs` | Parking, delivery and waiting, close order; the MCP tool server. |
 | `continuity.test.mjs` | The session record: fingerprint, history comparison, plan and reason, how CLI messages are read. |
-| `billing.test.mjs`, `failure.test.mjs` | The usage-credits guard, and how CLI error results become dsh error codes. |
+| `billing.test.mjs`, `failure.test.mjs` | The guard for usage credits (formerly Extra Usage), and how CLI error results become dsh error codes. |
 | `models.test.mjs`, `images.test.mjs` | The model catalogue, windows and effort levels; image sizing, limits and rendering. |
 | `interleavings.test.mjs` | Property tests over event orderings (see below). |
 | `replay.test.mjs`, `sdk-wire.test.mjs`, `fakequery.test.mjs` | Recorded SDK streams replayed through the adapter, the SDK's wire fields held against the installed SDK, and the fake CLI held to the recorded wire. |
