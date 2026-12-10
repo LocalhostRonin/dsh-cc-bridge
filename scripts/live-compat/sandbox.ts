@@ -2,7 +2,9 @@
  * Everything on disk and in the process table: one run directory under the temp dir, one sandbox per dsh version inside
  * it, installs, the bridge tarball, and the guards that keep the run off a developer's own dsh. Setup and teardown are
  * idempotent: a run that died leaves a directory whose owner is dead, and the next run's sweep removes it with its
- * process group and its CLI transcripts. Nothing is signalled or removed that is not proven to be this run's own.
+ * process group and its CLI transcripts. The process groups a live run started are ended through their handles (group.ts);
+ * the sweep is the one place the process table decides what may be signalled, and nothing is signalled or removed that it
+ * does not prove to be a dead run's own.
  */
 
 import { execFile, spawnSync } from 'node:child_process'
@@ -34,14 +36,15 @@ export interface Sandbox {
 }
 
 /**
- * A process group a run started and the proof that it is still that group: its id (the leader's pid), the time the leader
- * started, and the sandbox directory that every process of the run has in its command line or as its working directory.
- * A pid is reused after a reboot or a wrap, so the id alone says nothing about who holds it now.
+ * What a run writes down about a process group it started, for the sweep of a run that died: its id (the leader's pid), the
+ * sandbox directory that every process of the run has in its command line or as its working directory, and the time the
+ * leader started when the process table could say. A pid is reused after a reboot or a wrap, so the id alone says nothing
+ * about who holds it later, and a claim with no start time is not enough to signal a group whose leader is alive.
  */
 export interface GroupClaim {
   readonly pgid: number
-  readonly start: string
   readonly root: string
+  readonly start?: string
 }
 
 /** What a run leaves behind that a later run must be able to find: its process groups and its CLI transcript directories. */
@@ -109,7 +112,7 @@ const ownerFile = (runDir: string): string => join(runDir, OWNER_FILE)
 const claimOf = (value: unknown, runDir: string): GroupClaim | undefined => {
   if (typeof value !== 'object' || value === null) return undefined
   const { pgid, start, root } = value as Record<string, unknown>
-  const known = typeof pgid === 'number' && Number.isInteger(pgid) && pgid > 1 && typeof start === 'string' && typeof root === 'string'
+  const known = typeof pgid === 'number' && Number.isInteger(pgid) && pgid > 1 && (start === undefined || typeof start === 'string') && typeof root === 'string'
   return known && dirname(root) === runDir ? { pgid, start, root } : undefined
 }
 
@@ -184,8 +187,8 @@ export type Ownership =
 
 /**
  * Whether the processes now holding a group id are the claim's. A group with no member is gone. With its leader alive, the
- * leader must have started when the claim says and carry the sandbox directory in its command line: a reused id fails
- * the first and an unrelated process the second. With the leader gone (its children outlive it), every remaining member
+ * claim must say when the leader started, the leader must have started then, and carry the sandbox directory in its command
+ * line: a reused id fails the second and an unrelated process the third. With the leader gone (its children outlive it), every remaining member
  * must carry the directory in its command line or work inside it. Anything else is unproven, and unproven is never signalled.
  */
 export const ownershipOf = (claim: GroupClaim, processes: readonly Member[], workingDirectory: (pid: number) => string | undefined): Ownership => {
@@ -193,35 +196,12 @@ export const ownershipOf = (claim: GroupClaim, processes: readonly Member[], wor
   if (members.length === 0) return { proven: true, alive: false }
   const leader = members.find(member => member.pid === claim.pgid)
   if (leader !== undefined) {
+    if (claim.start === undefined) return { proven: false, why: `no start time was recorded for pid ${leader.pid}, so a reused group id cannot be ruled out` }
     if (leader.start !== claim.start) return { proven: false, why: `pid ${leader.pid} started ${leader.start}, not ${claim.start}: the group id was reused` }
     return names(leader.command, claim.root) ? { proven: true, alive: true } : { proven: false, why: `the leader's command line does not name ${claim.root}` }
   }
   const stranger = members.find(member => !names(member.command, claim.root) && !within(workingDirectory(member.pid), claim.root))
   return stranger === undefined ? { proven: true, alive: true } : { proven: false, why: `pid ${stranger.pid} (${stranger.command.slice(0, 60)}) neither runs from nor works in ${claim.root}` }
-}
-
-export type Claimed =
-  | { readonly kind: 'claim'; readonly claim: GroupClaim }
-  | { readonly kind: 'gone' }
-  | { readonly kind: 'unproven'; readonly why: string }
-
-/**
- * The claim on the group a run has just started with `pgid` as its leader and `root` in its command line, made from one read
- * of the process table and held to the same proof a later signal is. `gone` means the table, which does list this process,
- * has no process of that group: the leader left before it could be read, and nothing of the group can remain. Anything
- * else that is not a proven group is `unproven`, and a caller never goes on with a group it could not claim.
- */
-export const claimLeader = (pgid: number, root: string, table: () => Member[] | undefined = liveProcesses): Claimed => {
-  const processes = table()
-  if (processes === undefined) return { kind: 'unproven', why: 'the process table could not be read' }
-  if (!processes.some(member => member.pid === process.pid)) return { kind: 'unproven', why: 'the process table does not list this process, so it is not a table to prove anything from' }
-  const leader = processes.find(member => member.pid === pgid && member.pgid === pgid)
-  if (leader === undefined) {
-    return processes.some(member => member.pgid === pgid) ? { kind: 'unproven', why: `the leader of group ${pgid} is not in the process table, though other members are` } : { kind: 'gone' }
-  }
-  const claim: GroupClaim = { pgid, start: leader.start, root }
-  const owned = ownershipOf(claim, processes, cwdOf)
-  return owned.proven ? { kind: 'claim', claim } : { kind: 'unproven', why: owned.why }
 }
 
 export type Signalled = 'sent' | 'gone' | { readonly refused: string }

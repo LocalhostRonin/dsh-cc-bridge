@@ -108,10 +108,12 @@ const executeVersion = async (context: Context, index: number, version: string):
   if (live) await addBridge(sandbox, context.tarball as string, context.interrupt)
   const facts = factsOf(REPO, sandbox, version, live)
 
-  const dsh = await startDsh(sandbox, claim => { runDir.addGroup(claim) }, live)
-  const stopped = { exitCode: null as number | null, stderr: '', groupRefused: undefined as string | undefined }
-  const withdrawDsh = teardown.add(async () => { await dsh.stop() })
   const notes: string[] = []
+  const dsh = startDsh(sandbox, teardown, claim => {
+    runDir.addGroup(claim)
+    if (claim.start === undefined) notes.push('the owner file has no start time for dsh\'s group (the process table could not say it), so a later sweep would leave that group alone')
+  }, live)
+  const stopped = { exitCode: null as number | null, stderr: '' }
   let loaded: Trace['loaded']
   let played: Awaited<ReturnType<typeof play>> = { steps: [], stoppedBecause: undefined, budgetExceeded: undefined }
   console.log(`dsh ${version}: running ${plannedRequests(scenario)} planned requests`)
@@ -127,7 +129,6 @@ const executeVersion = async (context: Context, index: number, version: string):
     played = { steps: played.steps, stoppedBecause: (error as Error).message, budgetExceeded: undefined }
   } finally {
     Object.assign(stopped, await dsh.stop())
-    withdrawDsh()
   }
   const evidence = live ? readEvidence(projectsDir(), sandbox.work) : undefined
   sandboxCleanup()
@@ -147,7 +148,6 @@ const executeVersion = async (context: Context, index: number, version: string):
   const cancelled = trace.steps.find(step => step.holdersAtCancel !== undefined)
   if (cancelled !== undefined) notes.push(`CLI processes under dsh at the moment of the cancel: ${cancelled.holdersAtCancel}; commands in its process tree: ${cancelled.processesAtCancel?.join(', ') ?? 'not read'}`)
   if (stopped.exitCode !== 0) notes.push(`dsh exited with ${stopped.exitCode ?? 'a signal'}`)
-  if (stopped.groupRefused !== undefined) notes.push(`dsh's process group was left alone: ${stopped.groupRefused}`)
   if (stopped.stderr.trim() !== '') notes.push(`dsh stderr, last part: ${stopped.stderr.trim().slice(-NOTE_LIMIT)}`)
   notes.push(...all.otherLogs.map(line => `dsh log: ${line.replaceAll(/\s+/g, ' ').slice(0, NOTE_LIMIT)}`))
   const requests = new Set(evidence?.sessions.flatMap(session => [...session.requests.keys()]))

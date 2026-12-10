@@ -5,8 +5,10 @@
  * `resume-after-cancel` (the call after a cancel resumes), `no-cancel` (the cancel is ignored and the reply ends), `garbage`
  * (a line on fd 3 that is not an event), `bash-tool` (the tool round asks to run `bash`, not `read`), `loop-tools` (a tool step
  * goes on making tool rounds until it is cancelled), `ignore-eof` (closing its input does not end it, and a `sleep` in its
- * process group outlives it, as a CLI under a stuck dsh would). FAKE_DSH_WRITES_INTO_HOME=1 makes it keep writing files into DSH_HOME, as
- * a real dsh does while it runs.
+ * process group outlives it, as a CLI under a stuck dsh would), `leaves-child` (closing its input ends it, but a `sleep` it started in
+ * its group outlives it, as a CLI under a dsh that crashed would), `stall-boot`, `stall-initialize` and `stall-session-new` (it
+ * stops answering at that point and writes a file named `stalled` into its working directory, so a test can send a signal while
+ * the harness is waiting there). FAKE_DSH_WRITES_INTO_HOME=1 makes it keep writing files into DSH_HOME, as a real dsh does while it runs.
  */
 
 import { spawn } from 'node:child_process'
@@ -20,6 +22,12 @@ const DELTAS = 400
 const WRITE_DIRS = 20
 const LOOP_ROUNDS = 40
 const tool = flaw === 'bash-tool' ? 'bash' : 'read'
+
+const stalls = at => {
+  if (flaw !== `stall-${at}`) return false
+  writeFileSync(join(process.cwd(), 'stalled'), at)
+  return true
+}
 
 const observe = event => writeSync(3, `${JSON.stringify(event)}\n`)
 const send = message => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
@@ -142,9 +150,11 @@ if (flaw === 'ignore-eof') {
   keepAlive()
 }
 
-observe({ t: 'observer-up' })
+if (!stalls('boot')) observe({ t: 'observer-up' })
 createInterface({ input: process.stdin }).on('line', async line => {
   const message = JSON.parse(line)
+  if (message.method === 'initialize' && stalls('initialize')) return
+  if (message.method === 'session/new' && stalls('session-new')) return
   if (message.method === 'session/cancel') {
     cancelled = true
   } else if (message.method === undefined) {
@@ -153,5 +163,6 @@ createInterface({ input: process.stdin }).on('line', async line => {
     send({ id: message.id, result: await methods[message.method](message.params) })
   }
 }).on('close', () => {
+  if (flaw === 'leaves-child') spawn('sleep', ['60'], { stdio: 'ignore' })
   if (flaw !== 'ignore-eof') process.exit(0)
 })

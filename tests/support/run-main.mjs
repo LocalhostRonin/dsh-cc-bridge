@@ -1,18 +1,27 @@
 #!/usr/bin/env node
 /**
  * Runs the live-compat main in its own process against a fake dsh, so a test can interrupt it, and see what a run leaves
- * behind. The install of dsh is the one thing replaced: HARNESS_INSTALL_FAILS=1 makes it fail, as a registry that is down does.
+ * behind. The install of dsh is the one thing replaced: HARNESS_INSTALL_FAILS=1 makes it fail, as a registry that is down does,
+ * and HARNESS_INSTALL_STALLS=1 makes it a child process (with the sandbox in its command line) that only the abort signal ends.
  */
 
+import { execFile } from 'node:child_process'
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { main } from '../../scripts/live-compat/main.ts'
+
+const run = promisify(execFile)
 
 const FAKE_DSH = join(import.meta.dirname, 'fake-dsh.mjs')
 
 const installer = {
-  installDsh: async sandbox => {
+  installDsh: async (sandbox, _version, signal) => {
     if (process.env.HARNESS_INSTALL_FAILS === '1') throw new Error('npm install of @deepseek-ai/dsh failed: the registry is down')
+    if (process.env.HARNESS_INSTALL_STALLS === '1') {
+      writeFileSync(join(sandbox.root, 'installing'), '')
+      await run(process.execPath, ['-e', 'setTimeout(() => {}, 60000)', join(sandbox.root, 'install')], { signal })
+    }
     mkdirSync(join(sandbox.dshRoot, 'node_modules', '.bin'), { recursive: true })
     writeFileSync(sandbox.dshBin, `#!/bin/sh\nexec "${process.execPath}" "${FAKE_DSH}" "$@"\n`)
     chmodSync(sandbox.dshBin, 0o755)

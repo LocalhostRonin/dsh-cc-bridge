@@ -5,13 +5,13 @@
  * surface lives: the profile name, the `session/*` methods, and the observer's event names.
  */
 
-import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import type { Readable } from 'node:stream'
 import { parseAcpLine, parseModelOptions, parseObserverLine } from './events.ts'
 import type { AcpMessage, ModelOptions, ObserverEvent, ParseError } from './events.ts'
-import { claimLeader, descendantsOf, killGroup, liveProcesses, processTable, signalGroup } from './sandbox.ts'
-import type { GroupClaim, Member, Sandbox } from './sandbox.ts'
+import { leadGroup, reapedWithin } from './group.ts'
+import { descendantsOf, liveProcesses, processTable } from './sandbox.ts'
+import type { GroupClaim, Member, Sandbox, Teardown } from './sandbox.ts'
 
 export type Seen =
   | { readonly src: 'obs'; readonly event: ObserverEvent }
@@ -22,8 +22,7 @@ const BOOT_LIMIT_MS = 60_000
 const HANDSHAKE_LIMIT_MS = 30_000
 const CLOSE_LIMIT_MS = 10_000
 const EXIT_LIMIT_MS = 15_000
-const CLAIM_ATTEMPTS = 5
-const CLAIM_RETRY_MS = 100
+const REAP_LIMIT_MS = 5_000
 const CLI_COMMAND = 'claude'
 const METHOD_NOT_FOUND = -32601
 
@@ -55,35 +54,41 @@ export interface Dsh {
   cliProcesses(): number | undefined
   /** Every command name in dsh's process tree, for the record of what was and was not recognised. */
   processNames(): string[]
-  /** Closes dsh's input and waits for it to leave; ends its process group if anything of it is left, when that group is proven to be dsh's. */
-  stop(): Promise<{ readonly exitCode: number | null; readonly stderr: string; readonly groupRefused: string | undefined }>
+  /** Closes dsh's input and waits for it to leave, ends its process group if it has not, and says how it left. A second call finds it gone and says the same. */
+  stop(): Promise<{ readonly exitCode: number | null; readonly stderr: string }>
 }
 
 const linesOf = (stream: Readable, onLine: (line: string) => void): void => {
   createInterface({ input: stream }).on('line', onLine)
 }
 
-const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
-
-/** What a test replaces: how the process table is read, and how long `stop` waits for dsh to leave once its input is closed. */
+/** What a test replaces: how the process table is read for the start time written to the owner file, and how long `stop` waits for dsh to leave once its input is closed. */
 export interface DriverSeams {
   readonly processes?: () => Member[] | undefined
   readonly exitLimitMs?: number
 }
 
 /**
- * Starts dsh as the leader of its own process group and returns it only once that group is recorded: the leader's start time is
- * read from the process table (a few tries, for a read that fails once) and held to the proof a later signal needs, then
- * `registerGroup` writes it where a later run's sweep will find it. If that cannot be done dsh is ended by the handle held
- * here (its own pid, which is its group's id) and this throws, so no run goes on with a group that nothing records.
+ * Starts dsh as the leader of its own process group, which the harness owns from that moment: `leadGroup` hands the group to
+ * the teardown (a step that ends it by its handle) and to the owner file, for the sweep of a run that died, before it
+ * returns, and nothing is awaited here between the spawn and the return, so no signal can land in between. The owner file
+ * gets the leader's start time when the process table says it. If either cannot take the group (teardown has begun, the
+ * file cannot be written) dsh is ended at once and this throws.
  */
-export const startDsh = async (sandbox: Sandbox, registerGroup: (claim: GroupClaim) => void, hasCli: boolean, seams: DriverSeams = {}): Promise<Dsh> => {
+export const startDsh = (sandbox: Sandbox, teardown: Pick<Teardown, 'add'>, recordGroup: (claim: GroupClaim) => void, hasCli: boolean, seams: DriverSeams = {}): Dsh => {
   const { processes = liveProcesses, exitLimitMs = EXIT_LIMIT_MS } = seams
-  const child = spawn(sandbox.dshBin, ['--profile', 'acp', '--patch', sandbox.patch], {
-    cwd: sandbox.work, env: sandbox.env, detached: true, stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
+  const group = leadGroup(sandbox.dshBin, ['--profile', 'acp', '--patch', sandbox.patch], { cwd: sandbox.work, env: sandbox.env, stdio: ['pipe', 'pipe', 'pipe', 'pipe'] }, owned => {
+    teardown.add(async () => {
+      owned.end()
+      await reapedWithin(owned, REAP_LIMIT_MS)
+    })
+    try {
+      recordGroup({ pgid: owned.pgid, root: sandbox.root, start: processes()?.find(member => member.pid === owned.pgid)?.start })
+    } catch (error) {
+      throw new Error(`dsh was ended because its process group could not be recorded: ${(error as Error).message}`, { cause: error })
+    }
   })
-  const pid = child.pid
-  if (pid === undefined) throw new Error('dsh did not start')
+  const { child, pgid } = group
 
   const seen: Seen[] = []
   const waiters = new Set<Waiter>()
@@ -93,7 +98,6 @@ export const startDsh = async (sandbox: Sandbox, registerGroup: (claim: GroupCla
   let sessionId: string | undefined
   let guard: ((seen: readonly Seen[]) => boolean) | undefined
   let stderr = ''
-  let exited: { readonly code: number | null } | undefined
 
   const push = (item: Seen): void => {
     seen.push(item)
@@ -151,56 +155,18 @@ export const startDsh = async (sandbox: Sandbox, registerGroup: (claim: GroupCla
     push(parsed.ok ? { src: 'obs', event: parsed.value } : { src: 'error', error: parsed.error })
   })
   child.stderr.on('data', (chunk: Buffer) => { stderr = `${stderr}${chunk.toString()}`.slice(-4000) })
-  const left = new Promise<void>(resolve => {
-    child.once('exit', code => {
-      exited = { code }
-      for (const waiting of pending.values()) waiting.reject(new Error(`dsh exited (code ${code ?? 'none'}) with requests unanswered`))
-      pending.clear()
-      for (const waiter of [...waiters]) waiter.fail(new Error(`dsh exited (code ${code ?? 'none'}) while the harness was waiting`))
-      waiters.clear()
-      resolve()
-    })
+  void group.reaped.then(code => {
+    for (const waiting of pending.values()) waiting.reject(new Error(`dsh exited (code ${code ?? 'none'}) with requests unanswered`))
+    pending.clear()
+    for (const waiter of [...waiters]) waiter.fail(new Error(`dsh exited (code ${code ?? 'none'}) while the harness was waiting`))
+    waiters.clear()
   })
   child.once('error', error => {
     for (const waiting of pending.values()) waiting.reject(error)
     pending.clear()
   })
-
-  const untilLeft = async (): Promise<void> => {
-    let timer: NodeJS.Timeout | undefined
-    const late = new Promise<void>(resolve => { timer = setTimeout(resolve, exitLimitMs) })
-    await Promise.race([left, late])
-    clearTimeout(timer)
-  }
-
-  /** The claim on dsh's group, recorded; undefined when dsh left before it could be read; thrown with the reason when the group cannot be proven. */
-  const recordGroup = async (): Promise<GroupClaim | undefined> => {
-    let why = ''
-    for (let attempt = 1; attempt <= CLAIM_ATTEMPTS; attempt++) {
-      const found = claimLeader(pid, sandbox.root, processes)
-      if (found.kind === 'claim') {
-        registerGroup(found.claim)
-        return found.claim
-      }
-      if (found.kind === 'gone') return undefined
-      why = found.why
-      if (attempt < CLAIM_ATTEMPTS) await sleep(CLAIM_RETRY_MS)
-    }
-    throw new Error(why)
-  }
-  const claim = await recordGroup().catch(async (error: unknown) => {
-    try {
-      process.kill(-pid, 'SIGKILL')
-    } catch {
-      // nothing of the group is left
-    }
-    await untilLeft()
-    throw new Error(`dsh was ended because its process group could not be recorded: ${(error as Error).message}`, { cause: error })
-  })
-  const atExit = (): void => {
-    if (claim !== undefined) signalGroup(claim, 'SIGKILL')
-  }
-  process.once('exit', atExit)
+  // A write that meets dsh already gone (a teardown ended it) fails with EPIPE; its exit settles what was waiting for it.
+  child.stdin.on('error', () => undefined)
 
   const untilSeen: Dsh['untilSeen'] = (test, limitMs, what, from = 0) => new Promise((resolve, reject) => {
     const early = seen.slice(from).find(test)
@@ -208,8 +174,9 @@ export const startDsh = async (sandbox: Sandbox, registerGroup: (claim: GroupCla
       resolve(early)
       return
     }
-    if (exited !== undefined) {
-      reject(new Error(`dsh has exited (code ${exited.code ?? 'none'}), so ${what} will not come`))
+    const life = group.life()
+    if (life.state === 'reaped') {
+      reject(new Error(`dsh has exited (code ${life.code ?? 'none'}), so ${what} will not come`))
       return
     }
     const timer = setTimeout(() => {
@@ -232,7 +199,7 @@ export const startDsh = async (sandbox: Sandbox, registerGroup: (claim: GroupCla
   })
 
   return {
-    pid,
+    pid: pgid,
     seen,
     async start() {
       await untilSeen(item => item.src === 'obs' && item.event.t === 'observer-up', BOOT_LIMIT_MS, 'the observer plugin to load')
@@ -260,15 +227,16 @@ export const startDsh = async (sandbox: Sandbox, registerGroup: (claim: GroupCla
     },
     cancel,
     untilSeen,
-    cliProcesses: () => (hasCli ? descendantsOf(processTable(), pid).filter(row => row.comm === CLI_COMMAND).length : undefined),
-    processNames: () => [...new Set(descendantsOf(processTable(), pid).map(row => row.comm))].sort(),
+    cliProcesses: () => (hasCli ? descendantsOf(processTable(), pgid).filter(row => row.comm === CLI_COMMAND).length : undefined),
+    processNames: () => [...new Set(descendantsOf(processTable(), pgid).map(row => row.comm))].sort(),
     async stop() {
-      if (sessionId !== undefined && exited === undefined) await request('session/close', { sessionId }, CLOSE_LIMIT_MS).catch(() => undefined)
+      if (sessionId !== undefined && group.life().state === 'running') await request('session/close', { sessionId }, CLOSE_LIMIT_MS).catch(() => undefined)
       child.stdin.end()
-      if (exited === undefined) await untilLeft()
-      const groupRefused = claim === undefined ? undefined : await killGroup(claim)
-      process.off('exit', atExit)
-      return { exitCode: exited?.code ?? null, stderr, groupRefused }
+      await reapedWithin(group, exitLimitMs)
+      group.end()
+      await reapedWithin(group, REAP_LIMIT_MS)
+      const life = group.life()
+      return { exitCode: life.state === 'reaped' ? life.code : null, stderr }
     },
   }
 }
