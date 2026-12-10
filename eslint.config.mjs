@@ -109,6 +109,23 @@ export default defineConfig(
     },
   },
   {
+    files: ['scripts/**/*.ts'],
+    extends: [js.configs.recommended, tseslint.configs.strictTypeChecked],
+    languageOptions: {
+      parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname },
+    },
+    linterOptions: { noInlineConfig: true, reportUnusedDisableDirectives: 'error' },
+    plugins: { local: { rules: { 'no-stacked-doc-blocks': noStackedDocBlocks } } },
+    rules: {
+      'local/no-stacked-doc-blocks': 'error',
+      eqeqeq: 'error',
+      '@typescript-eslint/switch-exhaustiveness-check': 'error',
+      '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^_', caughtErrorsIgnorePattern: '^_' }],
+      '@typescript-eslint/restrict-template-expressions': ['error', { allowNumber: true }],
+      '@typescript-eslint/no-confusing-void-expression': ['error', { ignoreArrowShorthand: true }],
+    },
+  },
+  {
     files: ['tests/**/*.mjs', 'lint/**/*.mjs', 'scripts/**/*.mjs'],
     extends: [js.configs.recommended],
     plugins: { local: { rules: { 'no-stacked-doc-blocks': noStackedDocBlocks } } },

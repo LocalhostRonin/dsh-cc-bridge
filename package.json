@@ -54,19 +54,21 @@
     "@types/node": "^24.0.0",
     "eslint": "10.16.0",
     "fast-check": "4.11.0",
+    "semver": "^7.7.3",
     "typescript": "^5.9.0",
     "typescript-eslint": "8.74.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json --noCheck",
-    "check": "tsc -p tsconfig.json --noEmit",
+    "check": "tsc -p tsconfig.json --noEmit && tsc -p scripts/live-compat/tsconfig.json",
     "lint": "eslint . --max-warnings 0",
     "prepack": "npm run lint && npm run check && npm run test && npm run build",
     "test": "node --experimental-test-module-mocks --test tests/*.test.mjs",
     "coverage": "node scripts/coverage.mjs",
     "coverage:raise": "node scripts/coverage.mjs --raise",
     "coverage:ratchet": "node scripts/coverage.mjs --ratchet",
-    "smoke:live": "node --experimental-test-module-mocks scripts/live-smoke.mjs"
+    "smoke:live": "node --experimental-test-module-mocks scripts/live-smoke.mjs",
+    "test:live-compat": "node scripts/live-compat.mjs"
   },
   "repository": {
     "type": "git",

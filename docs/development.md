@@ -8,7 +8,7 @@ These are the scripts in `package.json`.
 
 | Script | What it does |
 |---|---|
-| `npm run check` | Typechecks `src/` with `tsc --noEmit`. Fails on any error. |
+| `npm run check` | Typechecks `src/` with `tsc --noEmit`, then the live compatibility test's typed core in `scripts/live-compat/`. Fails on any error. |
 | `npm run lint` | Runs ESLint with type-aware rules over `src/`, and lint rules over tests, scripts and the lint rules themselves. Fails on any warning. |
 | `npm test` | Runs every `tests/*.test.mjs` with Node's built-in test runner. It is offline: no network, no Claude login. |
 | `npm run build` | Emits `lib/` from `src/` with `tsc`. |
@@ -16,13 +16,14 @@ These are the scripts in `package.json`.
 | `npm run coverage` | Runs the suite under coverage. Fails if more of `src/` is uncovered than `coverage-floor.json` allows. |
 | `npm run coverage:raise` | Lowers the uncovered counts in `coverage-floor.json` to what the suite just measured. |
 | `npm run coverage:ratchet -- <rev>` | Fails if `coverage-floor.json` allows more uncovered code than it did at `<rev>`. |
-| `npm run smoke:live` | The one opt-in live check. See [the live smoke](#the-live-smoke). |
+| `npm run smoke:live` | The opt-in live check of one tool round. See [the live smoke](#the-live-smoke). |
+| `npm run test:live-compat` | The opt-in live check, per dsh version, that one dsh conversation stays on one Claude Code session. See [the live compatibility test](#the-live-compatibility-test). |
 
 `lib/` is committed because dsh loads the compiled plugin from it. CI runs `npm run build` and fails if that changes any tracked file, so after a change to `src/` run the build and commit `lib/` with it.
 
 ## What the gates check
 
-- **Types.** `check` covers `src/` only. Tests import `src/*.ts` directly, using Node's built-in type stripping, so tests do not need a build.
+- **Types.** `check` covers `src/` and `scripts/live-compat/`. Tests import `src/*.ts` directly, using Node's built-in type stripping, so tests do not need a build.
 - **Lint.** `src/` has no comments beyond the exported config docs listed in `lint/comment-allowlist.json`. What a comment would say is pinned in a test whose name states it, and `lint` fails any comment not on the list. Timers and deferrals (`setTimeout`, `setImmediate`, `queueMicrotask` and the like) are banned in `src/`, except the bounded wait in `withTimeout` in `src/session.ts`. An ordering race is fixed by fixing the order, not by waiting.
 - **Coverage.** The floor holds how many lines, branches and functions no test reaches, overall and per file. Totals are not held, so deleting covered code is not a drop. The counts only fall: `coverage:raise` lowers them to what was measured, and `coverage:ratchet` rejects a commit whose floor allows more uncovered code than the revision it is held against. `src/config.ts` is type-only and listed as unmeasured; the ratchet refuses a new unmeasured file.
 - **Docs.** `tests/readme.test.mjs` holds facts the docs state to the code: the long-context tiers and the model table against `src/models.ts`, the child environment variables against `src/adapter.ts`, the image limits against `src/images.ts`, the options against `src/config.ts`, the error codes and the reasons a call goes fresh against `src/`, the npm scripts against `package.json`, every session log line against `describePlan`, and every relative link and heading anchor.
@@ -42,6 +43,7 @@ All tests are in `tests/`, grouped by what they pin:
 | `models.test.mjs`, `images.test.mjs` | The model catalogue, windows and effort levels; image sizing, limits and rendering. |
 | `interleavings.test.mjs` | Property tests over event orderings (see below). |
 | `replay.test.mjs`, `sdk-wire.test.mjs`, `fakequery.test.mjs` | Recorded SDK streams replayed through the adapter, the SDK's wire fields held against the installed SDK, and the fake CLI held to the recorded wire. |
+| `live-compat.test.mjs` | The live compatibility test, offline: its rule held to `src/continuity.ts`, every invariant shown failing on a mutant trace, its parsers, its driver against a fake dsh, the record, and the guard on what the README may claim. |
 | `readme.test.mjs`, `lint.test.mjs`, `coverage-floor.test.mjs`, `live-smoke.test.mjs`, `index.test.mjs` | Docs against code, the lint rules, the coverage floor, the guard that keeps the live smoke opt-in, and the plugin entry point. |
 
 `tests/support/` holds the fake CLI, a fake attachment service and the wire-contract helpers. `tests/fixtures/sdk-stream/` holds the recorded streams.
@@ -78,6 +80,35 @@ What it costs: at most three `claude-haiku-5-5` requests on your plan, in a temp
 It prints a PASS or FAIL table and exits 0 when every check passes, 1 on a failure, a billing stop or an error, and 2 when it refuses to run. The checks are: the installed SDK matches the pin, the toolless turn answers and ends with `stop`, no CLI child is left after it, the tool turn calls `echo` once, a child is alive while the round is parked, the answer carries the token, one query served the round, no child is left after `dispose()`, the CLI is the version the SDK bundles, every query ran on the plan login, and there was no billing stop.
 
 The CLI keeps a session transcript for that temporary directory under your Claude config directory. The script prints the path and leaves the file.
+
+## The live compatibility test
+
+`npm run test:live-compat` answers one question for each dsh version: does the bridge keep one dsh conversation on one Claude Code session? For each version it installs dsh in a temporary sandbox, adds the bridge from `npm pack` of this tree, and drives one long-running `dsh --profile acp` (the Agent Client Protocol over stdio, with a real cancel) through a fixed scenario on `claude-haiku-5-5`. It is outside `npm test` and CI, and refuses to run unless `BRIDGE_LIVE_COMPAT=1` is set:
+
+```sh
+BRIDGE_LIVE_COMPAT=1 npm run test:live-compat -- --results-dir <dir>
+BRIDGE_LIVE_COMPAT=1 npm run test:live-compat -- --driver-check --versions 0.2.2-rc.5
+```
+
+| Option | What it does |
+|---|---|
+| `--versions a,b` | The dsh versions, one at a time. Default `0.2.1-rc.2,0.2.2-rc.5,0.2.3-alpha.4`; `BRIDGE_LIVE_COMPAT_VERSIONS` sets the same list. |
+| `--results-dir DIR` | Where `<version>.json`, `<version>.md`, `<version>.trace.json` and `summary.md` go. Default a new directory under the temp directory. |
+| `--driver-check` | Runs the same scenario against a stub provider that makes the rule's decisions. It makes no Claude request and installs no bridge. It shows whether the driver still works on a new dsh version. |
+| `--write-record` | Writes the run into `docs/live-compat.json`, only when every version passed and the tracked tree is clean. |
+| `--keep-transcripts` | Keeps the CLI's transcript directory of the run, which is otherwise removed. |
+
+What it costs: nine requests per version, at most ten, printed before anything runs and counted three ways (the harness's own count of dsh's attempts, a check before each step, and the distinct request ids in the CLI's transcript). A version takes a minute or two, about half of it the dsh install.
+
+The scenario is data in `scripts/live-compat/scenario.ts`: three plain turns, a tool round on a seeded file, a round of two parallel reads, a long reply cancelled after three text deltas, and one more turn. The rule is `scripts/live-compat/rule.ts`: the first call and the call after a cancel start fresh, a call after a clean end resumes, a call after a tool round delivers. The same rule is `planFor` in `src/continuity.ts` and the model in `specs/session-continuity`, and a test holds the first equal to the second. The checks are in `scripts/live-compat/invariants.ts`, named after the model's invariants where one exists: the decisions the bridge logs equal the rule's, the prompts sit in one CLI session per stretch of conversation, a new one after the cancel, each exactly once, no tool result is lost, no CLI process is left after a turn, and every request is one dsh asked for, on Haiku 5.5.
+
+What the harness reads, it reads once, at a boundary. The bridge's decision line, dsh's stream frames and the ACP messages come through a small observer plugin and the stdio pipe. The CLI session id is not in the bridge's log, so the harness reads the CLI's own transcript of its sandbox after dsh has exited, keeps only entry types, request ids, models, prompt text and tool ids, and removes the directory.
+
+Each check ends PASS, FAIL or INCONCLUSIVE. INCONCLUSIVE means the model did not do what the step needs (no parallel calls, a reply that ended before the cancel), so the rule was not exercised; it is never recorded as a pass and a run is never retried on its own. The exit code is 0 when every check passed, 1 on a failure or a broken run, 3 when nothing failed but a check was inconclusive, and 2 when the run refuses to start.
+
+The sandbox holds its own dsh install and `DSH_HOME`, `DSH_AGENTS_HOME` and `XDG_CONFIG_HOME`, and leaves `HOME` alone so the Claude login is the one in use. It never touches `~/.dsh`, `~/.dsh-local` or a running dsh server. A run that died leaves a directory whose owner is gone, and the next run removes it with its process group and its transcripts.
+
+`docs/live-compat.json` is the one record of what passed: dsh version, bridge commit, model, date and the result of each check. Only `--write-record` writes it. A test fails when the README or a docs page says the bridge was tested against more than the record shows. The README's claim has one form, `Tested with dsh 0.2.1-rc.2 and 0.2.2-rc.5 on Claude Haiku 5.5 (commit 0123abc).`, and each peer range of `package.json` must hold a passing version in every alternative and none that failed.
 
 ## The session model
 
