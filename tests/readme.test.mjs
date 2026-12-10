@@ -75,7 +75,7 @@ const tierProblems = document => {
   const tiers = {
     'opt-in': namesIn(expectMatch(sentences.find(sentence => sentence.startsWith('Also ask for the 1M window')) ?? '', /on (.*?), where/, 'the opt-in sentence')),
     default: namesIn(expectMatch(sentences.find(sentence => sentence.endsWith('get 1M without this')) ?? '', /^(.*) get 1M without this$/, 'the default sentence')),
-    none: namesIn(expectMatch(sentences.find(sentence => /stay at 200K\.?$/.test(sentence)) ?? '', /^(.*) stay at 200K/, 'the 200K sentence')),
+    none: namesIn(expectMatch(sentences.find(sentence => /stays? at 200K\.?$/.test(sentence)) ?? '', /^(.*) stays? at 200K/, 'the 200K sentence')),
   }
   const problems = []
   for (const entry of MODELS) {
@@ -172,18 +172,18 @@ test('a model dropped from the tiers is reported', () => {
 })
 
 test('a model the document names and MODELS does not list is reported', () => {
-  const problems = tierProblems(mutatedConfiguration(['Fable 5 and Haiku 4.5 stay', 'Fable 5, Haiku 4.5 and Haiku 9 stay']))
+  const problems = tierProblems(mutatedConfiguration(['# Haiku 4.5 stays at 200K.', '# Haiku 4.5 and Haiku 9 stay at 200K.']))
   assert.deepEqual(problems, ['the document names Haiku 9, which MODELS does not list'])
 })
 
 test('a model in the wrong tier is reported', () => {
-  const problems = tierProblems(mutatedConfiguration(['Fable 5 and Haiku 4.5 stay', 'Fable 5 stay'], ['Opus 4.6 and Sonnet 4.6, where', 'Opus 4.6, Sonnet 4.6 and Haiku 4.5, where']))
-  assert.deepEqual(problems, ['Haiku 4.5 is opt-in in the document; MODELS says none'])
+  const problems = tierProblems(mutatedConfiguration(['Fable 5.2, Fable 5, Opus 5.5', 'Fable 5.2, Opus 5.5'], ['# Haiku 4.5 stays at 200K.', '# Fable 5 and Haiku 4.5 stay at 200K.']))
+  assert.deepEqual(problems, ['Fable 5 is none in the document; MODELS says default'])
 })
 
 test('the Long context paragraph naming a different never set than the none tier is reported', () => {
-  const problems = tierProblems(mutatedConfiguration(['never for Fable 5 and Haiku 4.5', 'never for Fable 5']))
-  assert.deepEqual(problems, ['the Long context paragraph says never Fable 5; MODELS has none for Fable 5, Haiku 4.5'])
+  const problems = tierProblems(mutatedConfiguration(['never for Haiku 4.5', 'never for Haiku 4.5 and Opus 4.6']))
+  assert.deepEqual(problems, ['the Long context paragraph says never Haiku 4.5, Opus 4.6; MODELS has none for Haiku 4.5'])
 })
 
 test('the paragraph names every variable CHILD_ENV starts the child with, at the value set', () => {
@@ -328,8 +328,8 @@ test('a model table cell that differs from MODELS, a missing row or an extra row
     ['claude-opus-4-6 has effort levels "low, medium, high, xhigh, max" in the table; MODELS has "low, medium, high, max"'])
   assert.deepEqual(modelTableProblems(mutatedConfiguration(['| medium | by default | 2000 px |\n| Opus 5.5', '| high | by default | 2000 px |\n| Opus 5.5'])),
     ['claude-fable-5-2 has default effort "high" in the table; MODELS has "medium"'])
-  assert.deepEqual(modelTableProblems(mutatedConfiguration(['| high | never | 2000 px |', '| high | by default | 2000 px |'])),
-    ['claude-fable-5 has 1M window "by default" in the table; MODELS has "never"'])
+  assert.deepEqual(modelTableProblems(mutatedConfiguration(['| high | by default | 2000 px |\n| Opus 4.8', '| high | never | 2000 px |\n| Opus 4.8'])),
+    ['claude-fable-5 has 1M window "never" in the table; MODELS has "by default"'])
   assert.deepEqual(modelTableProblems(mutatedConfiguration(['| none | none | never | 1568 px |', '| none | none | never | 2000 px |'])),
     ['claude-haiku-4-5 has image long edge "2000 px" in the table; MODELS has "1568 px"'])
   assert.deepEqual(modelTableProblems(mutatedConfiguration(['| Haiku 4.5 | `claude-haiku-4-5` | none | none | never | 1568 px |\n', ''])),

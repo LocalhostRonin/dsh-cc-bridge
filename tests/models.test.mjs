@@ -16,18 +16,21 @@ test('the current Claude models are listed', () => {
 /**
  * Measured in the Agent SDK against a subscription login, per plan: the rows other than claude-haiku-5-5 in
  * pi-claude-bridge diag/CONTEXT-SIZE.md, "Served context windows"; claude-haiku-5-5 by the live probe recorded
- * in this repo's commit 642df54, which has no row there.
+ * in this repo's commit 642df54, which has no row there. claude-fable-5 is the Pro, credits-on cells of that table
+ * and one live request on a subscription login on 2026-12-10: `claude-fable-5[1m]` was served with contextWindow
+ * 1000000. With Pro credits off the CLI refuses the model itself ("Fable 5 requires usage credits"), whatever the
+ * id asked for, so there is no window for the bridge to pick differently.
  *
  * `[1m]` serves 1M with Extra Usage off on every plan measured:
  */
 const ONE_M_BY_DEFAULT = [
   'claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5', 'claude-sonnet-5',
-  'claude-opus-4-8', 'claude-opus-4-7',
+  'claude-opus-4-8', 'claude-opus-4-7', 'claude-fable-5',
 ]
 /** `[1m]` is rejected on a plan or credit state, so it is asked for on opt-in only. */
 const ONE_M_ON_OPT_IN = ['claude-opus-4-6', 'claude-sonnet-4-6']
-/** Never asked for: `[1m]` is not served, or only where nothing here can tell (fable-5 is credits-gated on Pro). */
-const TWO_HUNDRED_K = ['claude-fable-5', 'claude-haiku-4-5']
+/** Never asked for: `[1m]` is not served. */
+const TWO_HUNDRED_K = ['claude-haiku-4-5']
 
 test('every catalogue model has exactly one measured context decision', () => {
   const decided = [...ONE_M_BY_DEFAULT, ...ONE_M_ON_OPT_IN, ...TWO_HUNDRED_K]

@@ -19,9 +19,9 @@ An example with every option:
   config:
     # Also ask for the 1M window on Opus 4.6 and Sonnet 4.6, where it is plan
     # gated or paid by Extra Usage. Opus 4.6 is free on Max but not on Pro;
-    # Sonnet 4.6 needs Extra Usage. Fable 5.2, Opus 5.5, Opus 5, 4.8 and 4.7, Sonnet 5
-    # and 5.5 and Haiku 5.5 get 1M without this. Fable 5 and Haiku 4.5 stay at
-    # 200K.
+    # Sonnet 4.6 needs Extra Usage. Fable 5.2, Fable 5, Opus 5.5, Opus 5, 4.8
+    # and 4.7, Sonnet 5 and 5.5 and Haiku 5.5 get 1M without this.
+    # Haiku 4.5 stays at 200K.
     longContext: false
     # Run a different claude binary. PATH is not consulted; left unset, the SDK
     # runs the one bundled in its own dependency.
@@ -50,7 +50,7 @@ The bridge lists these models. A model id the bridge does not list is still pass
 | Haiku 5.5 | `claude-haiku-5-5` | low, medium, high, xhigh, max | medium | by default | 2000 px |
 | Opus 5 | `claude-opus-5` | low, medium, high, xhigh, max | high | by default | 2000 px |
 | Sonnet 5 | `claude-sonnet-5` | low, medium, high, xhigh, max | high | by default | 2000 px |
-| Fable 5 | `claude-fable-5` | low, medium, high, xhigh, max | high | never | 2000 px |
+| Fable 5 | `claude-fable-5` | low, medium, high, xhigh, max | high | by default | 2000 px |
 | Opus 4.8 | `claude-opus-4-8` | low, medium, high, xhigh, max | high | by default | 2000 px |
 | Opus 4.7 | `claude-opus-4-7` | low, medium, high, xhigh, max | xhigh | by default | 2000 px |
 | Opus 4.6 | `claude-opus-4-6` | low, medium, high, max | high | with `longContext` | 1568 px |
@@ -75,7 +75,7 @@ The levels and defaults were measured on Claude Code CLI 2.1.336, not copied fro
 
 ### Long context
 
-**Long context.** Where the one-million-token window costs nothing extra it is on by default; where it is plan gated or paid by Extra Usage it is opt-in through `longContext`; and it is never for Fable 5 and Haiku 4.5.
+**Long context.** Where the one-million-token window costs nothing extra it is on by default; where it is plan gated or paid by Extra Usage it is opt-in through `longContext`; and it is never for Haiku 4.5.
 
 The by-default rows were measured with Extra Usage off on the plans tested. The Haiku 5.5 row rests on the CLI's own model catalogue and a probe that sent no prompt over 200K, so it is the least tested. A one-million-token request that Extra Usage would pay for is still stopped by the guard below unless `allowExtraUsage` is set.
 

@@ -52,7 +52,7 @@ export declare const MODELS: readonly [{
     readonly id: "claude-fable-5";
     readonly name: "Claude Fable 5";
     readonly contextWindow: 200000;
-    readonly longContext: "none";
+    readonly longContext: "default";
     readonly resolution: "high";
     readonly efforts: readonly Effort[];
     readonly defaultEffort: "high";
