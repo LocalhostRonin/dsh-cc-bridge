@@ -1,8 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1074 178" width="1074" height="178" role="img" aria-label="dsh-cc-bridge">
   <title>dsh-cc-bridge</title>
   <style>
-    text { fill: #24292f; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; font-size: 14px; font-weight: 700; }
-    @media (prefers-color-scheme: dark) { text { fill: #e6edf3; } }
+    text { fill: #e6edf3; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace; font-size: 14px; font-weight: 700; }
   </style>
   <text x="12" y="24" textLength="865.2" lengthAdjust="spacing" xml:space="preserve">      .o8           oooo                                             .o8                 o8o        .o8</text>
   <text x="12" y="41" textLength="865.2" lengthAdjust="spacing" xml:space="preserve">     &quot;888           `888                                            &quot;888                 `&quot;&apos;       &quot;888</text>

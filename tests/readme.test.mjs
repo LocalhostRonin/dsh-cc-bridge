@@ -9,7 +9,7 @@
  * docs/troubleshooting.md: it names every error code the source raises.
  * docs/development.md: it names every npm script.
  * Every session log line the README or the docs show is a line describePlan prints.
- * Every relative link in the Markdown files, written as Markdown or as an HTML href or src, points at a file, and at a heading that exists in it.
+ * Every relative link in the Markdown files, written as Markdown or as an HTML href, src or srcset, points at a file, and at a heading that exists in it.
  */
 
 import { test } from 'node:test'
@@ -526,7 +526,7 @@ const markdownFiles = () => [
 /** Every relative link of a Markdown file, in Markdown or in an HTML href or src, points at something that exists, and an anchor at a heading in that file. */
 const linkProblems = (file, text) => {
   const problems = []
-  for (const [, target] of [...text.matchAll(/\]\(([^)\s]+)\)/g), ...text.matchAll(/\b(?:href|src)="([^"]+)"/g)]) {
+  for (const [, target] of [...text.matchAll(/\]\(([^)\s]+)\)/g), ...text.matchAll(/\b(?:href|srcset|src)="([^"]+)"/g)]) {
     if (/^[a-z][a-z0-9+.-]*:/i.test(target)) continue
     const [path, anchor] = target.split('#')
     const resolved = path === '' ? join(ROOT, file) : resolve(dirname(join(ROOT, file)), path)
@@ -554,8 +554,10 @@ test('a link to a missing file or a missing heading is reported', () => {
     ['README.md links to docs/troubleshoot.md, which does not exist'])
   assert.deepEqual(linkProblems('README.md', mutatedReadme(['href="#install"', 'href="#instal"'])),
     ['README.md links to #instal, but README.md has no such heading'])
-  assert.deepEqual(linkProblems('README.md', mutatedReadme(['src="assets/banner.svg"', 'src="assets/banner.png"'])),
-    ['README.md links to assets/banner.png, which does not exist'])
+  assert.deepEqual(linkProblems('README.md', mutatedReadme(['src="assets/banner-light.svg"', 'src="assets/banner-light.png"'])),
+    ['README.md links to assets/banner-light.png, which does not exist'])
+  assert.deepEqual(linkProblems('README.md', mutatedReadme(['srcset="assets/banner-dark.svg"', 'srcset="assets/banner-dark.png"'])),
+    ['README.md links to assets/banner-dark.png, which does not exist'])
   assert.deepEqual(linkProblems('docs/how-it-works.md', mutatedHowItWorks(['(decisions/)', '(decision/)'])),
     ['docs/how-it-works.md links to decision/, which does not exist'])
 })

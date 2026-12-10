@@ -1,4 +1,4 @@
-<h1 align="center"><img src="assets/banner.svg" alt="dsh-cc-bridge" width="760"></h1>
+<h1 align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg"><img src="assets/banner-light.svg" alt="dsh-cc-bridge" width="760"></picture></h1>
 
 <p align="center"><strong>Use Claude models in DeepSeek Harness with your Claude Pro, Max or Ultra subscription, through Claude Code.</strong></p>
 
