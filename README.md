@@ -14,17 +14,17 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-dsh-cc-bridge is a plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (dsh). It adds one model provider, `claude-bridge`. To serve it, the plugin drives the Claude Code CLI through Anthropic's Agent SDK, so the work counts against your plan's quota.
+dsh-cc-bridge is a [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (dsh) plugin that introduces one model provider, `claude-bridge`. Serving this provider requires the plugin to operate the Claude Code CLI via Anthropic's Agent SDK, so the work gets billed against your plan's quota.
 
 ## Is this allowed?
 
-Yes, it works today. The bridge runs Claude Code through Anthropic's Agent SDK with your own Claude login, and it never handles credentials or calls the API itself. Anthropic says Agent SDK usage signed in with your plan draws from your subscription limits. It paused a previously announced change and may revisit it, so check [its page](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan) for the latest. The project is not affiliated with or endorsed by Anthropic or DeepSeek. More: [docs/is-this-allowed.md](docs/is-this-allowed.md).
+Yes, it does work today. The bridge executes Claude Code via Anthropic's Agent SDK using your own Claude login, and it never handles credentials or makes any API calls itself. Anthropic states that Agent SDK usage, when signed in under your plan, counts against your subscription limits. A previously announced change has been paused and could be revisited, so check [its page](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan) for the latest. This project is neither affiliated with nor endorsed by Anthropic or DeepSeek. More: [docs/is-this-allowed.md](docs/is-this-allowed.md).
 
 ## Install
 
-You need Node 22.19 or later in the 22 line, or Node 24 and up; dsh; and a Claude subscription.
+Node 22.19 or later in the 22 line, or else Node 24 and up, is required; plus dsh, and a Claude subscription.
 
-1. **Sign in to Claude Code with your subscription.** Install Claude Code, run `claude` in a terminal and sign in (use `/login` there if it asks). The bridge does not authenticate; it needs that login to exist.
+1. **[Sign in to Claude Code with your subscription](https://code.claude.com/docs/en/quickstart).**
 2. **Add the plugin.** Once the package is published to npm, the command is:
    ```sh
    dsh plugin --profile web add dsh-cc-bridge
@@ -33,29 +33,29 @@ You need Node 22.19 or later in the 22 line, or Node 24 and up; dsh; and a Claud
    ```sh
    dsh plugin --profile web add github:LocalhostRonin/dsh-cc-bridge
    ```
-3. **Restart dsh.** The plugin registers one route, `claude-bridge`, and disables nothing: it sits beside whatever else serves models.
-4. **Pick a model per agent.** In dsh, an agent names a provider and a model. Use provider `claude-bridge` with a model id, for example `claude-bridge/claude-sonnet-5-5` or `claude-bridge/claude-opus-5-5`. The [model list](docs/configuration.md#models) has every id.
+3. **Restart dsh.** A plugin adds one route, `claude-bridge`, while disabling nothing: it resides alongside anything else that handles models.
+4. **Pick a model.** In dsh's model picker, choose one from the *Claude (subscription, via Claude Code)* group. In agent settings, the same model is written as `claude-bridge/claude-sonnet-5-5`; the [model list](docs/configuration.md#models) has every id.
 
-The CLI the bridge runs is the one bundled with the Agent SDK (Claude Code 2.1.336), not the `claude` on your `PATH`. Recorded test fixtures show it serving the 5.5 models. Set `pathToClaudeCodeExecutable` only if you want a different binary.
+The CLI that the bridge runs is the one bundled with the Agent SDK (Claude Code 2.1.336), rather than the `claude` installed on your `PATH`. Recorded test fixtures show it serving the 5.5 models. Set `pathToClaudeCodeExecutable` only when you want an alternative binary.
 
 ## What works
 
 - Streaming text and reasoning.
-- Tool calls, including several calls in one round and many rounds in one turn.
-- Images in your messages and in tool results.
-- Reasoning effort, from `low` to `max` on the models that have levels.
-- The 1M-token window where it costs nothing extra; `longContext` opts in the two 4.6 models.
-- Token usage with cache reads and writes.
+- Tool calls, including multiple calls within one round, as well as multiple rounds within a single turn.
+- Images within your messages, and also within tool results.
+- For models that support effort levels, reasoning effort ranges between `low` and `max`.
+- The 1M-token window is on by default where it costs nothing extra; `longContext` also turns it on for Opus 4.6 and Sonnet 4.6, where [your plan may charge extra](https://support.claude.com/en/articles/8606394-how-large-is-the-context-window-on-paid-claude-plans).
+- Token usage stats, including cache reads and writes.
 - Cancelling: stopping a turn in dsh ends the Claude Code process.
 - One dsh conversation maps to one Claude Code session, see below.
 
-Claude Code's own tools are switched off. The only tools the model can call are the ones dsh offers, and dsh decides whether they run. Your own Claude Code settings, hooks and `CLAUDE.md` files are not loaded.
+Claude Code's own tools are turned off. The only tools available for the model to call are those dsh provides, with dsh determining whether they run. Neither your own Claude Code settings, hooks, nor `CLAUDE.md` files get loaded.
 
 ## Session continuity
 
-A dsh conversation continues the same Claude Code session, so each call sends only what is new: your new messages, and messages dsh adds to the conversation itself, such as the ones from other agents. Anything that would make the history differ from what Claude Code has seen starts a fresh session by design: a change to instructions, model, effort or tools, an edit, a compaction, an abort.
+Because a dsh conversation extends the same Claude Code session, each call transmits only what is new: your new messages, plus messages dsh contributes to the conversation itself, including those from other agents. By design, a fresh session is triggered whenever the history would differ from what Claude Code has seen—whether through a change to instructions, model, effort or tools, an edit, a compaction, or an abort.
 
-Each decision is one log line:
+Every decision is a single log line:
 
 ```
 claude-bridge session: mode=resume reason=prefix from=14 session=a1b2c3d4
@@ -80,7 +80,7 @@ Options go in the plugin's `config:` block. There are four; all are optional.
     allowExtraUsage: false
 ```
 
-See [docs/configuration.md](docs/configuration.md) for every option, the model table, effort levels and what the child process runs with.
+Refer to [docs/configuration.md](docs/configuration.md) to see all options, the model table, effort tiers, plus whatever the child process runs with.
 
 ## Credits
 
