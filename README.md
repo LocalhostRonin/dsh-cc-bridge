@@ -1,16 +1,24 @@
-# dsh-cc-bridge
+<h1 align="center"><img src="assets/banner.svg" alt="dsh-cc-bridge" width="760"></h1>
 
-**Use Claude models in DeepSeek Harness with your Claude Pro, Max or Ultra subscription, through Claude Code.**
+<p align="center"><strong>Use Claude models in DeepSeek Harness with your Claude Pro, Max or Ultra subscription, through Claude Code.</strong></p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="docs/is-this-allowed.md">Is this allowed?</a> ·
+  <a href="docs/how-it-works.md">How it works</a> ·
+  <a href="docs/configuration.md">Configuration</a> ·
+  <a href="docs/troubleshooting.md">Troubleshooting</a> ·
+  <a href="docs/development.md">Development</a> ·
+  <a href="docs/decisions/">Decisions</a> ·
+  <a href="specs/">Specs</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
 dsh-cc-bridge is a plugin for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (dsh). It adds one model provider, `claude-bridge`. To serve it, the plugin drives the Claude Code CLI through Anthropic's Agent SDK, so the work counts against your plan's quota.
 
 ## Is this allowed?
 
-Short answer: it drives Anthropic's own CLI with your own login, but the rules for using a subscription from a third-party harness have changed before and may change again.
-
-This bridge does not sign in, store credentials or call Anthropic's API itself. It starts the real Claude Code CLI that comes with the Agent SDK, and that CLI uses the login you made with `claude`. Anthropic [announced and then unannounced](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan) a change to how Agent SDK usage is billed. Read that article, and your plan's terms, before you depend on this. The project is not affiliated with or endorsed by Anthropic or DeepSeek.
-
-**Billing.** dsh can also sign in to Anthropic directly, through the OAuth route that the [`dsh-provider-login`](https://www.npmjs.com/package/dsh-provider-login) package reaches. Pi, which uses the same underlying library, tells its users that third-party harness usage through that route draws from Extra Usage and is billed per token, not against Claude plan limits. This bridge takes the Agent SDK route instead, which lands usage on your plan quota. If your plan limit runs out, it stops rather than letting Extra Usage pay, unless you set `allowExtraUsage: true`.
+Yes, it works today. The bridge runs Claude Code through Anthropic's Agent SDK with your own Claude login, and it never handles credentials or calls the API itself. Anthropic says Agent SDK usage signed in with your plan draws from your subscription limits. It paused a previously announced change and may revisit it, so check [its page](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan) for the latest. The project is not affiliated with or endorsed by Anthropic or DeepSeek. More: [docs/is-this-allowed.md](docs/is-this-allowed.md).
 
 ## Install
 
@@ -58,7 +66,7 @@ claude-bridge session: mode=resume reason=prefix from=14 session=a1b2c3d4
 - `from` appears on `deliver` and `resume`: how many entries the session had already seen.
 - `session` is the last eight characters of the dsh session id. The line carries no message text.
 
-As an anecdote from one setup: on the author's machine, the share of Claude's input served from cache rose from about 87% to about 97% over an evening of normal use. Your numbers depend on how you work.
+As an anecdote from one setup: over four and a half days of normal use on the author's machine, the share of Claude's input served from cache went from about 88% before this change to about 96% after it. Your numbers depend on how you work.
 
 ## Configuration
 
@@ -74,20 +82,11 @@ Options go in the plugin's `config:` block. There are four; all are optional.
 
 See [docs/configuration.md](docs/configuration.md) for every option, the model table, effort levels and what the child process runs with.
 
-## More
-
-- [How it works](docs/how-it-works.md): parked queries, session continuity, images.
-- [Troubleshooting](docs/troubleshooting.md): error codes and what to do.
-- [Development](docs/development.md): scripts, tests, the opt-in live smoke.
-- [Decisions](docs/decisions/): why it is built this way.
-- [Specs](specs/): the formal model of the session rules.
-- [Changelog](CHANGELOG.md).
-
 ## Credits
 
-Started from Shane Conner's [dsh-claude-bridge](https://github.com/shaneconner/dsh-claude-bridge/tree/c9fa57c8eff5cbca03a890b050c8056da5d7a291) (MIT).
-
-The approach, driving Claude Code through the Agent SDK to use a plan, comes from [`pi-claude-bridge`](https://github.com/elidickinson/pi-claude-bridge) by Eli Dickinson, which does it for the Pi agent.
+- Started from Shane Conner's [dsh-claude-bridge](https://github.com/shaneconner/dsh-claude-bridge/tree/c9fa57c8eff5cbca03a890b050c8056da5d7a291) (MIT).
+- Architecture reference: [pi-claude-bridge](https://github.com/elidickinson/pi-claude-bridge) by Eli Dickinson.
+- Applies engineering principles from Lauren Tan's [pstack](https://github.com/cursor/plugins/tree/main/pstack): deterministic checks over written rules, a formal model before session code.
 
 ## License
 
