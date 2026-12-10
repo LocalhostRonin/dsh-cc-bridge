@@ -8,7 +8,7 @@
 import { execFile, spawnSync } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, rmdirSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { basename, dirname, join, sep } from 'node:path'
 import { promisify } from 'node:util'
 import type { Facts } from './record.ts'
 
@@ -70,20 +70,23 @@ export const projectsDir = (): string => join(process.env['CLAUDE_CONFIG_DIR'] ?
 const RUN_NAME = new RegExp(`^${RUN_PREFIX}[A-Za-z0-9]+$`)
 const VERSION_DIR = /^v\d+$/
 
-/** The last three segments of a working directory that is exactly `<temp>/<run directory>/v<n>/work`, which name the run uniquely; undefined for any other path. */
-const runTail = (work: string): string | undefined => {
-  if (!isAbsolute(work) || resolve(work) !== work) return undefined
+/** The temp directory as the file system names it: the parent of every run directory, as `createRunDir` makes them. */
+export const tempBase = (): string => realpathSync(tmpdir())
+
+/** The last three segments of a working directory that is exactly `<base>/<run directory>/v<n>/work` (`base` is absolute and normalised, so a path equal to it plus that tail is too), which name the run uniquely; undefined for any other path. */
+const runTail = (work: string, base: string): string | undefined => {
   const [run, version, last] = work.split(sep).slice(-3)
-  return RUN_NAME.test(run) && VERSION_DIR.test(version) && last === 'work' ? [run, version, last].join(sep) : undefined
+  const shaped = RUN_NAME.test(run) && VERSION_DIR.test(version) && last === 'work'
+  return shaped && dirname(dirname(dirname(work))) === base ? [run, version, last].join(sep) : undefined
 }
 
 /**
  * The directory of this run's own transcripts: a direct child of the projects directory, never a link, named by the encoded
  * working directory or else the one entry that ends with the encoded `<run directory>/<sandbox>/work`, which is unique to this
- * sandbox. A working directory in any other form (not absolute, not normalised, not a sandbox's own) names nothing: the projects directory belongs to every project the user has.
+ * sandbox. A working directory in any other form (not a sandbox's own, not directly under `base`, the temp directory) names nothing: the projects directory belongs to every project the user has.
  */
-export const ownTranscriptDir = (projects: string, work: string): string | undefined => {
-  const tail = runTail(work)
+export const ownTranscriptDir = (projects: string, work: string, base = tempBase()): string | undefined => {
+  const tail = runTail(work, base)
   if (tail === undefined || !existsSync(projects)) return undefined
   const exact = encodeCwd(work)
   const named = existsSync(join(projects, exact)) ? [exact] : readdirSync(projects).filter(entry => entry.endsWith(`-${encodeCwd(tail)}`))
@@ -92,8 +95,8 @@ export const ownTranscriptDir = (projects: string, work: string): string | undef
   return lstatSync(dir).isDirectory() ? dir : undefined
 }
 
-export const removeOwnTranscripts = (projects: string, work: string): boolean => {
-  const own = ownTranscriptDir(projects, work)
+export const removeOwnTranscripts = (projects: string, work: string, base = tempBase()): boolean => {
+  const own = ownTranscriptDir(projects, work, base)
   if (own === undefined) return false
   rmSync(own, { recursive: true, force: true })
   return true
@@ -197,6 +200,30 @@ export const ownershipOf = (claim: GroupClaim, processes: readonly Member[], wor
   return stranger === undefined ? { proven: true, alive: true } : { proven: false, why: `pid ${stranger.pid} (${stranger.command.slice(0, 60)}) neither runs from nor works in ${claim.root}` }
 }
 
+export type Claimed =
+  | { readonly kind: 'claim'; readonly claim: GroupClaim }
+  | { readonly kind: 'gone' }
+  | { readonly kind: 'unproven'; readonly why: string }
+
+/**
+ * The claim on the group a run has just started with `pgid` as its leader and `root` in its command line, made from one read
+ * of the process table and held to the same proof a later signal is. `gone` means the table, which does list this process,
+ * has no process of that group: the leader left before it could be read, and nothing of the group can remain. Anything
+ * else that is not a proven group is `unproven`, and a caller never goes on with a group it could not claim.
+ */
+export const claimLeader = (pgid: number, root: string, table: () => Member[] | undefined = liveProcesses): Claimed => {
+  const processes = table()
+  if (processes === undefined) return { kind: 'unproven', why: 'the process table could not be read' }
+  if (!processes.some(member => member.pid === process.pid)) return { kind: 'unproven', why: 'the process table does not list this process, so it is not a table to prove anything from' }
+  const leader = processes.find(member => member.pid === pgid && member.pgid === pgid)
+  if (leader === undefined) {
+    return processes.some(member => member.pgid === pgid) ? { kind: 'unproven', why: `the leader of group ${pgid} is not in the process table, though other members are` } : { kind: 'gone' }
+  }
+  const claim: GroupClaim = { pgid, start: leader.start, root }
+  const owned = ownershipOf(claim, processes, cwdOf)
+  return owned.proven ? { kind: 'claim', claim } : { kind: 'unproven', why: owned.why }
+}
+
 export type Signalled = 'sent' | 'gone' | { readonly refused: string }
 
 /** Signals a group only if the process table, read now, proves it is the claim's. `table` is how the table is read. */
@@ -234,7 +261,7 @@ export interface Swept {
 }
 
 /** Removes the run directories of runs that are no longer alive, with what they left running and on disk. */
-export const sweepStale = async (base = tmpdir()): Promise<Swept> => {
+export const sweepStale = async (base = tempBase()): Promise<Swept> => {
   const swept: Swept = { removed: [], refused: [] }
   for (const name of readdirSync(base).filter(entry => entry.startsWith(RUN_PREFIX))) {
     const runDir = join(base, name)
@@ -245,7 +272,10 @@ export const sweepStale = async (base = tmpdir()): Promise<Swept> => {
       const refused = await killGroup(claim)
       if (refused !== undefined) swept.refused.push(`${runDir}: group ${claim.pgid} left alone: ${refused}`)
     }
-    for (const work of read?.owner.works ?? []) removeOwnTranscripts(projectsDir(), work)
+    for (const work of read?.owner.works ?? []) {
+      if (dirname(dirname(work)) === runDir) removeOwnTranscripts(projectsDir(), work, base)
+      else swept.refused.push(`${runDir}: a working directory that is not inside this run directory, its transcripts left alone: ${work}`)
+    }
     rmSync(runDir, { recursive: true, force: true })
     swept.removed.push(runDir)
   }

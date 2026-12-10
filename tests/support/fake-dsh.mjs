@@ -4,10 +4,12 @@
  * fd 3, and makes the decisions the continuity rule makes. FAKE_DSH_FLAW breaks it on purpose, one way per value:
  * `resume-after-cancel` (the call after a cancel resumes), `no-cancel` (the cancel is ignored and the reply ends), `garbage`
  * (a line on fd 3 that is not an event), `bash-tool` (the tool round asks to run `bash`, not `read`), `loop-tools` (a tool step
- * goes on making tool rounds until it is cancelled). FAKE_DSH_WRITES_INTO_HOME=1 makes it keep writing files into DSH_HOME, as
+ * goes on making tool rounds until it is cancelled), `ignore-eof` (closing its input does not end it, and a `sleep` in its
+ * process group outlives it, as a CLI under a stuck dsh would). FAKE_DSH_WRITES_INTO_HOME=1 makes it keep writing files into DSH_HOME, as
  * a real dsh does while it runs.
  */
 
+import { spawn } from 'node:child_process'
 import { mkdirSync, writeFileSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -134,6 +136,12 @@ const methods = {
   'session/close': () => null,
 }
 
+if (flaw === 'ignore-eof') {
+  spawn('sleep', ['60'], { stdio: 'ignore' })
+  const keepAlive = () => setTimeout(keepAlive, 1000)
+  keepAlive()
+}
+
 observe({ t: 'observer-up' })
 createInterface({ input: process.stdin }).on('line', async line => {
   const message = JSON.parse(line)
@@ -144,4 +152,6 @@ createInterface({ input: process.stdin }).on('line', async line => {
   } else {
     send({ id: message.id, result: await methods[message.method](message.params) })
   }
-}).on('close', () => process.exit(0))
+}).on('close', () => {
+  if (flaw !== 'ignore-eof') process.exit(0)
+})

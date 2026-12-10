@@ -10,8 +10,8 @@ import { createInterface } from 'node:readline'
 import type { Readable } from 'node:stream'
 import { parseAcpLine, parseModelOptions, parseObserverLine } from './events.ts'
 import type { AcpMessage, ModelOptions, ObserverEvent, ParseError } from './events.ts'
-import { descendantsOf, killGroup, liveProcesses, processTable, signalGroup } from './sandbox.ts'
-import type { GroupClaim, Sandbox } from './sandbox.ts'
+import { claimLeader, descendantsOf, killGroup, liveProcesses, processTable, signalGroup } from './sandbox.ts'
+import type { GroupClaim, Member, Sandbox } from './sandbox.ts'
 
 export type Seen =
   | { readonly src: 'obs'; readonly event: ObserverEvent }
@@ -22,6 +22,8 @@ const BOOT_LIMIT_MS = 60_000
 const HANDSHAKE_LIMIT_MS = 30_000
 const CLOSE_LIMIT_MS = 10_000
 const EXIT_LIMIT_MS = 15_000
+const CLAIM_ATTEMPTS = 5
+const CLAIM_RETRY_MS = 100
 const CLI_COMMAND = 'claude'
 const METHOD_NOT_FOUND = -32601
 
@@ -61,18 +63,27 @@ const linesOf = (stream: Readable, onLine: (line: string) => void): void => {
   createInterface({ input: stream }).on('line', onLine)
 }
 
-export const startDsh = (sandbox: Sandbox, registerGroup: (claim: GroupClaim) => void, hasCli: boolean): Dsh => {
+const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
+
+/** What a test replaces: how the process table is read, and how long `stop` waits for dsh to leave once its input is closed. */
+export interface DriverSeams {
+  readonly processes?: () => Member[] | undefined
+  readonly exitLimitMs?: number
+}
+
+/**
+ * Starts dsh as the leader of its own process group and returns it only once that group is recorded: the leader's start time is
+ * read from the process table (a few tries, for a read that fails once) and held to the proof a later signal needs, then
+ * `registerGroup` writes it where a later run's sweep will find it. If that cannot be done dsh is ended by the handle held
+ * here (its own pid, which is its group's id) and this throws, so no run goes on with a group that nothing records.
+ */
+export const startDsh = async (sandbox: Sandbox, registerGroup: (claim: GroupClaim) => void, hasCli: boolean, seams: DriverSeams = {}): Promise<Dsh> => {
+  const { processes = liveProcesses, exitLimitMs = EXIT_LIMIT_MS } = seams
   const child = spawn(sandbox.dshBin, ['--profile', 'acp', '--patch', sandbox.patch], {
     cwd: sandbox.work, env: sandbox.env, detached: true, stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
   })
   const pid = child.pid
   if (pid === undefined) throw new Error('dsh did not start')
-  const start = liveProcesses()?.find(member => member.pid === pid)?.start
-  const claim: GroupClaim | undefined = start === undefined ? undefined : { pgid: pid, start, root: sandbox.root }
-  if (claim !== undefined) {
-    registerGroup(claim)
-    process.once('exit', () => { signalGroup(claim, 'SIGKILL') })
-  }
 
   const seen: Seen[] = []
   const waiters = new Set<Waiter>()
@@ -155,6 +166,42 @@ export const startDsh = (sandbox: Sandbox, registerGroup: (claim: GroupClaim) =>
     pending.clear()
   })
 
+  const untilLeft = async (): Promise<void> => {
+    let timer: NodeJS.Timeout | undefined
+    const late = new Promise<void>(resolve => { timer = setTimeout(resolve, exitLimitMs) })
+    await Promise.race([left, late])
+    clearTimeout(timer)
+  }
+
+  /** The claim on dsh's group, recorded; undefined when dsh left before it could be read; thrown with the reason when the group cannot be proven. */
+  const recordGroup = async (): Promise<GroupClaim | undefined> => {
+    let why = ''
+    for (let attempt = 1; attempt <= CLAIM_ATTEMPTS; attempt++) {
+      const found = claimLeader(pid, sandbox.root, processes)
+      if (found.kind === 'claim') {
+        registerGroup(found.claim)
+        return found.claim
+      }
+      if (found.kind === 'gone') return undefined
+      why = found.why
+      if (attempt < CLAIM_ATTEMPTS) await sleep(CLAIM_RETRY_MS)
+    }
+    throw new Error(why)
+  }
+  const claim = await recordGroup().catch(async (error: unknown) => {
+    try {
+      process.kill(-pid, 'SIGKILL')
+    } catch {
+      // nothing of the group is left
+    }
+    await untilLeft()
+    throw new Error(`dsh was ended because its process group could not be recorded: ${(error as Error).message}`, { cause: error })
+  })
+  const atExit = (): void => {
+    if (claim !== undefined) signalGroup(claim, 'SIGKILL')
+  }
+  process.once('exit', atExit)
+
   const untilSeen: Dsh['untilSeen'] = (test, limitMs, what, from = 0) => new Promise((resolve, reject) => {
     const early = seen.slice(from).find(test)
     if (early !== undefined) {
@@ -218,13 +265,9 @@ export const startDsh = (sandbox: Sandbox, registerGroup: (claim: GroupClaim) =>
     async stop() {
       if (sessionId !== undefined && exited === undefined) await request('session/close', { sessionId }, CLOSE_LIMIT_MS).catch(() => undefined)
       child.stdin.end()
-      if (exited === undefined) {
-        let timer: NodeJS.Timeout | undefined
-        const late = new Promise<void>(resolve => { timer = setTimeout(resolve, EXIT_LIMIT_MS) })
-        await Promise.race([left, late])
-        clearTimeout(timer)
-      }
+      if (exited === undefined) await untilLeft()
       const groupRefused = claim === undefined ? undefined : await killGroup(claim)
+      process.off('exit', atExit)
       return { exitCode: exited?.code ?? null, stderr, groupRefused }
     },
   }

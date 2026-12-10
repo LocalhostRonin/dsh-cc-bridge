@@ -108,7 +108,7 @@ const executeVersion = async (context: Context, index: number, version: string):
   if (live) await addBridge(sandbox, context.tarball as string, context.interrupt)
   const facts = factsOf(REPO, sandbox, version, live)
 
-  const dsh = startDsh(sandbox, claim => { runDir.addGroup(claim) }, live)
+  const dsh = await startDsh(sandbox, claim => { runDir.addGroup(claim) }, live)
   const stopped = { exitCode: null as number | null, stderr: '', groupRefused: undefined as string | undefined }
   const withdrawDsh = teardown.add(async () => { await dsh.stop() })
   const notes: string[] = []

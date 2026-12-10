@@ -31,8 +31,8 @@ import {
   CHECK_IDS, MODEL, MODEL_NAME, PROVIDER, REQUEST_CAP, buildScenario, plannedRequests, requestsOf,
 } from '../scripts/live-compat/scenario.ts'
 import {
-  RUN_PREFIX, acquireLock, assertIsolated, createRunDir, createTeardown, descendantsOf, encodeCwd, factsOf, killGroup, liveProcesses,
-  ownTranscriptDir, ownershipOf, parseMembers, parsePs, removeOwnTranscripts, signalGroup, sweepStale,
+  RUN_PREFIX, acquireLock, assertIsolated, claimLeader, createRunDir, createTeardown, cwdOf, descendantsOf, encodeCwd, factsOf, killGroup,
+  liveProcesses, ownTranscriptDir, ownershipOf, parseMembers, parsePs, removeOwnTranscripts, signalGroup, sweepStale, tempBase,
 } from '../scripts/live-compat/sandbox.ts'
 import { dynamicImportsOf, staticImportsOf } from './support/import-scan.mjs'
 
@@ -452,7 +452,7 @@ const fakeSandbox = (dir, flaw) => {
 /** The driver and the player, against a fake dsh that makes the rule's decisions: the whole path but the real dsh and the real CLI. */
 const playFake = async (flaw, cap = REQUEST_CAP) => {
   const dir = mkdtempSync(join(tmpdir(), 'live-compat-test-'))
-  const dsh = startDsh(fakeSandbox(dir, flaw), () => {}, false)
+  const dsh = await startDsh(fakeSandbox(dir, flaw), () => {}, false)
   try {
     await dsh.start()
     const model = await dsh.newSession(dir)
@@ -561,8 +561,11 @@ test('a dsh that dies mid-run ends the run with the reason, not a hang', async (
   const dir = mkdtempSync(join(tmpdir(), 'live-compat-test-'))
   const sandbox = fakeSandbox(dir)
   writeFileSync(sandbox.dshBin, '#!/bin/sh\nexit 3\n')
-  const dsh = startDsh(sandbox, () => {}, false)
+  const recorded = []
+  const hidden = () => liveProcesses().filter(candidate => !candidate.command.includes(dir))
+  const dsh = await startDsh(sandbox, claim => { recorded.push(claim) }, false, { processes: hidden })
   try {
+    assert.deepEqual(recorded, [], 'a dsh that has left has no group to record')
     await assert.rejects(dsh.start(), /deadline|exited/)
   } finally {
     await dsh.stop()
@@ -714,20 +717,20 @@ test('encoding a working directory, finding its transcripts and removing only th
   const own = join(projects, encodeCwd(work))
   const other = join(projects, '-Users-someone-project')
   for (const path of [own, other]) mkdirSync(path, { recursive: true })
-  assert.equal(ownTranscriptDir(projects, work), own)
-  assert.equal(ownTranscriptDir(join(dir, 'missing'), work), undefined)
+  assert.equal(ownTranscriptDir(projects, work, dir), own)
+  assert.equal(ownTranscriptDir(join(dir, 'missing'), work, dir), undefined)
   const tail = encodeCwd(work.split('/').slice(-3).join('/'))
   const renamed = join(projects, `-other-spelling-${tail}`)
   rmSync(own, { recursive: true })
   mkdirSync(renamed)
-  assert.equal(ownTranscriptDir(projects, work), renamed)
+  assert.equal(ownTranscriptDir(projects, work, dir), renamed)
   mkdirSync(join(projects, `-yet-another-${tail}`))
-  assert.equal(ownTranscriptDir(projects, work), undefined)
+  assert.equal(ownTranscriptDir(projects, work, dir), undefined)
   rmSync(join(projects, `-yet-another-${tail}`), { recursive: true })
-  assert.equal(removeOwnTranscripts(projects, work), true)
+  assert.equal(removeOwnTranscripts(projects, work, dir), true)
   assert.equal(existsSync(renamed), false)
   assert.equal(existsSync(other), true)
-  assert.equal(removeOwnTranscripts(projects, work), false)
+  assert.equal(removeOwnTranscripts(projects, work, dir), false)
 }))
 
 test('a working directory that is not exactly a sandbox\'s own names no transcript directory, whatever the projects directory holds', () => withTemp(dir => {
@@ -737,18 +740,20 @@ test('a working directory that is not exactly a sandbox\'s own names no transcri
     `${run}/b/c/`, `${run}/v1/work/`, `${run}/v1/work/..`, `${run}/v1/../v1/work`, `${run}/./v1/work`,
     join(run, 'v1'), join(run, 'v1', 'work', 'sub'), join(run, 'x1', 'work'), join(run, 'v1', 'workx'), join(run, 'vx', 'work'),
     join(dir, 'not-a-run', 'v1', 'work'), join(dir, RUN_PREFIX, 'v1', 'work'), join(dir, `${RUN_PREFIX}a-b`, 'v1', 'work'),
-    `${RUN_PREFIX}AbC123/v1/work`, '/Users/someone/Projects/dsh-claude-bridge', '',
+    `${RUN_PREFIX}AbC123/v1/work`, '/Users/someone/Projects/dsh-claude-bridge', '', `${dir}//${RUN_PREFIX}AbC123/v1/work`,
+    join(dir, 'elsewhere', `${RUN_PREFIX}AbC123`, 'v1', 'work'), `/Users/someone/Projects/${RUN_PREFIX}AbC123/v1/work`,
   ]
-  const victims = new Set(['-Users-someone-Projects-b-c-', '-Users-someone-Projects-dsh-claude-bridge', '-Users-someone', ...refused.map(work => encodeCwd(work)).filter(name => name !== '')])
+  const victims = new Set(['-Users-someone-Projects-b-c-', '-Users-someone-Projects-dsh-claude-bridge', '-Users-someone', encodeCwd(join(run, 'v1', 'work')), ...refused.map(work => encodeCwd(work)).filter(name => name !== '')])
   for (const victim of victims) mkdirSync(join(projects, victim), { recursive: true })
   for (const work of refused) {
-    assert.equal(ownTranscriptDir(projects, work), undefined, JSON.stringify(work))
-    assert.equal(removeOwnTranscripts(projects, work), false, JSON.stringify(work))
+    assert.equal(ownTranscriptDir(projects, work, dir), undefined, JSON.stringify(work))
+    assert.equal(removeOwnTranscripts(projects, work, dir), false, JSON.stringify(work))
   }
   assert.deepEqual(readdirSync(projects).toSorted(), [...victims].toSorted())
+  assert.equal(ownTranscriptDir(projects, join(dir, `${RUN_PREFIX}AbC123`, 'v1', 'work'), join(dir, 'elsewhere')), undefined, 'the base is the directory the run directory sits in')
 }))
 
-test('a transcript entry that is a link is never followed or removed, and a link in the work path still finds the real entry', () => withTemp(dir => {
+test('a transcript entry that is a link is never followed or removed, and a working directory reached through a link names nothing', () => withTemp(dir => {
   const projects = join(dir, 'projects')
   const victim = join(dir, 'victim')
   mkdirSync(projects)
@@ -757,21 +762,52 @@ test('a transcript entry that is a link is never followed or removed, and a link
   const work = join(dir, `${RUN_PREFIX}AbC123`, 'v1', 'work')
   const tail = encodeCwd(`${RUN_PREFIX}AbC123/v1/work`)
   symlinkSync(victim, join(projects, encodeCwd(work)))
-  assert.equal(ownTranscriptDir(projects, work), undefined)
-  assert.equal(removeOwnTranscripts(projects, work), false)
+  assert.equal(ownTranscriptDir(projects, work, dir), undefined)
+  assert.equal(removeOwnTranscripts(projects, work, dir), false)
   rmSync(join(projects, encodeCwd(work)))
   symlinkSync(victim, join(projects, `-elsewhere-${tail}`))
-  assert.equal(ownTranscriptDir(projects, work), undefined)
-  assert.equal(removeOwnTranscripts(projects, work), false)
+  assert.equal(ownTranscriptDir(projects, work, dir), undefined)
+  assert.equal(removeOwnTranscripts(projects, work, dir), false)
   assert.equal(existsSync(join(victim, 'precious')), true)
   rmSync(join(projects, `-elsewhere-${tail}`))
   mkdirSync(join(projects, `-x${tail}`))
-  assert.equal(ownTranscriptDir(projects, work), undefined, 'an entry that only ends with the same letters is not this run\'s')
+  assert.equal(ownTranscriptDir(projects, work, dir), undefined, 'an entry that only ends with the same letters is not this run\'s')
   const real = join(projects, `-private-${tail}`)
   mkdirSync(real)
   const link = join(dir, 'link')
   symlinkSync(dir, link)
-  assert.equal(ownTranscriptDir(projects, join(link, `${RUN_PREFIX}AbC123`, 'v1', 'work')), real)
+  assert.equal(ownTranscriptDir(projects, work, dir), real)
+  assert.equal(ownTranscriptDir(projects, join(link, `${RUN_PREFIX}AbC123`, 'v1', 'work'), dir), undefined, 'a working directory reached through a link is not the run\'s own path')
+}))
+
+test('the temp directory a run directory is made in, as the file system names it, is the base a run\'s own transcripts are looked for under, in a run and in a sweep', () => withTemp(async dir => {
+  const real = join(dir, 'real')
+  const link = join(dir, 'link')
+  mkdirSync(real)
+  symlinkSync(real, link)
+  const previous = { temp: process.env.TMPDIR, config: process.env.CLAUDE_CONFIG_DIR }
+  process.env.TMPDIR = link
+  process.env.CLAUDE_CONFIG_DIR = join(dir, 'claude')
+  try {
+    const projects = join(dir, 'claude', 'projects')
+    const runDir = createRunDir()
+    const work = join(runDir.path, 'v1', 'work')
+    mkdirSync(join(projects, encodeCwd(work)), { recursive: true })
+    assert.equal(runDir.path.startsWith(`${real}/`), true)
+    assert.equal(tempBase(), real)
+    assert.equal(removeOwnTranscripts(projects, work), true)
+    mkdirSync(join(projects, encodeCwd(work)))
+    runDir.addWork(work)
+    const dead = spawnSync(process.execPath, ['-e', ''])
+    writeFileSync(join(runDir.path, 'owner.json'), JSON.stringify({ pid: dead.pid, groups: [], works: [work] }))
+    assert.deepEqual(await sweepStale(), { removed: [runDir.path], refused: [] })
+    assert.deepEqual(readdirSync(projects), [])
+  } finally {
+    for (const [variable, value] of [['TMPDIR', previous.temp], ['CLAUDE_CONFIG_DIR', previous.config]]) {
+      if (value === undefined) delete process.env[variable]
+      else process.env[variable] = value
+    }
+  }
 }))
 
 test('the sandbox refuses an environment that would reach outside it or leave the login', () => {
@@ -832,6 +868,30 @@ test('a run directory whose owner is dead is swept with its transcripts; a live 
   }
 }))
 
+test('a sweep removes the transcripts of the working directories inside the run directory it is sweeping, and no others', async () => withTemp(async dir => {
+  const dead = spawnSync(process.execPath, ['-e', ''])
+  const previous = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = join(dir, 'claude')
+  try {
+    const projects = join(dir, 'claude', 'projects')
+    const stale = join(dir, `${RUN_PREFIX}dead01`)
+    const live = join(dir, `${RUN_PREFIX}live01`)
+    const own = join(stale, 'v1', 'work')
+    const others = [join(live, 'v1', 'work'), join(dir, 'elsewhere', `${RUN_PREFIX}dead01`, 'v1', 'work'), join(stale, 'v2', 'work', 'deeper')]
+    mkdirSync(stale)
+    writeFileSync(join(stale, 'owner.json'), JSON.stringify({ pid: dead.pid, groups: [], works: [own, ...others] }))
+    for (const work of [own, ...others]) mkdirSync(join(projects, encodeCwd(work)), { recursive: true })
+    const swept = await sweepStale(dir)
+    assert.deepEqual(swept.removed, [stale])
+    assert.deepEqual(readdirSync(projects).toSorted(), others.map(work => encodeCwd(work)).toSorted())
+    assert.equal(swept.refused.length, others.length)
+    for (const work of others) assert.ok(swept.refused.some(line => line.includes(`not inside this run directory, its transcripts left alone: ${work}`)), work)
+  } finally {
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = previous
+  }
+}))
+
 test('an owner file that is not the shape of one names nothing to signal or remove, and does not stop the sweep', async () => withTemp(async dir => {
   const dead = spawnSync(process.execPath, ['-e', ''])
   const bystander = spawn('/bin/sleep', ['60'], { detached: true, stdio: 'ignore' })
@@ -862,7 +922,7 @@ const member = (pid, pgid, start, command) => ({ pid, pgid, start, command })
 
 test('a process group is the claim\'s only if its leader started when the claim says and names the sandbox, or, with no leader, every member runs from or works in it', () => {
   const claim = { pgid: 500, start: START, root: '/tmp/run-x/v1' }
-  const works = new Map([[502, '/tmp/run-x/v1/work/sub'], [503, '/Users/someone/project'], [504, '/tmp/run-x/v10/work']])
+  const works = new Map([[502, '/tmp/run-x/v1/work/sub'], [503, '/Users/someone/project'], [504, '/tmp/run-x/v10/work'], [507, '/tmp/run-x/v1']])
   const owned = (...members) => ownershipOf(claim, members, pid => works.get(pid))
   const leader = command => member(500, 500, START, command)
   const dsh = 'node /x/dsh --profile acp --patch /tmp/run-x/v1/live-compat.patch.yml'
@@ -872,6 +932,7 @@ test('a process group is the claim\'s only if its leader started when the claim 
   assert.match(owned(leader('/bin/sleep 60')).why, /does not name \/tmp\/run-x\/v1/)
   assert.match(owned(leader('node /x/dsh --patch /tmp/run-x/v10/p.yml')).why, /does not name/)
   assert.deepEqual(owned(member(502, 500, START, 'claude --print')), { proven: true, alive: true })
+  assert.deepEqual(owned(member(507, 500, START, 'sleep 30')), { proven: true, alive: true })
   assert.deepEqual(owned(member(502, 500, START, 'claude'), member(505, 500, START, 'node /tmp/run-x/v1/helper.js')), { proven: true, alive: true })
   assert.match(owned(member(502, 500, START, 'claude'), member(503, 500, START, 'sleep 30')).why, /pid 503 \(sleep 30\) neither runs from nor works in \/tmp\/run-x\/v1/)
   assert.match(owned(member(504, 500, START, 'sleep 30')).why, /pid 504/)
@@ -1016,6 +1077,90 @@ test('nothing is signalled when the process table cannot be read, and the second
   }
 }))
 
+test('the claim on a group just started is made only from a table that can prove it, and a group with no process in it is gone', () => {
+  const root = '/tmp/run-x/v1'
+  const dsh = `node /x/dsh --profile acp --patch ${root}/live-compat.patch.yml`
+  const self = member(process.pid, process.pid, START, 'node --test')
+  const claimed = (...members) => claimLeader(500, root, () => [self, ...members])
+  assert.deepEqual(claimed(member(500, 500, START, dsh), member(501, 500, START, 'claude')), { kind: 'claim', claim: { pgid: 500, start: START, root } })
+  assert.deepEqual(claimed(), { kind: 'gone' })
+  assert.deepEqual(claimed(member(9, 9, START, 'unrelated')), { kind: 'gone' })
+  assert.deepEqual(claimed(member(500, 400, START, dsh)), { kind: 'gone' }, 'a process with the number is not the leader of a group of that number unless it is in it')
+  assert.deepEqual(claimLeader(500, root, () => undefined), { kind: 'unproven', why: 'the process table could not be read' })
+  assert.match(claimLeader(500, root, () => [member(500, 500, START, dsh)]).why, /does not list this process/)
+  assert.match(claimed(member(501, 500, START, dsh)).why, /the leader of group 500 is not in the process table, though other members are/)
+  assert.match(claimed(member(500, 500, START, '/bin/sleep 60')).why, /does not name \/tmp\/run-x\/v1/)
+  assert.match(claimed(member(500, 500, START, 'node /x/dsh --patch /tmp/run-x/v10/p.yml')).why, /does not name/)
+})
+
+test('dsh is started with its group recorded: a read of the process table that fails once is tried again, and the group is the one dsh leads', () => withTemp(async dir => {
+  const recorded = []
+  let reads = 0
+  const failsOnce = () => {
+    reads += 1
+    return reads === 1 ? undefined : liveProcesses()
+  }
+  const hooks = process.listenerCount('exit')
+  const dsh = await startDsh(fakeSandbox(dir), claim => { recorded.push(claim) }, false, { processes: failsOnce })
+  try {
+    assert.equal(reads, 2)
+    assert.deepEqual(recorded, [{ pgid: dsh.pid, start: liveProcesses().find(candidate => candidate.pid === dsh.pid).start, root: dir }])
+    assert.deepEqual(ownershipOf(recorded[0], liveProcesses(), cwdOf), { proven: true, alive: true })
+    assert.equal(process.listenerCount('exit'), hooks + 1)
+  } finally {
+    await dsh.stop()
+  }
+  assert.equal(process.listenerCount('exit'), hooks, 'the hook that ends dsh\'s group at exit goes when dsh has been stopped')
+}))
+
+const namingDir = dir => liveProcesses().filter(candidate => candidate.command.includes(dir))
+
+test('dsh that cannot be given a recorded group is ended with everything in its group and the start fails, whether the table cannot be read or the record cannot be written', async () => {
+  for (const [how, expected] of [['table', /process group could not be recorded: the process table could not be read/], ['record', /process group could not be recorded: the owner file is full/]]) {
+    await withTemp(async dir => {
+      const led = []
+      const recorded = []
+      const looking = () => {
+        led.push(...namingDir(dir).map(candidate => candidate.pid))
+        return how === 'table' ? undefined : liveProcesses()
+      }
+      const record = claim => {
+        if (how === 'record') throw new Error('the owner file is full')
+        recorded.push(claim)
+      }
+      const outcome = await startDsh(fakeSandbox(dir, 'ignore-eof'), record, false, { processes: looking }).then(started => ({ started }), error => ({ error }))
+      try {
+        assert.equal(outcome.started, undefined, `${how}: dsh was started`)
+        assert.match(outcome.error.message, expected, how)
+        const [leader] = led
+        assert.ok(leader !== undefined, `${how}: dsh was running when its group was looked for`)
+        assert.deepEqual(recorded, [], how)
+        assert.equal(liveProcesses().some(candidate => candidate.pid === leader), false, `${how}: dsh was still there when the start failed`)
+        await until(() => liveProcesses().every(candidate => candidate.pgid !== leader), `${how}: everything in dsh's group to be gone`, 3_000)
+      } finally {
+        if (outcome.started !== undefined) reap(outcome.started.pid)
+        for (const leader of led) reap(leader)
+      }
+    })
+  }
+})
+
+test('stop ends a dsh that ignores the end of its input, and what is left in its group, once it has proven the group is dsh\'s', () => withTemp(async dir => {
+  const dsh = await startDsh(fakeSandbox(dir, 'ignore-eof'), () => {}, false, { exitLimitMs: 300 })
+  try {
+    await dsh.start()
+    assert.equal(liveProcesses().filter(candidate => candidate.pgid === dsh.pid).length, 2, 'dsh and the sleep it started share the group')
+    const began = Date.now()
+    const stopped = await dsh.stop()
+    assert.ok(Date.now() - began < 5_000, 'stop waited no longer than the limit it was given')
+    assert.equal(stopped.groupRefused, undefined)
+    assert.equal(groupAlive(dsh.pid), false)
+    await until(() => liveProcesses().every(candidate => candidate.pgid !== dsh.pid), 'everything in dsh\'s group to be gone')
+  } finally {
+    reap(dsh.pid)
+  }
+}))
+
 test('teardown undoes the last thing set up first, once, whatever fails, and takes no new work once it has begun', async () => {
   const order = []
   const reported = []
@@ -1112,6 +1257,23 @@ test('an interrupt while dsh is running stops dsh first, then removes the run di
   assert.doesNotMatch(run.output.err, /cleanup failed/)
   assert.deepEqual(run.leftovers(), { entries: [], processes: [] })
   assert.equal(existsSync(join(dir, 'results')), false)
+}))
+
+test('while a run is in flight its owner file names the process group dsh leads, with the sandbox as its root', () => withTemp(async dir => {
+  const run = runMain(dir)
+  const ownerOf = () => {
+    const [name] = readdirSync(run.temp).filter(entry => entry.startsWith(RUN_PREFIX))
+    return name === undefined ? undefined : { name, owner: JSON.parse(readFileSync(join(run.temp, name, 'owner.json'), 'utf8')) }
+  }
+  await until(() => ownerOf()?.owner.groups.length === 1, 'the owner file to name dsh\'s group')
+  const { name, owner } = ownerOf()
+  const [group] = owner.groups
+  assert.equal(group.root, join(realpathSync(run.temp), name, 'v1'))
+  assert.deepEqual(ownershipOf(group, liveProcesses(), cwdOf), { proven: true, alive: true })
+  assert.equal(liveProcesses().find(candidate => candidate.pid === group.pgid).pgid, group.pgid)
+  run.child.kill('SIGINT')
+  assert.equal((await run.closed).code, 130, run.output.err)
+  assert.deepEqual(run.leftovers(), { entries: [], processes: [] })
 }))
 
 test('the lock is taken once, refused while its holder lives, and taken over from a dead one', () => withTemp(dir => {
