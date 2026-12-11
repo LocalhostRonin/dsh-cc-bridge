@@ -15,7 +15,7 @@ Changes since Shane Conner's original [dsh-claude-bridge](https://github.com/sha
 - A guard against usage credits. A request that usage credits would pay for is stopped with a non-retryable `QUOTA` error that names the plan's reset time, and new requests are refused until then. The new `allowExtraUsage` option lets usage credits pay.
 - Reasoning effort per model. Each model advertises the levels the CLI sends as named, and a level it does not offer is refused with `UNSUPPORTED_REASONING_EFFORT` before the CLI starts.
 - Typed errors for CLI failures. A failed result from the CLI now ends the turn with a code (`AUTH`, `QUOTA`, `CONTEXT_WINDOW_EXCEEDED`, `UNKNOWN`) and the CLI's own detail, instead of a silent stop.
-- `INVALID_RESPONSE` for a tool call with no usable id or name, and `INVALID_REQUEST` for a tool whose parameter schema is not an object.
+- `MALFORMED_RESPONSE` for a tool call with no usable id or name, and `INVALID_REQUEST` for a tool whose parameter schema is not an object. Both are codes dsh's own DeepSeek provider raises for the same situations. Neither is retried by default; dsh 0.2.2 and later can be set to retry `MALFORMED_RESPONSE`.
 - An opt-in live smoke check, `npm run smoke:live`, that runs one real tool round on your Claude login.
 - Documentation: a short README, and `docs/` with how it works, configuration, troubleshooting, development and decision records.
 - A formal model of the session rules in `specs/session-continuity`, written in Quint.
@@ -47,4 +47,4 @@ Changes since Shane Conner's original [dsh-claude-bridge](https://github.com/sha
 - A tag opener split across two text blocks could reach the prompt unescaped. It is now escaped.
 - Fable 5 now uses its 1M-token window, as the other models that get it with no setting do.
 - Test coverage grew from two files to property tests over event orderings, replays of recorded SDK streams and a coverage floor that only rises. CI runs on Node 22.19, 24 and 25.
-- The bridge type-checks again against dsh-llm 0.2.2 and 0.2.3, where the error code must be one of dsh's own. Two types that said "any string" now name the codes they hold, and CI checks, builds and tests against those two versions as well.
+- The bridge type-checks against dsh-llm 0.2.2 and 0.2.3, where the error code must be one of dsh's own. Two types that said "any string" now name the codes they hold, and CI checks, builds and tests against those two versions as well.

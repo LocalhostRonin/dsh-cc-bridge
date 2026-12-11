@@ -12,7 +12,7 @@ Start with the error code. The bridge raises every failure as a dsh error with a
 | `IMAGE_OFFLOAD_REQUIRED`, `UNSUPPORTED_CONTENT` | [Images](#images) |
 | `CONTEXT_WINDOW_EXCEEDED` | [Context window](#context-window) |
 | `STREAM_CLOSED` | [STREAM_CLOSED](#stream_closed) |
-| `INVALID_RESPONSE`, `INVALID_REQUEST` | [Tool errors](#tool-errors) |
+| `MALFORMED_RESPONSE`, `INVALID_REQUEST` | [Tool errors](#tool-errors) |
 
 ## Not signed in
 
@@ -95,10 +95,10 @@ Code `CONTEXT_WINDOW_EXCEEDED`: `Claude Code reports the conversation does not f
 
 ## Tool errors
 
-- `INVALID_RESPONSE`: Claude Code streamed a tool call with no usable id or name, so the call cannot be paired with a result.
+- `MALFORMED_RESPONSE`: Claude Code streamed a tool call with no usable id or name, so the call cannot be paired with a result.
 - `INVALID_REQUEST`: dsh offered a tool whose parameter schema is not an object. MCP requires an object schema. The message names the tool.
 
-Both are codes dsh defines and its other providers also raise, so the message is what tells you the bridge raised it. Neither is retried by default.
+Both are codes dsh defines, and dsh's own DeepSeek provider raises the same code for the same situation: `MALFORMED_RESPONSE` for a streamed tool call whose id or name is empty or not a string, `INVALID_REQUEST` for a request the service refuses with HTTP 400 or 413. The message is what tells you the bridge raised it. Neither is retried by default. dsh 0.2.2 and later list `MALFORMED_RESPONSE` among the codes its retry settings can retry; `INVALID_REQUEST` is not one of them.
 
 ## Other failures
 

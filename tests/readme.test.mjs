@@ -414,7 +414,7 @@ const codeProblems = (document, codes) => codes.filter(code => !document.include
 
 test('troubleshooting names every error code the source raises', () => {
   const codes = raisedCodes()
-  for (const code of ['AUTH', 'UNKNOWN', 'QUOTA', 'CONTEXT_WINDOW_EXCEEDED', 'STREAM_CLOSED', 'UNSUPPORTED_REASONING_EFFORT', 'UNSUPPORTED_CONTENT', 'IMAGE_OFFLOAD_REQUIRED', 'INVALID_RESPONSE', 'INVALID_REQUEST']) {
+  for (const code of ['AUTH', 'UNKNOWN', 'QUOTA', 'CONTEXT_WINDOW_EXCEEDED', 'STREAM_CLOSED', 'UNSUPPORTED_REASONING_EFFORT', 'UNSUPPORTED_CONTENT', 'IMAGE_OFFLOAD_REQUIRED', 'MALFORMED_RESPONSE', 'INVALID_REQUEST']) {
     assert.ok(codes.includes(code), `${code} is no longer raised, so this test does not hold it`)
   }
   assert.deepEqual(codeProblems(TROUBLESHOOTING, codes), [])

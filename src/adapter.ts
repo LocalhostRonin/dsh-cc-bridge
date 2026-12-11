@@ -259,7 +259,7 @@ const toolUseField = (block: Record<string, unknown>, field: 'id' | 'name'): str
   if (typeof value === 'string' && value !== '') return value
   throw new LlmError(
     `Claude Code streamed a tool_use block without a usable ${field}, so ${TOOL_USE_FIELD_CONSEQUENCE[field]}.`,
-    'INVALID_RESPONSE',
+    'MALFORMED_RESPONSE',
   )
 }
 

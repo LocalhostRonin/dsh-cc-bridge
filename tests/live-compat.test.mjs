@@ -682,23 +682,98 @@ test('the committed README, docs, peers and record agree', () => {
   assert.ok(Object.keys(docs).every(name => /was tested against/.test(docs[name])), 'a docs page no longer states what it was tested against, so the guard holds nothing')
 })
 
-/** What is wrong with the dsh-llm job's matrix in a workflow file: each row must be a passing result in the record, with the cordis it recorded, and each passing result the pin does not cover must have a row. */
+/** A workflow line that holds YAML: not blank and not a comment. */
+const isYaml = line => !/^\s*(?:#.*)?$/.test(line)
+const indentOf = line => line.length - line.trimStart().length
+
+/** The lines under lines[at]: those before the next line that is not indented deeper than it. Comments and blank lines never end the block. */
+const underneath = (lines, at) => {
+  const end = lines.findIndex((line, index) => index > at && isYaml(line) && indentOf(line) <= indentOf(lines[at]))
+  return lines.slice(at + 1, end < 0 ? undefined : end)
+}
+
+/** The word a one-line workflow value holds, bare or in matching quotes, or undefined for anything else: a flow collection, an anchor, an alias, a tag, a block scalar or an expression. */
+const wordOf = text => {
+  const bare = text.replace(/\s+#.*$/, '').trim()
+  const quoted = /^(["'])([^"'\\#]+)\1$/.exec(bare)
+  if (quoted !== null) return quoted[2]
+  return /^[^\s"'#{}[\],&*!|>%@`:]+$/.test(bare) ? bare : undefined
+}
+
+/**
+ * The rows of the dsh-llm job's matrix, read in the one block layout the workflow uses: `strategy:`, `matrix:`, then only `include:` with `- key: value` items.
+ * A line in any other layout is a problem that names it, so no row CI runs goes unread.
+ */
+const matrixRowsOf = job => {
+  const keyAt = (lines, indent, key) => {
+    const found = lines.flatMap((line, index) => isYaml(line) && indentOf(line) === indent && line.trimStart().startsWith(`${key}:`) ? [index] : [])
+    return found.length === 1 && new RegExp(`^ {${indent}}${key}:\\s*(?:#.*)?$`).test(lines[found[0]]) ? found[0] : -1
+  }
+  const strategy = keyAt(job, 4, 'strategy')
+  if (strategy < 0) return { problems: ['the dsh-llm job has no block-style strategy the guard can read'] }
+  const strategyLines = underneath(job, strategy)
+  const matrix = keyAt(strategyLines, 6, 'matrix')
+  if (matrix < 0) return { problems: ['the dsh-llm job has no block-style matrix the guard can read'] }
+
+  const unreadable = line => `the dsh-llm job's matrix has a line the guard cannot read: ${line.trim()}`
+  const problems = []
+  const items = []
+  underneath(strategyLines, matrix).filter(isYaml).forEach((line, index) => {
+    const first = /^ {10}- (\S.*)$/.exec(line)
+    const more = /^ {12}(\S.*)$/.exec(line)
+    if (index === 0 && /^ {8}include:\s*(?:#.*)?$/.test(line)) return
+    if (first === null && (more === null || items.length === 0)) {
+      problems.push(unreadable(line))
+      return
+    }
+    if (first !== null) items.push([])
+    items.at(-1).push({ line, text: (first ?? more)[1] })
+  })
+
+  const rows = []
+  for (const item of items) {
+    const row = new Map()
+    let readable = true
+    for (const { line, text } of item) {
+      const pair = /^(dsh-llm|cordis): (.+)$/.exec(text)
+      const value = pair === null ? undefined : wordOf(pair[2])
+      if (value === undefined || row.has(pair[1])) {
+        problems.push(unreadable(line))
+        readable = false
+      } else row.set(pair[1], value)
+    }
+    if (!readable) continue
+    if (row.size === 2) rows.push({ dshLlm: row.get('dsh-llm'), cordis: row.get('cordis') })
+    else problems.push(`a row in the dsh-llm job's matrix needs both dsh-llm and cordis: ${item[0].text}`)
+  }
+  return { rows, problems }
+}
+
+const CI_INSTALL = 'npm install --no-save @deepseek-ai/dsh-llm@${{ matrix.dsh-llm }} @deepseek-ai/cordis@${{ matrix.cordis }}'
+const CI_COMMANDS = ['npm ci', CI_INSTALL, 'npm run check', 'npm run build', 'git diff --exit-code -- lib', 'npm test']
+
+/** What is wrong with the dsh-llm job in a workflow file: each matrix row must be a passing result in the record, with the cordis it recorded, each passing result the pin does not cover must have a row, and the job must run its steps in order. A row or layout the guard cannot read is a problem, not a skip. */
 const ciMatrixProblems = ({ workflow, record, pinnedDshLlm }) => {
   const lines = workflow.split('\n')
   const start = lines.indexOf('  dsh-llm:')
   if (start < 0) return ['the workflow has no dsh-llm job']
-  const end = lines.findIndex((line, index) => index > start && /^ {0,2}\S/.test(line))
-  const job = lines.slice(start, end < 0 ? undefined : end).join('\n')
-  const rows = [...job.matchAll(/^ +- dsh-llm: (\S+)\n +cordis: (\S+)$/gm)].map(found => ({ dshLlm: found[1], cordis: found[2] }))
+  const job = underneath(lines, start)
+  const { rows, problems } = matrixRowsOf(job)
+  if (rows === undefined) return problems
   const passing = record.results.filter(result => result.status === 'pass' && result.dshLlm !== pinnedDshLlm)
-  const problems = []
   for (const row of rows) {
     const recorded = passing.find(result => result.dshLlm === row.dshLlm)
     if (recorded === undefined) problems.push(`CI row dsh-llm ${row.dshLlm} is not a passing result in the record`)
     else if (recorded.cordis !== row.cordis) problems.push(`CI row dsh-llm ${row.dshLlm} has cordis ${row.cordis}; the record has ${recorded.cordis}`)
   }
   for (const result of passing.filter(result => !rows.some(row => row.dshLlm === result.dshLlm))) problems.push(`the record has a passing result for dsh-llm ${result.dshLlm} with no CI row`)
-  if (!job.includes('npm install --no-save @deepseek-ai/dsh-llm@${{ matrix.dsh-llm }} @deepseek-ai/cordis@${{ matrix.cordis }}')) problems.push('the job does not install the matrix row\'s dsh-llm and cordis')
+  const runs = job.map(line => /^\s*(?:- )?run: (.+)$/.exec(line)?.[1])
+  let ran = -1
+  for (const command of CI_COMMANDS) {
+    const at = runs.indexOf(command, ran + 1)
+    if (at >= 0) ran = at
+    else problems.push(command === CI_INSTALL ? 'the job does not install the matrix row\'s dsh-llm and cordis' : `the job does not run ${command} after the steps before it`)
+  }
   return problems
 }
 
@@ -714,14 +789,50 @@ test('the CI job for newer dsh-llm versions has one row per passing result the p
     assert.ok(workflow.includes(from), `the workflow no longer has ${from}`)
     return ciMatrixProblems({ ...input, workflow: workflow.replace(from, to) })
   }
+  const [head, jobText] = workflow.split('\n  dsh-llm:\n')
+  const inJob = (from, to) => {
+    assert.ok(jobText.includes(from), `the dsh-llm job no longer has ${from}`)
+    return ciMatrixProblems({ ...input, workflow: `${head}\n  dsh-llm:\n${jobText.replace(from, to)}` })
+  }
+  const LAST_ROW = '          - dsh-llm: 0.2.3-alpha.4\n            cordis: 4.2.0-alpha.3\n'
+  const withRow = row => inJob(LAST_ROW, `${LAST_ROW}${row}`)
+  const NOT_RECORDED = 'CI row dsh-llm 0.2.2-rc.1 is not a passing result in the record'
+  const cannotRead = line => [`the dsh-llm job's matrix has a line the guard cannot read: ${line}`]
+
   assert.deepEqual(mutant('- dsh-llm: 0.2.2-rc.5', '- dsh-llm: 0.2.2-rc.4'), ['CI row dsh-llm 0.2.2-rc.4 is not a passing result in the record', 'the record has a passing result for dsh-llm 0.2.2-rc.5 with no CI row'])
   assert.deepEqual(mutant('cordis: 4.1.0', 'cordis: 4.0.5'), ['CI row dsh-llm 0.2.2-rc.5 has cordis 4.0.5; the record has 4.1.0'])
-  assert.deepEqual(mutant('- dsh-llm: 0.2.3-alpha.4\n            cordis: 4.2.0-alpha.3\n', ''), ['the record has a passing result for dsh-llm 0.2.3-alpha.4 with no CI row'])
+  assert.deepEqual(mutant(LAST_ROW, ''), ['the record has a passing result for dsh-llm 0.2.3-alpha.4 with no CI row'])
   assert.deepEqual(mutant('@deepseek-ai/cordis@${{ matrix.cordis }}', '@deepseek-ai/cordis'), ['the job does not install the matrix row\'s dsh-llm and cordis'])
   assert.deepEqual(mutant('\n  dsh-llm:\n', '\n  other:\n'), ['the workflow has no dsh-llm job'])
   const failed = { schema: 1, results: record.results.map(result => result.dshLlm === '0.2.3-alpha.4' ? { ...result, status: 'fail', checks: { ...result.checks, cancel: 'fail' } } : result) }
   assert.deepEqual(ciMatrixProblems({ ...input, record: failed }), ['CI row dsh-llm 0.2.3-alpha.4 is not a passing result in the record'])
   assert.deepEqual(ciMatrixProblems({ ...input, pinnedDshLlm: '0.2.2-rc.5' }), ['CI row dsh-llm 0.2.2-rc.5 is not a passing result in the record', 'the record has a passing result for dsh-llm 0.2.1-rc.2 with no CI row'])
+
+  // A row an unrecorded version hides in is reported however it is written: keys in the other order, a comment line before it, or a one-line map the guard cannot read.
+  assert.deepEqual(withRow('          - dsh-llm: 0.2.2-rc.1\n            cordis: 4.0.5\n'), [NOT_RECORDED])
+  assert.deepEqual(withRow('          - cordis: 4.0.5\n            dsh-llm: 0.2.2-rc.1\n'), [NOT_RECORDED])
+  assert.deepEqual(withRow('  # a comment as indented as a job name\n          - cordis: 4.0.5\n            dsh-llm: 0.2.2-rc.1\n'), [NOT_RECORDED])
+  assert.deepEqual(withRow('          - { dsh-llm: 0.2.2-rc.1, cordis: 4.0.5 }\n'), cannotRead('- { dsh-llm: 0.2.2-rc.1, cordis: 4.0.5 }'))
+  assert.deepEqual(withRow('          - { cordis: 4.0.5, dsh-llm: 0.2.2-rc.1 }\n'), cannotRead('- { cordis: 4.0.5, dsh-llm: 0.2.2-rc.1 }'))
+  assert.deepEqual(withRow('          - dsh-llm: 0.2.2-rc.1\n'), ['a row in the dsh-llm job\'s matrix needs both dsh-llm and cordis: dsh-llm: 0.2.2-rc.1'])
+  assert.deepEqual(withRow('          - dsh-llm: 0.2.2-rc.1\n            dsh-llm: 0.2.2-rc.1\n            cordis: 4.0.5\n'), cannotRead('dsh-llm: 0.2.2-rc.1'))
+  assert.deepEqual(withRow('          - dsh-llm: &pinned 0.2.2-rc.1\n            cordis: 4.0.5\n'), cannotRead('- dsh-llm: &pinned 0.2.2-rc.1'))
+  assert.deepEqual(withRow('          - dsh-llm: 0.2.2-rc.1\n            cordis: 4.0.5\n            os: macos-latest\n'), cannotRead('os: macos-latest'))
+  // Rows the guard does read are the same however they are spelled.
+  assert.deepEqual(mutant('- dsh-llm: 0.2.2-rc.5\n            cordis: 4.1.0', '- cordis: 4.1.0\n            dsh-llm: 0.2.2-rc.5'), [])
+  assert.deepEqual(mutant('- dsh-llm: 0.2.2-rc.5\n            cordis: 4.1.0', '- dsh-llm: "0.2.2-rc.5"\n            cordis: \'4.1.0\' # recorded'), [])
+
+  // Any other way to give the job rows is refused whole, because the guard cannot say what it would run.
+  assert.deepEqual(withRow('        dsh-llm: [0.2.2-rc.1]\n'), cannotRead('dsh-llm: [0.2.2-rc.1]'))
+  assert.deepEqual(withRow('        exclude:\n          - dsh-llm: 0.2.3-alpha.4\n'), [...cannotRead('exclude:'), 'a row in the dsh-llm job\'s matrix needs both dsh-llm and cordis: dsh-llm: 0.2.3-alpha.4'])
+  assert.deepEqual(inJob('      matrix:\n', '      matrix: ${{ fromJSON(vars.ROWS) }}\n'), ['the dsh-llm job has no block-style matrix the guard can read'])
+  assert.deepEqual(inJob('    strategy:\n', '    strategy: { fail-fast: false }\n'), ['the dsh-llm job has no block-style strategy the guard can read'])
+  assert.deepEqual(inJob('        include:\n', '        include: ${{ fromJSON(vars.ROWS) }}\n'), cannotRead('include: ${{ fromJSON(vars.ROWS) }}'))
+
+  // The job keeps running its steps in order.
+  assert.deepEqual(inJob('      - run: npm run check\n', ''), ['the job does not run npm run check after the steps before it'])
+  assert.deepEqual(inJob('      - run: npm test', '      - run: echo test'), ['the job does not run npm test after the steps before it'])
+  assert.deepEqual(inJob('      - run: npm run check\n      - run: npm run build\n', '      - run: npm run build\n      - run: npm run check\n'), ['the job does not run npm run build after the steps before it'])
 })
 
 test('options parse, defaults hold, and anything unknown or contradictory is refused with the usage', () => {

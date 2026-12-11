@@ -3034,7 +3034,7 @@ const MALFORMED_TOOL_USES = [
 ]
 
 for (const [name, block, field, afterGoodCall] of MALFORMED_TOOL_USES) {
-  test(`a tool_use block with ${name} fails the turn as INVALID_RESPONSE, parks nothing and starts no call`, async () => {
+  test(`a tool_use block with ${name} fails the turn as MALFORMED_RESPONSE, parks nothing and starts no call`, async () => {
     const adapter = new ClaudeBridgeAdapter({})
     const failed = await runTurn(adapter, fake => {
       if (afterGoodCall) fake.pushToolBlocks([{ id: 'toolu_A', name: 'alpha' }])
@@ -3043,12 +3043,12 @@ for (const [name, block, field, afterGoodCall] of MALFORMED_TOOL_USES) {
       fake.push({ type: 'message_stop' })
     }, { tools: [TOOL('alpha')] })
 
-    assertFailed(failed, 'INVALID_RESPONSE', TOOL_USE_MESSAGES[field])
+    assertFailed(failed, 'MALFORMED_RESPONSE', TOOL_USE_MESSAGES[field])
     // The exact message is edited along with its wording; this keeps the rule that the block's values never reach it.
     for (const value of Object.values(block).filter(value => value !== '')) {
       assert.ok(!failed.error.message.includes(String(value)), `the message echoes ${JSON.stringify(value)}`)
     }
-    assert.ok(!RETRYABLE.includes('INVALID_RESPONSE'), 'a malformed tool_use is retried by default')
+    assert.ok(!RETRYABLE.includes('MALFORMED_RESPONSE'), 'a malformed tool_use is retried by default')
     assert.equal(
       failed.chunks.filter(chunk => chunk.type === 'block-start').length, afterGoodCall ? 1 : 0,
       'only the well-formed call was announced',
@@ -4795,3 +4795,34 @@ test('the adapter tells dsh that every listed model takes images, the size to pr
   const [price] = adapter.imageRequestPricing('claude-bridge', 'claude-haiku-5-5').priceImages([imageBlock(big)])
   assert.equal(price.visualTokens, 72 * 54)
 })
+
+/**
+ * dsh's own DeepSeek provider meets some of the same situations as the bridge, and dsh's retry settings and error handling go by the code. For each such situation the bridge raises the code the provider raises.
+ * The provider's codes were read in @deepseek-ai/dsh-llm-deepseek 0.2.1-rc.2, 0.2.2-rc.5 and 0.2.3-alpha.4, in the file and function named on each row.
+ * Not a row: HTTP 400, 429 and 5xx. The provider codes them INVALID_REQUEST, RATE_LIMIT and SERVER; the bridge answers with UNKNOWN, which dsh does not retry, and FAILED_RESULTS holds that.
+ */
+const DSH_PROVIDER_CODES = [
+  ['a streamed tool call whose id or name is empty or not a string', 'MALFORMED_RESPONSE', 'translate.ts string and malformed',
+    async () => (await runTurn(new ClaudeBridgeAdapter({}), fake => {
+      fake.push({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', name: GOOD_NAME } })
+      fake.push({ type: 'content_block_stop', index: 0 })
+      fake.push({ type: 'message_stop' })
+    }, { tools: [TOOL('alpha')] })).error],
+  ['a tool whose parameter schema is not an object', 'INVALID_REQUEST', 'transport.ts providerError, for the request the service refuses',
+    () => thrownBy(new ClaudeBridgeAdapter({}).stream(baseOptions({ tools: [{ name: 'broken', description: 'x', parameters: { type: 'string' } }] })))],
+  ['an authentication failure, HTTP 401 or 403', 'AUTH', 'transport.ts providerError',
+    async () => (await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushMessage(failedResult('Invalid API key · Please run /login', 401)))).error],
+  ['a usage or credit limit', QUOTA_EXCEEDED_CODE, 'transport.ts providerError',
+    async () => (await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushMessage(failedResult('Credit balance is too low', 402)))).error],
+  ['a prompt that does not fit the context window', 'CONTEXT_WINDOW_EXCEEDED', 'transport.ts providerError',
+    async () => (await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushMessage(failedResult('Prompt is too long', 400)))).error],
+  ['an image when no attachment service is registered', 'UNSUPPORTED_CONTENT', 'images.ts, the check before an image is serialized',
+    () => thrownBy(new ClaudeBridgeAdapter({}).stream(baseOptions({ messages: [looking('see', imageBlock(SHOT))] })))],
+]
+
+for (const [situation, code, site, raise] of DSH_PROVIDER_CODES) {
+  test(`${situation} raises ${code}, the code dsh's own DeepSeek provider raises for it (${site})`, async () => {
+    const error = await raise()
+    assert.equal(error?.code, code)
+  })
+}
