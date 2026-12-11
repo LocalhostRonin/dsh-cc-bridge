@@ -700,13 +700,31 @@ test('the claims guard reports a docs sentence and peer ranges the record does n
   assert.deepEqual(claims({ peers: { '@deepseek-ai/cordis': '*' } }), ['package.json has no peer dependency on @deepseek-ai/dsh-llm'])
 })
 
+/** A docs page may not say which dsh versions the bridge was tested with: the README line is the one place the record backs, and a list kept in prose falls behind it. */
+const docsTestedVersionProblems = (name, text) => text.split(/(?<=\.)\s+|\n/)
+  .filter(sentence => /\btested\b/i.test(sentence) && /\bdsh\b/i.test(sentence) && /\d+\.\d+\.\d+/.test(sentence))
+  .map(sentence => `${name} says "${sentence.slice(0, 70)}"; only the README line, which the record backs, names the dsh versions the bridge was tested with`)
+
+test('the docs guard reports a sentence that names a tested dsh version', () => {
+  const page = text => docsTestedVersionProblems('docs/page.md', text)
+  assert.deepEqual(page('The bridge is built and typechecked against `@deepseek-ai/dsh-llm` 0.2.1-rc.2. The tested floor is 2.1.336. A model was tested on dsh.'), [])
+  assert.deepEqual(page('The README line reads `Tested with dsh <versions> on <model> (commit <sha>).` and nothing else.'), [])
+  assert.deepEqual(page('The bridge was tested against `@deepseek-ai/dsh-llm` 0.2.1-rc.2. The peer range has no minimum.'), [
+    'docs/page.md says "The bridge was tested against `@deepseek-ai/dsh-llm` 0.2.1-rc.2."; only the README line, which the record backs, names the dsh versions the bridge was tested with',
+  ])
+  assert.equal(page('Tested with dsh 0.2.2-rc.5 and 0.2.3-alpha.4 on Claude Haiku 5.5.').length, 1)
+  assert.equal(page('First line.\nIt was tested on dsh 0.2.1-rc.2 and 0.2.2-rc.5\nand more.').length, 1)
+})
+
 test('the committed README, docs, peers and record agree', () => {
   const record = parseRecord(readFileSync(join(ROOT, 'docs', 'live-compat.json'), 'utf8'))
   assert.deepEqual(record.problems, [])
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
-  const docs = Object.fromEntries(['how-it-works.md', 'troubleshooting.md'].map(file => [`docs/${file}`, readFileSync(join(ROOT, 'docs', file), 'utf8')]))
+  const docs = Object.fromEntries(readdirSync(join(ROOT, 'docs'), { recursive: true }).filter(file => file.endsWith('.md'))
+    .map(file => [`docs/${file}`, readFileSync(join(ROOT, 'docs', file), 'utf8')]))
+  assert.ok(Object.keys(docs).includes('docs/how-it-works.md'), 'the docs scan found no pages, so the guard holds nothing')
   assert.deepEqual(claims({ record: record.record, readme: readFileSync(join(ROOT, 'README.md'), 'utf8'), docs, peers: pkg.peerDependencies, pinnedDshLlm: pkg.devDependencies['@deepseek-ai/dsh-llm'] }), [])
-  assert.ok(Object.keys(docs).every(name => /was tested against/.test(docs[name])), 'a docs page no longer states what it was tested against, so the guard holds nothing')
+  assert.deepEqual(Object.entries(docs).flatMap(([name, text]) => docsTestedVersionProblems(name, text)), [])
 })
 
 /**

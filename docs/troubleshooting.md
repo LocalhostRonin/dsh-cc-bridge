@@ -81,7 +81,7 @@ Pick a level from the [model table](configuration.md#models), or leave the level
 
 **`IMAGE_OFFLOAD_REQUIRED`.** The request carries more than 100 images or more than 20 MiB of base64. The message reads `the request carries more images than 100 or 20971520 base64 bytes; N more of the oldest must be offloaded.` The error carries the number to offload, and dsh is expected to offload that many of the oldest images and call again. If you see it surfaced, that retry did not happen; remove or offload older images.
 
-**`UNSUPPORTED_CONTENT`.** `an image needs the attachment service, and none is registered.` The harness the plugin is loaded into has no image attachment service. The bridge was tested against `@deepseek-ai/dsh-llm` 0.2.1-rc.2.
+**`UNSUPPORTED_CONTENT`.** `an image needs the attachment service, and none is registered.` The harness the plugin is loaded into has no image attachment service. The bridge is built and typechecked against `@deepseek-ai/dsh-llm` 0.2.1-rc.2, the version its development dependency pins.
 
 An image in an assistant message is never sent. It shows up as `<omitted type="image"/>`, not as an error.
 
