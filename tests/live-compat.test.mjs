@@ -13,7 +13,6 @@ import { Duplex } from 'node:stream'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import semver from 'semver'
 import { describePlan, fingerprintOf, planFor, seenOf } from '../src/continuity.ts'
 import { MODELS } from '../src/models.ts'
 import { startDsh } from '../scripts/live-compat/acp.ts'
@@ -660,11 +659,8 @@ test('the statuses, the report and the summary say what ran', () => {
 
 const CLAIM_MODELS = { [MODEL]: MODEL_NAME }
 const CLAIMS = {
-  record: RECORD, readme: '# Title\n\nNothing about tests.\n', docs: { 'docs/how-it-works.md': 'The bridge was tested against `@deepseek-ai/dsh-llm` 0.2.1-rc.2.' },
-  peers: { '@deepseek-ai/cordis': '*', '@deepseek-ai/dsh-llm': '*' }, pinnedDshLlm: '0.2.1-rc.2', modelNames: CLAIM_MODELS,
-  range: { satisfies: (version, range) => semver.satisfies(version, range, { includePrerelease: true }), branches: range => new Range(range).set.map(set => set.map(comparator => comparator.value).join(' ')) },
+  record: RECORD, readme: '# Title\n\nNothing about tests.\n', peers: { '@deepseek-ai/cordis': '*', '@deepseek-ai/dsh-llm': '*' }, modelNames: CLAIM_MODELS,
 }
-const { Range } = semver
 
 const claims = (change = {}) => claimsProblems({ ...CLAIMS, ...change })
 const readmeWith = line => `# Title\n\n${line}\n`
@@ -688,10 +684,7 @@ test('the claims guard reports a README that claims more than the record shows',
   assert.match(claims({ readme: readmeWith('We tested on a few versions of dsh.') })[0], /in a form this guard cannot check/)
 })
 
-test('the claims guard reports a docs sentence and peer ranges the record does not back', () => {
-  const sentence = version => ({ 'docs/how-it-works.md': `The bridge was tested against \`@deepseek-ai/dsh-llm\` ${version}. More.` })
-  assert.deepEqual(claims({ docs: sentence('0.2.2-rc.5') }), [])
-  assert.deepEqual(claims({ docs: sentence('0.9.0') }), ['docs/how-it-works.md says the bridge was tested against dsh-llm 0.9.0; the record and the pin say 0.2.1-rc.2, 0.2.2-rc.5'])
+test('the claims guard reports peer ranges the record does not back', () => {
   const peers = range => ({ '@deepseek-ai/cordis': '*', '@deepseek-ai/dsh-llm': range })
   assert.deepEqual(claims({ peers: peers('>=0.2.2-rc.5') }), [])
   assert.deepEqual(claims({ peers: peers('0.2.2-rc.5 || ^0.3.0') }), ['the @deepseek-ai/dsh-llm range "0.2.2-rc.5 || ^0.3.0" has the alternative ">=0.3.0 <0.4.0-0", which no passing result in the record satisfies'])
@@ -727,9 +720,12 @@ const markdownBlocks = text => {
   return blocks
 }
 
-/** A docs page may not say which dsh versions the bridge was tested with: the README line is the one place the record backs, and a list kept in prose falls behind it. Any N.N counts as a version, so `dsh 0.3` is caught and so is a CLI or model number in the same sentence. */
+/** `dsh 1`, `dsh-llm` next or `dsh-llm@latest`: a bare major or a dist-tag right after the package names a version without an N.N. */
+const NAMED_AFTER_DSH = /\bdsh(?:-llm)?(?:@|`?\s+)(?:v?\d+\b|(?:latest|next|beta|alpha|rc|canary|nightly)\b)/i
+
+/** A docs page may not say which dsh versions the bridge was tested with: the README line is the one place the record backs, and a list kept in prose falls behind it. Any N.N counts as a version, so `dsh 0.3` is caught and so is a CLI or model number in the same sentence; a bare major or a dist-tag right after dsh or dsh-llm counts too. */
 const docsTestedVersionProblems = (name, text) => markdownBlocks(text).flatMap(block => block.split(/(?<=\.)\s+/))
-  .filter(sentence => /\btested\b/i.test(sentence) && /\bdsh\b/i.test(sentence) && /\d+\.\d+/.test(sentence))
+  .filter(sentence => /\btested\b/i.test(sentence) && /\bdsh\b/i.test(sentence) && (/\d+\.\d+/.test(sentence) || NAMED_AFTER_DSH.test(sentence)))
   .map(sentence => `${name} says "${sentence.slice(0, 70)}"; only the README line, which the record backs, names the dsh versions the bridge was tested with`)
 
 test('the docs guard reports a sentence that names a tested dsh version', () => {
@@ -744,12 +740,19 @@ test('the docs guard reports a sentence that names a tested dsh version', () => 
   assert.equal(page('The bridge was\ntested against dsh\n0.2.1-rc.2 last week.').length, 1)
   assert.equal(page('- The bridge was tested\n  against dsh 0.2.1-rc.2.\n- Done.').length, 1)
   assert.equal(page('The bridge was tested against dsh 0.3. Later.').length, 1)
+  assert.equal(page('It was tested against `@deepseek-ai/dsh-llm` latest.').length, 1)
+  assert.equal(page('It was tested against `@deepseek-ai/dsh-llm` next, see below.').length, 1)
+  assert.equal(page('It was tested against `@deepseek-ai/dsh-llm` 1.').length, 1)
+  assert.equal(page('It was tested against dsh v1 and more.').length, 1)
+  assert.equal(page('It was tested against `@deepseek-ai/dsh-llm@next` today.').length, 1)
+  assert.deepEqual(page('It was tested on dsh and then on the next release of the CLI.'), [])
   assert.deepEqual(page('The tested floor is 2.1.\nThe dsh harness loads it.'), [])
   assert.deepEqual(page('Tested\n\ndsh 0.2.1-rc.2'), [])
   assert.deepEqual(page('## Tested\ndsh 0.2.1-rc.2 loads it.'), [])
   assert.deepEqual(page('- tested\n- dsh 0.2.1-rc.2'), [])
   assert.deepEqual(page('| tested |\n| dsh 0.2.1-rc.2 |'), [])
   assert.deepEqual(page('```\ntested\ndsh 0.2.1-rc.2\n```'), [])
+  assert.deepEqual(page('The bridge was tested\n```\n```\nagainst dsh 0.2.1-rc.2.'), [])
 })
 
 test('the committed README, docs, peers and record agree', () => {
@@ -759,7 +762,7 @@ test('the committed README, docs, peers and record agree', () => {
   const docs = Object.fromEntries(readdirSync(join(ROOT, 'docs'), { recursive: true }).filter(file => file.endsWith('.md'))
     .map(file => [`docs/${file}`, readFileSync(join(ROOT, 'docs', file), 'utf8')]))
   assert.ok(Object.keys(docs).includes('docs/how-it-works.md'), 'the docs scan found no pages, so the guard holds nothing')
-  assert.deepEqual(claims({ record: record.record, readme: readFileSync(join(ROOT, 'README.md'), 'utf8'), docs, peers: pkg.peerDependencies, pinnedDshLlm: pkg.devDependencies['@deepseek-ai/dsh-llm'] }), [])
+  assert.deepEqual(claims({ record: record.record, readme: readFileSync(join(ROOT, 'README.md'), 'utf8'), peers: pkg.peerDependencies }), [])
   assert.deepEqual(Object.entries(docs).flatMap(([name, text]) => docsTestedVersionProblems(name, text)), [])
 })
 
@@ -840,7 +843,7 @@ test('the CI workflow, apart from its verify job, is the template rendered from 
   assert.ok(record.results.some(result => result.status === 'pass' && result.dshLlm !== pinned), 'no passing result is left for the job to hold')
 })
 
-test('a record value that would reshape the rendered workflow never reaches the template', () => {
+test('the template pastes a record value as it is, so the record is what refuses one that would reshape the workflow', () => {
   const { record, pinned } = readCi()
   const injected = '4.2.0-alpha.3\n    continue-on-error: true'
   for (const [field, value] of [['cordis', injected], ['dshLlm', 'latest']]) {

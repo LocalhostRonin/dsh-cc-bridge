@@ -1,27 +1,17 @@
 /**
  * The claims guard: what the README and the package say was tested may not exceed what docs/live-compat.json shows.
- * Pure; tests/live-compat.test.mjs reads the files and hands them in, with the semver functions.
+ * The functions are pure; the module itself loads record.ts, which loads semver. tests/live-compat.test.mjs reads the files and hands them in.
  */
 
+import { semver } from './record.ts'
 import type { LiveRecord, RecordResult } from './record.ts'
-
-export interface RangeTools {
-  satisfies(version: string, range: string): boolean
-  /** The alternatives of a range: `^1 || ^2` has two. */
-  branches(range: string): string[]
-}
 
 export interface ClaimsInput {
   readonly record: LiveRecord
   readonly readme: string
-  /** The docs pages, by name, that state which dsh-llm the bridge was tested against. */
-  readonly docs: Readonly<Record<string, string>>
   readonly peers: Readonly<Record<string, string | undefined>>
-  /** The dsh-llm the offline suite is pinned to. */
-  readonly pinnedDshLlm: string
   /** The model's name as MODELS in src/models.ts gives it, for the record's model id. */
   readonly modelNames: Readonly<Record<string, string>>
-  readonly range: RangeTools
 }
 
 /** The one README line that may claim a live test: `Tested with dsh 0.2.1-rc.2, 0.2.2-rc.5 and 0.2.3-alpha.4 on Claude Haiku 5.5 (commit 0123abc).` */
@@ -57,23 +47,19 @@ const readmeProblems = (input: ClaimsInput): string[] => {
   return problems
 }
 
-const docProblems = (input: ClaimsInput): string[] => {
-  const known = new Set([input.pinnedDshLlm, ...passed(input.record).map(result => result.dshLlm)])
-  return Object.entries(input.docs).flatMap(([name, text]) => [...text.matchAll(/was tested against `@deepseek-ai\/dsh-llm` ([\w.-]+)/g)]
-    .map(found => found[1].replace(/\.$/, '')).filter(version => !known.has(version))
-    .map(version => `${name} says the bridge was tested against dsh-llm ${version}; the record and the pin say ${[...known].join(', ')}`))
-}
+/** The alternatives of a range: `^1 || ^2` has two. */
+const branches = (range: string): string[] => new semver.Range(range).set.map(set => set.map(comparator => comparator.value).join(' '))
 
 const peerProblems = (input: ClaimsInput): string[] => Object.entries(PEER_FIELDS).flatMap(([peer, field]) => {
   const range = input.peers[peer]
   if (range === undefined) return [`package.json has no peer dependency on ${peer}`]
   if (range.trim() === '*') return []
-  const problems = input.range.branches(range).filter(branch => !passed(input.record).some(result => input.range.satisfies(result[field], branch)))
+  const problems = branches(range).filter(branch => !passed(input.record).some(result => semver.satisfies(result[field], branch, { includePrerelease: true })))
     .map(branch => `the ${peer} range "${range}" has the alternative "${branch}", which no passing result in the record satisfies`)
-  for (const result of input.record.results.filter(item => item.status === 'fail' && input.range.satisfies(item[field], range))) {
+  for (const result of input.record.results.filter(item => item.status === 'fail' && semver.satisfies(item[field], range, { includePrerelease: true }))) {
     problems.push(`the ${peer} range "${range}" admits ${result[field]}, which failed in the record (dsh ${result.dsh})`)
   }
   return problems
 })
 
-export const claimsProblems = (input: ClaimsInput): string[] => [...readmeProblems(input), ...docProblems(input), ...peerProblems(input)]
+export const claimsProblems = (input: ClaimsInput): string[] => [...readmeProblems(input), ...peerProblems(input)]
