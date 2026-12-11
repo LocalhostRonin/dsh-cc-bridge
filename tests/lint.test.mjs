@@ -38,6 +38,10 @@ const entry = (text, file = 'src/sample.ts') => ({ file, text, reason: 'exported
 const shipped = new ESLint({ cwd: ROOT, overrideConfig: [{ files: ['src/**/*'], ...tseslint.configs.disableTypeChecked }] })
 const lintShipped = async (code, filePath) => (await shipped.lintText(code, { filePath }))[0].messages
 
+// The same with the scripts' type-aware rules off, for the process.kill confinement of scripts/live-compat/.
+const shippedScripts = new ESLint({ cwd: ROOT, overrideConfig: [{ files: ['scripts/**/*'], ...tseslint.configs.disableTypeChecked }] })
+const lintKills = async (code, filePath) => (await shippedScripts.lintText(code, { filePath }))[0].messages.map(message => message.ruleId)
+
 const compiledFromSrc = () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-bridge-tsc-'))
   try {
@@ -265,4 +269,35 @@ test('stacked doc blocks fail the shipped config in tests/, lint/ and scripts/',
     const found = (await lintShipped(code, filePath)).map(message => message.ruleId)
     assert.deepEqual(found, ['local/no-stacked-doc-blocks'], filePath)
   }
+})
+
+test('a signal sent with process.kill anywhere in scripts/live-compat/ but its two proven sites is an error, however it is written', async () => {
+  const signalled = [
+    "export const f = (pgid: number) => { try { process.kill(-pgid, 'SIGKILL') } catch { /* gone */ } }",
+    'export const f = (pid: number) => process.kill(pid)',
+    "export const f = (pid: number) => process['kill'](pid, 'SIGTERM')",
+    'export const send = process.kill',
+    'export const { kill } = process',
+    "import { kill } from 'node:process'\nexport const send = kill",
+    "import process from 'process'\nexport const f = (pid: number) => process.kill(pid, 0)",
+  ]
+  for (const code of signalled) {
+    const found = await lintKills(code, 'scripts/live-compat/acp.ts')
+    assert.equal(found.length, 1, code)
+    assert.match(found[0], /^no-restricted-(syntax|imports)$/, code)
+  }
+})
+
+test('process.kill with signal 0 only asks whether a process is there, and is allowed in scripts/live-compat/; the rule stops at that directory', async () => {
+  assert.deepEqual(await lintKills('export const there = (pid: number) => process.kill(-pid, 0)', 'scripts/live-compat/acp.ts'), [])
+  assert.deepEqual(await lintKills("export const f = (pid: number) => process.kill(pid, 'SIGKILL')", 'scripts/other.ts'), [])
+})
+
+test('process.kill signals from killGroup in group.ts and signalGroup in sandbox.ts and from no other function in them', async () => {
+  const kill = name => `const ${name} = (pgid: number): void => { process.kill(-pgid, 'SIGKILL') }\nexport const used = ${name}`
+  assert.deepEqual(await lintKills(kill('killGroup'), 'scripts/live-compat/group.ts'), [])
+  assert.deepEqual(await lintKills(kill('signalGroup'), 'scripts/live-compat/sandbox.ts'), [])
+  assert.deepEqual(await lintKills(kill('signalGroup'), 'scripts/live-compat/group.ts'), ['no-restricted-syntax'])
+  assert.deepEqual(await lintKills(kill('killGroup'), 'scripts/live-compat/sandbox.ts'), ['no-restricted-syntax'])
+  assert.deepEqual(await lintKills(kill('endGroup'), 'scripts/live-compat/group.ts'), ['no-restricted-syntax'])
 })

@@ -3,6 +3,7 @@
  * Runs the live-compat main in its own process against a fake dsh, so a test can interrupt it, and see what a run leaves
  * behind. The install of dsh is the one thing replaced: HARNESS_INSTALL_FAILS=1 makes it fail, as a registry that is down does,
  * and HARNESS_INSTALL_STALLS=1 makes it a child process (with the sandbox in its command line) that only the abort signal ends.
+ * HARNESS_EXIT_LIMIT_MS shortens how long the run waits for dsh to leave once its input is closed (15 s without it).
  */
 
 import { execFile } from 'node:child_process'
@@ -33,4 +34,6 @@ const installer = {
   },
 }
 
-process.exit(await main(process.argv.slice(2), installer))
+const limit = process.env.HARNESS_EXIT_LIMIT_MS
+
+process.exit(await main(process.argv.slice(2), installer, limit === undefined ? {} : { exitLimitMs: Number(limit) }))

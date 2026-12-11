@@ -3,8 +3,11 @@
  * it, installs, the bridge tarball, and the guards that keep the run off a developer's own dsh. Setup and teardown are
  * idempotent: a run that died leaves a directory whose owner is dead, and the next run's sweep removes it with its
  * process group and its CLI transcripts. The process groups a live run started are ended through their handles (group.ts);
- * the sweep is the one place the process table decides what may be signalled, and nothing is signalled or removed that it
- * does not prove to be a dead run's own.
+ * the sweep is the one place the process table decides what may be signalled.
+ *
+ * The invariant of this directory: the harness only signals or deletes what it created and proved. What it created, it holds
+ * by a handle (a group's leader, the run directory it made); what a later run finds is the dead run's own only when the owner
+ * file and the process table or the path say so, and anything unproven is left alone and printed.
  */
 
 import { execFile, spawnSync } from 'node:child_process'
@@ -22,6 +25,7 @@ const INSTALL_LIMIT_MS = 300_000
 const ADD_LIMIT_MS = 120_000
 const KILL_GRACE_MS = 5_000
 const KILL_POLL_MS = 100
+const PS_LIMIT_MS = 3_000
 
 /** A port the run must never listen on: the one a long-running dsh server on a developer's machine may hold, which this run must not disturb. ACP is stdio, so the run opens none. */
 export const RESERVED_PORT = 3080
@@ -135,7 +139,7 @@ const readOwner = (runDir: string): { readonly owner: Owner; readonly dropped: u
 
 const writeOwner = (runDir: string, owner: Owner): void => writeFileSync(ownerFile(runDir), JSON.stringify(owner))
 
-const groupAlive = (group: number): boolean => {
+export const groupAlive = (group: number): boolean => {
   try {
     process.kill(-group, 0)
     return true
@@ -159,9 +163,9 @@ export const parseMembers = (output: string): Member[] => output.split('\n').fla
   return found === null ? [] : [{ pid: Number(found[1]), pgid: Number(found[2]), start: found[3].replaceAll(/\s+/g, ' '), command: found[4] }]
 })
 
-/** Every live process, or undefined when the process table cannot be read. */
-export const liveProcesses = (): Member[] | undefined => {
-  const listing = spawnSync('ps', ['-A', '-ww', '-o', 'pid=,pgid=,lstart=,command='], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' } })
+/** Every live process, or undefined when the process table cannot be read, which includes a `ps` that has not answered within `limitMs` (it is killed): a hung `ps` blocks the whole process, since the read is synchronous. */
+export const liveProcesses = (limitMs = PS_LIMIT_MS): Member[] | undefined => {
+  const listing = spawnSync('ps', ['-A', '-ww', '-o', 'pid=,pgid=,lstart=,command='], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' }, timeout: limitMs, killSignal: 'SIGKILL' })
   return listing.status === 0 ? parseMembers(listing.stdout) : undefined
 }
 
@@ -286,6 +290,7 @@ export const acquireLock = (base = tmpdir()): (() => void) => {
 
 export interface RunDir {
   readonly path: string
+  /** Writes a group down in the owner file, or replaces what is written for the same id (the start time comes after the group does). */
   addGroup(claim: GroupClaim): void
   addWork(work: string): void
   /** Removes everything in the run directory, the owner file last, so a removal that fails part way still leaves what a later sweep needs. */
@@ -298,7 +303,12 @@ export const createRunDir = (): RunDir => {
   writeOwner(path, owner)
   return {
     path,
-    addGroup: claim => { owner.groups.push(claim); writeOwner(path, owner) },
+    addGroup: claim => {
+      const known = owner.groups.findIndex(entry => entry.pgid === claim.pgid)
+      if (known === -1) owner.groups.push(claim)
+      else owner.groups[known] = claim
+      writeOwner(path, owner)
+    },
     addWork: work => { owner.works.push(work); writeOwner(path, owner) },
     remove: () => {
       for (const entry of readdirSync(path).filter(name => name !== OWNER_FILE)) rmSync(join(path, entry), { recursive: true, force: true })
@@ -482,9 +492,9 @@ export const descendantsOf = (rows: readonly ProcessRow[], root: number): Proces
   return found
 }
 
-export const processTable = (): ProcessRow[] => {
-  const listing = spawnSync('ps', ['-A', '-o', 'pid=,ppid=,comm='], { encoding: 'utf8' })
-  if (listing.status !== 0) throw new Error(`ps failed: ${listing.stderr.trim()}`)
+export const processTable = (limitMs = PS_LIMIT_MS): ProcessRow[] => {
+  const listing = spawnSync('ps', ['-A', '-o', 'pid=,ppid=,comm='], { encoding: 'utf8', timeout: limitMs, killSignal: 'SIGKILL' })
+  if (listing.status !== 0) throw new Error(`ps failed: ${listing.status === null ? `no answer within ${limitMs} ms` : listing.stderr.trim()}`)
   return parsePs(listing.stdout)
 }
 

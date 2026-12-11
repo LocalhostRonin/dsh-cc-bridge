@@ -4,7 +4,8 @@
  *
  *   BRIDGE_LIVE_COMPAT=1 npm run test:live-compat -- [--versions a,b] [--results-dir DIR] [--driver-check] [--write-record] [--keep-transcripts]
  *
- * Exit codes: 0 every check passed, 1 a check failed or the run broke, 3 nothing failed but a check was inconclusive, 2 refused (entry script).
+ * Exit codes: 0 every check passed, 1 a check failed or the run broke, 3 nothing failed but a check was inconclusive, 2 refused (entry script),
+ * 130, 143 and 129 interrupted by SIGINT, SIGTERM or SIGHUP after the teardown.
  */
 
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
@@ -25,6 +26,7 @@ import {
 } from './sandbox.ts'
 import type { RunDir, Sandbox, Teardown } from './sandbox.ts'
 import { startDsh } from './acp.ts'
+import type { DriverSeams } from './acp.ts'
 
 const REPO = resolve(import.meta.dirname, '..', '..')
 const RECORD_PATH = join(REPO, 'docs', 'live-compat.json')
@@ -66,7 +68,7 @@ export const parseArgs = (args: readonly string[], env: NodeJS.ProcessEnv, now: 
   return bad === undefined ? { versions: chosen, resultsDir, ...flags } : `${bad} is not a dsh version\n${USAGE}`
 }
 
-const SIGNAL_EXIT = { SIGINT: 130, SIGTERM: 143 } as const
+const SIGNAL_EXIT = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 } as const
 
 /** What main reaches outside the process through, so a test can stand in for the npm install of dsh. */
 export interface Installer {
@@ -82,6 +84,7 @@ interface Context {
   /** Aborts when the run is interrupted, ending any install still in flight. */
   readonly interrupt: AbortSignal
   readonly installer: Installer
+  readonly seams: Pick<DriverSeams, 'exitLimitMs'>
 }
 
 interface Executed {
@@ -109,11 +112,13 @@ const executeVersion = async (context: Context, index: number, version: string):
   const facts = factsOf(REPO, sandbox, version, live)
 
   const notes: string[] = []
+  const written = { start: false }
   const dsh = startDsh(sandbox, teardown, claim => {
     runDir.addGroup(claim)
-    if (claim.start === undefined) notes.push('the owner file has no start time for dsh\'s group (the process table could not say it), so a later sweep would leave that group alone')
-  }, live)
-  const stopped = { exitCode: null as number | null, stderr: '' }
+    written.start = claim.start !== undefined
+  }, live, context.seams)
+  if (!written.start) notes.push('the owner file has no start time for dsh\'s group (the process table could not say it), so a later sweep would leave that group alone')
+  const stopped = { exitCode: null as number | null, stderr: '', left: undefined as number | undefined }
   let loaded: Trace['loaded']
   let played: Awaited<ReturnType<typeof play>> = { steps: [], stoppedBecause: undefined, budgetExceeded: undefined }
   console.log(`dsh ${version}: running ${plannedRequests(scenario)} planned requests`)
@@ -148,6 +153,7 @@ const executeVersion = async (context: Context, index: number, version: string):
   const cancelled = trace.steps.find(step => step.holdersAtCancel !== undefined)
   if (cancelled !== undefined) notes.push(`CLI processes under dsh at the moment of the cancel: ${cancelled.holdersAtCancel}; commands in its process tree: ${cancelled.processesAtCancel?.join(', ') ?? 'not read'}`)
   if (stopped.exitCode !== 0) notes.push(`dsh exited with ${stopped.exitCode ?? 'a signal'}`)
+  if (stopped.left !== undefined) notes.push(`dsh left ${stopped.left} ${stopped.left === 1 ? 'process' : 'processes'} in its group when it exited${stopped.left === 0 ? '' : ' (the harness ended them)'}`)
   if (stopped.stderr.trim() !== '') notes.push(`dsh stderr, last part: ${stopped.stderr.trim().slice(-NOTE_LIMIT)}`)
   notes.push(...all.otherLogs.map(line => `dsh log: ${line.replaceAll(/\s+/g, ' ').slice(0, NOTE_LIMIT)}`))
   const requests = new Set(evidence?.sessions.flatMap(session => [...session.requests.keys()]))
@@ -185,7 +191,7 @@ export const exitCodeOf = (runs: readonly VersionRun[], broke: boolean): number 
   return statuses.includes('inconclusive') ? 3 : 0
 }
 
-export const main = async (args: readonly string[], installer: Installer = { installDsh }): Promise<number> => {
+export const main = async (args: readonly string[], installer: Installer = { installDsh }, seams: Context['seams'] = {}): Promise<number> => {
   const parsed = parseArgs(args, process.env, new Date())
   if (typeof parsed === 'string') {
     console.error(parsed)
@@ -200,7 +206,7 @@ export const main = async (args: readonly string[], installer: Installer = { ins
   teardown.add(release)
   const interrupt = new AbortController()
   let interruptedBy: keyof typeof SIGNAL_EXIT | undefined
-  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
     process.once(signal, () => {
       interruptedBy ??= signal
       interrupt.abort()
@@ -216,7 +222,7 @@ export const main = async (args: readonly string[], installer: Installer = { ins
     const runDir = createRunDir()
     teardown.add(() => { runDir.remove() })
     const tarball = options.driverCheck ? undefined : await packBridge(REPO, join(runDir.path, 'pack'), interrupt.signal)
-    const context: Context = { options, runDir, tarball, seed: randomBytes(SEED_BYTES).toString('hex'), teardown, interrupt: interrupt.signal, installer }
+    const context: Context = { options, runDir, tarball, seed: randomBytes(SEED_BYTES).toString('hex'), teardown, interrupt: interrupt.signal, installer, seams }
     for (const [index, version] of options.versions.entries()) {
       const started = Date.now()
       try {

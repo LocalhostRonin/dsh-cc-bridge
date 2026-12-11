@@ -56,6 +56,22 @@ const abortSignalTimeout = {
 
 const deferralNames = ['setTimeout', 'setInterval', 'setImmediate', 'queueMicrotask', 'nextTick']
 
+const killMessage = 'The harness only signals what it created and proved: process.kill is called in group.ts (killGroup, through the handle of a group it started) and in sandbox.ts (signalGroup, after the sweep proved the group), and anywhere else only as a probe with signal 0.'
+
+// A guard against accidents, like the timers rule above. Caught: process.kill as a call, as a value (`const send = process.kill`),
+// through a string-literal key, or destructured out of process, with the second argument anything but the literal 0, and
+// the process module imported by name. Open: globalThis.process, an alias of process, a key built at run time.
+// `inside` names the one function that may signal, in the file that holds it.
+const processKill = (inside = '') => [
+  {
+    selector: `MemberExpression:matches([computed=false][object.name='process'][property.name='kill'], [computed=true][object.name='process'][property.value='kill']):not(CallExpression[arguments.1.value=0] > MemberExpression.callee)${inside === '' ? '' : `:not(VariableDeclarator[id.name='${inside}'] *)`}`,
+    message: killMessage,
+  },
+  { selector: "VariableDeclarator[init.name='process'] > ObjectPattern > Property[key.name='kill']", message: killMessage },
+]
+
+const processModules = ['node:process', 'process']
+
 export default defineConfig(
   { ignores: ['lib/**'] },
   {
@@ -125,6 +141,15 @@ export default defineConfig(
       '@typescript-eslint/no-confusing-void-expression': ['error', { ignoreArrowShorthand: true }],
     },
   },
+  {
+    files: ['scripts/live-compat/**/*.ts'],
+    rules: {
+      'no-restricted-syntax': ['error', ...processKill()],
+      'no-restricted-imports': ['error', { paths: processModules.map(name => ({ name, message: killMessage })) }],
+    },
+  },
+  { files: ['scripts/live-compat/group.ts'], rules: { 'no-restricted-syntax': ['error', ...processKill('killGroup')] } },
+  { files: ['scripts/live-compat/sandbox.ts'], rules: { 'no-restricted-syntax': ['error', ...processKill('signalGroup')] } },
   {
     files: ['tests/**/*.mjs', 'lint/**/*.mjs', 'scripts/**/*.mjs'],
     extends: [js.configs.recommended],

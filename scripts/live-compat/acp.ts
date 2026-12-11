@@ -9,8 +9,8 @@ import { createInterface } from 'node:readline'
 import type { Readable } from 'node:stream'
 import { parseAcpLine, parseModelOptions, parseObserverLine } from './events.ts'
 import type { AcpMessage, ModelOptions, ObserverEvent, ParseError } from './events.ts'
-import { leadGroup, reapedWithin } from './group.ts'
-import { descendantsOf, liveProcesses, processTable } from './sandbox.ts'
+import { leadGroup, reapedWithin, runningId } from './group.ts'
+import { descendantsOf, groupAlive, liveProcesses, processTable } from './sandbox.ts'
 import type { GroupClaim, Member, Sandbox, Teardown } from './sandbox.ts'
 
 export type Seen =
@@ -54,41 +54,62 @@ export interface Dsh {
   cliProcesses(): number | undefined
   /** Every command name in dsh's process tree, for the record of what was and was not recognised. */
   processNames(): string[]
-  /** Closes dsh's input and waits for it to leave, ends its process group if it has not, and says how it left. A second call finds it gone and says the same. */
-  stop(): Promise<{ readonly exitCode: number | null; readonly stderr: string }>
+  /**
+   * Closes dsh's input and waits for it to leave, ends its process group if it has not, and says how it left, and how many
+   * processes were still in its group when it left on its own (undefined when it was ended instead, or the process table could
+   * not say). A second call finds it gone and says the same.
+   */
+  stop(): Promise<{ readonly exitCode: number | null; readonly stderr: string; readonly left: number | undefined }>
 }
 
 const linesOf = (stream: Readable, onLine: (line: string) => void): void => {
   createInterface({ input: stream }).on('line', onLine)
 }
 
-/** What a test replaces: how the process table is read for the start time written to the owner file, and how long `stop` waits for dsh to leave once its input is closed. */
+/** What a test replaces: how the process table is read (the start time written to the owner file, the count of what dsh left), and how long `stop` waits for dsh to leave once its input is closed. */
 export interface DriverSeams {
   readonly processes?: () => Member[] | undefined
   readonly exitLimitMs?: number
 }
 
+/** The boundary error a failed write to dsh's input is. A write that meets dsh already gone (a teardown ended it) fails with EPIPE, which is no error: its exit settles whatever was waiting for it. */
+const stdinFailure = (error: Error): ParseError | undefined => ((error as NodeJS.ErrnoException).code === 'EPIPE' ? undefined : { source: 'acp', why: `writing to dsh failed: ${error.message}` })
+
+/** What is still in a group whose leader has just been reaped, from the process table. An empty group costs no table read. Undefined when the table cannot say. */
+const leftIn = (pgid: number, processes: () => Member[] | undefined): number | undefined => (groupAlive(pgid) ? processes()?.filter(member => member.pgid === pgid).length : 0)
+
 /**
  * Starts dsh as the leader of its own process group, which the harness owns from that moment: `leadGroup` hands the group to
  * the teardown (a step that ends it by its handle) and to the owner file, for the sweep of a run that died, before it
  * returns, and nothing is awaited here between the spawn and the return, so no signal can land in between. The owner file
- * gets the leader's start time when the process table says it. If either cannot take the group (teardown has begun, the
- * file cannot be written) dsh is ended at once and this throws.
+ * gets the group's id and root first, in the spawn tick, and the leader's start time after it, when the process table says
+ * it within its limit: a table that is slow or hung delays nothing the owner file needs. If either cannot take the group
+ * (teardown has begun, the file cannot be written) dsh is ended at once and this throws.
  */
 export const startDsh = (sandbox: Sandbox, teardown: Pick<Teardown, 'add'>, recordGroup: (claim: GroupClaim) => void, hasCli: boolean, seams: DriverSeams = {}): Dsh => {
   const { processes = liveProcesses, exitLimitMs = EXIT_LIMIT_MS } = seams
+  let left: number | undefined
+  let forced = false
+  let withdrawEnd = (): void => undefined
   const group = leadGroup(sandbox.dshBin, ['--profile', 'acp', '--patch', sandbox.patch], { cwd: sandbox.work, env: sandbox.env, stdio: ['pipe', 'pipe', 'pipe', 'pipe'] }, owned => {
-    teardown.add(async () => {
+    const id = runningId(owned)
+    withdrawEnd = teardown.add(async () => {
       owned.end()
       await reapedWithin(owned, REAP_LIMIT_MS)
     })
+    owned.child.prependOnceListener('exit', () => {
+      if (!forced) left = leftIn(id, processes)
+    })
     try {
-      recordGroup({ pgid: owned.pgid, root: sandbox.root, start: processes()?.find(member => member.pid === owned.pgid)?.start })
+      recordGroup({ pgid: id, root: sandbox.root })
+      const start = processes()?.find(member => member.pid === id)?.start
+      if (start !== undefined) recordGroup({ pgid: id, root: sandbox.root, start })
     } catch (error) {
       throw new Error(`dsh was ended because its process group could not be recorded: ${(error as Error).message}`, { cause: error })
     }
   })
-  const { child, pgid } = group
+  const { child } = group
+  const pgid = runningId(group)
 
   const seen: Seen[] = []
   const waiters = new Set<Waiter>()
@@ -165,8 +186,10 @@ export const startDsh = (sandbox: Sandbox, teardown: Pick<Teardown, 'add'>, reco
     for (const waiting of pending.values()) waiting.reject(error)
     pending.clear()
   })
-  // A write that meets dsh already gone (a teardown ended it) fails with EPIPE; its exit settles what was waiting for it.
-  child.stdin.on('error', () => undefined)
+  child.stdin.on('error', error => {
+    const failure = stdinFailure(error)
+    if (failure !== undefined) push({ src: 'error', error: failure })
+  })
 
   const untilSeen: Dsh['untilSeen'] = (test, limitMs, what, from = 0) => new Promise((resolve, reject) => {
     const early = seen.slice(from).find(test)
@@ -233,10 +256,12 @@ export const startDsh = (sandbox: Sandbox, teardown: Pick<Teardown, 'add'>, reco
       if (sessionId !== undefined && group.life().state === 'running') await request('session/close', { sessionId }, CLOSE_LIMIT_MS).catch(() => undefined)
       child.stdin.end()
       await reapedWithin(group, exitLimitMs)
+      forced = group.life().state === 'running'
       group.end()
       await reapedWithin(group, REAP_LIMIT_MS)
+      withdrawEnd()
       const life = group.life()
-      return { exitCode: life.state === 'reaped' ? life.code : null, stderr }
+      return { exitCode: life.state === 'reaped' ? life.code : null, stderr, left }
     },
   }
 }

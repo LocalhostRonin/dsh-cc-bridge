@@ -9,6 +9,9 @@
  * its group outlives it, as a CLI under a dsh that crashed would), `stall-boot`, `stall-initialize` and `stall-session-new` (it
  * stops answering at that point and writes a file named `stalled` into its working directory, so a test can send a signal while
  * the harness is waiting there). FAKE_DSH_WRITES_INTO_HOME=1 makes it keep writing files into DSH_HOME, as a real dsh does while it runs.
+ * FAKE_DSH_PACE_MS makes it wait that long before it says it is up and before every request, so a test can signal the harness in the middle of a run that would otherwise be over in a blink.
+ * Two files in its working directory say where it is, each holding its pid (which is its group's id): `ready` once it is
+ * running, `eof` when its input has closed.
  */
 
 import { spawn } from 'node:child_process'
@@ -17,11 +20,16 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 
 const flaw = process.env.FAKE_DSH_FLAW
+const PACE_MS = Number(process.env.FAKE_DSH_PACE_MS ?? 0)
 const DELTA_MS = 5
 const DELTAS = 400
 const WRITE_DIRS = 20
 const LOOP_ROUNDS = 40
 const tool = flaw === 'bash-tool' ? 'bash' : 'read'
+
+const mark = name => writeFileSync(join(process.cwd(), name), String(process.pid))
+
+mark('ready')
 
 const stalls = at => {
   if (flaw !== `stall-${at}`) return false
@@ -29,8 +37,20 @@ const stalls = at => {
   return true
 }
 
-const observe = event => writeSync(3, `${JSON.stringify(event)}\n`)
+// A dsh that ignores the end of its input stays alive until it is killed, also when the harness that held its pipes is gone and a write to them fails.
+const stuck = flaw === 'ignore-eof'
+const survive = write => {
+  try {
+    write()
+  } catch (error) {
+    if (!stuck) throw error
+  }
+}
+const observe = event => { survive(() => writeSync(3, `${JSON.stringify(event)}\n`)) }
 const send = message => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
+process.stdout.on('error', error => {
+  if (!stuck) throw error
+})
 const update = (sessionId, body) => send({ method: 'session/update', params: { sessionId, update: body } })
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -50,6 +70,7 @@ const decide = () => {
 }
 
 const attempt = async body => {
+  await pause(PACE_MS)
   attempts += 1
   const id = `attempt-${attempts}`
   observe({ t: 'log', level: 'info', logger: 'claude-bridge', text: `claude-bridge session: ${decide()} session=${sessionId.slice(-8)}` })
@@ -150,7 +171,10 @@ if (flaw === 'ignore-eof') {
   keepAlive()
 }
 
-if (!stalls('boot')) observe({ t: 'observer-up' })
+if (!stalls('boot')) {
+  await pause(PACE_MS)
+  observe({ t: 'observer-up' })
+}
 createInterface({ input: process.stdin }).on('line', async line => {
   const message = JSON.parse(line)
   if (message.method === 'initialize' && stalls('initialize')) return
@@ -163,6 +187,7 @@ createInterface({ input: process.stdin }).on('line', async line => {
     send({ id: message.id, result: await methods[message.method](message.params) })
   }
 }).on('close', () => {
+  mark('eof')
   if (flaw === 'leaves-child') spawn('sleep', ['60'], { stdio: 'ignore' })
   if (flaw !== 'ignore-eof') process.exit(0)
 })

@@ -3,7 +3,12 @@
  * leads a group of its own whose id is its pid, and Node holds that pid until it reaps the leader. While the leader is
  * `running` the id is the harness's, so a signal to the group reaches only its own processes. The one signal after the reap
  * is sent in the very tick the exit event arrives, to whatever the leader left behind: the id cannot be given away while a
- * member remains, and no pid wraps in a tick. From `reaped` on, the type holds no group id, so nothing can be signalled.
+ * member remains, and no pid wraps in a tick.
+ *
+ * The id is on `Life` while the leader runs and nowhere on `Group`; `runningId` reads it for the owner record and the process
+ * table, and throws once the leader is reaped. `child.pid` stays a number after the reap (Node keeps it), so a type cannot stop
+ * a signal to it: the harness signals only what it created and proved, and the lint rule on `process.kill` (eslint.config.mjs)
+ * leaves `killGroup` below, and the sweep's proof-gated `signalGroup` in sandbox.ts, as the only places that may send one.
  */
 
 import { spawn } from 'node:child_process'
@@ -15,7 +20,6 @@ export type Life =
 
 export interface Group {
   readonly child: ChildProcessWithoutNullStreams
-  readonly pgid: number
   life(): Life
   /** Ends the whole group while its leader is not reaped, and does nothing once it is. Also the hook run when the harness itself exits. */
   end(): void
@@ -58,7 +62,7 @@ export const leadGroup = (command: string, args: readonly string[], options: Omi
       resolve(code)
     })
   })
-  const group: Group = { child, pgid, life: () => life, end, reaped }
+  const group: Group = { child, life: () => life, end, reaped }
   try {
     register(group)
   } catch (error) {
@@ -66,6 +70,13 @@ export const leadGroup = (command: string, args: readonly string[], options: Omi
     throw error
   }
   return group
+}
+
+/** The id of the group while its leader runs, to be read (the owner record, the process table) and never signalled; throws once the leader is reaped, when the id is no longer the group's. */
+export const runningId = (group: Group): number => {
+  const life = group.life()
+  if (life.state !== 'running') throw new Error('the group is reaped, so it has no id')
+  return life.pgid
 }
 
 /** Waits for the leader to be reaped, for at most `limitMs`. */

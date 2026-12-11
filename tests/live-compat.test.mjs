@@ -9,6 +9,7 @@
 import { test as nodeTest } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
+import { Duplex } from 'node:stream'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -17,7 +18,7 @@ import { describePlan, fingerprintOf, planFor, seenOf } from '../src/continuity.
 import { MODELS } from '../src/models.ts'
 import { startDsh } from '../scripts/live-compat/acp.ts'
 import { claimsProblems } from '../scripts/live-compat/claims.ts'
-import { leadGroup } from '../scripts/live-compat/group.ts'
+import { leadGroup, runningId } from '../scripts/live-compat/group.ts'
 import {
   parseAcpLine, parseDecisionLine, parseModelOptions, parseObserverLine, parseTranscript,
 } from '../scripts/live-compat/events.ts'
@@ -33,9 +34,10 @@ import {
 } from '../scripts/live-compat/scenario.ts'
 import {
   RUN_PREFIX, acquireLock, assertIsolated, createRunDir, createTeardown, cwdOf, descendantsOf, encodeCwd, factsOf, killGroup,
-  liveProcesses, ownTranscriptDir, ownershipOf, parseMembers, parsePs, removeOwnTranscripts, signalGroup, sweepStale, tempBase,
+  liveProcesses, ownTranscriptDir, ownershipOf, parseMembers, parsePs, processTable, removeOwnTranscripts, signalGroup, sweepStale, tempBase,
 } from '../scripts/live-compat/sandbox.ts'
 import { dynamicImportsOf, staticImportsOf } from './support/import-scan.mjs'
+import { runMain, withTemp } from './support/run-harness.mjs'
 
 const TEST_TIMEOUT_MS = 20_000
 const test = (name, body) => nodeTest(name, { timeout: TEST_TIMEOUT_MS }, body)
@@ -429,15 +431,6 @@ test('a stretch of the event log becomes a slice: decisions, attempts, deltas, t
   assert.deepEqual(slice.parseErrors.map(error => error.source), ['bridge-log', 'observer'])
 })
 
-const withTemp = async body => {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'live-compat-test-')))
-  try {
-    return await body(dir)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-}
-
 const noReport = message => assert.fail(`teardown reported: ${message}`)
 
 const fakeSandbox = (dir, flaw) => {
@@ -567,7 +560,7 @@ test('a dsh that dies mid-run ends the run with the reason, not a hang', async (
   const dsh = startDsh(sandbox, createTeardown(noReport), () => {}, false)
   try {
     await assert.rejects(dsh.start(), /deadline|exited/)
-    assert.deepEqual(await dsh.stop(), { exitCode: 3, stderr: '' })
+    assert.deepEqual(await dsh.stop(), { exitCode: 3, stderr: '', left: 0 })
     await assert.rejects(dsh.untilSeen(() => false, 5_000, 'anything'), /dsh has exited \(code 3\), so anything will not come/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -1145,21 +1138,22 @@ test('a group is ended whole through its handle while the leader is not reaped, 
   const hooks = process.listenerCount('exit')
   const group = leadGroup('/bin/sh', ['-c', 'sleep 30 & sleep 30'], { stdio: 'ignore' }, () => {})
   try {
-    assert.deepEqual(group.life(), { state: 'running', pgid: group.pgid })
+    assert.deepEqual(group.life(), { state: 'running', pgid: group.child.pid })
+    assert.equal(runningId(group), group.child.pid)
     assert.equal(process.listenerCount('exit'), hooks + 1)
-    await until(() => liveProcesses().filter(candidate => candidate.pgid === group.pgid).length > 1, 'the leader and its children to be up')
+    await until(() => liveProcesses().filter(candidate => candidate.pgid === group.child.pid).length > 1, 'the leader and its children to be up')
     group.end()
-    assert.deepEqual(sent, [[group.pgid, 'SIGKILL']])
+    assert.deepEqual(sent, [[group.child.pid, 'SIGKILL']])
     assert.equal(await group.reaped, null)
     assert.deepEqual(group.life(), { state: 'reaped', code: null })
-    await until(() => !groupAlive(group.pgid), 'the whole group to be gone')
+    await until(() => !groupAlive(group.child.pid), 'the whole group to be gone')
     sent.length = 0
     group.end()
     group.end()
     assert.deepEqual(sent, [], 'a group whose leader is reaped was signalled')
     assert.equal(process.listenerCount('exit'), hooks, 'the exit hook outlived the leader')
   } finally {
-    reap(group.pgid)
+    reap(group.child.pid)
   }
 }))
 
@@ -1176,7 +1170,7 @@ test('ending a group with nothing left to signal is no error, whether the system
       else group.end()
       process.kill = real
       assert.equal(group.life().state, 'running')
-      reap(group.pgid)
+      reap(group.child.pid)
       await group.reaped
     }
   } finally {
@@ -1189,9 +1183,9 @@ test('what a leader that exits on its own leaves in its group is ended in the ti
   try {
     assert.equal(await group.reaped, 0)
     assert.deepEqual(group.life(), { state: 'reaped', code: 0 })
-    await until(() => !groupAlive(group.pgid), 'what the leader left behind to be gone')
+    await until(() => !groupAlive(group.child.pid), 'what the leader left behind to be gone')
   } finally {
-    reap(group.pgid)
+    reap(group.child.pid)
   }
 })
 
@@ -1203,10 +1197,10 @@ test('the hook that ends a group when the harness exits is installed with it and
     assert.equal(typeof hook, 'function')
     hook()
     assert.equal(await group.reaped, null)
-    await until(() => !groupAlive(group.pgid), 'the whole group to be gone')
+    await until(() => !groupAlive(group.child.pid), 'the whole group to be gone')
     assert.deepEqual(process.listeners('exit'), before)
   } finally {
-    reap(group.pgid)
+    reap(group.child.pid)
   }
 })
 
@@ -1215,22 +1209,29 @@ test('a group that nothing takes is ended and the error goes on, and a command t
   assert.throws(() => leadGroup('/bin/sh', ['-c', 'sleep 30 & sleep 30'], { stdio: 'ignore' }, group => { held = group; throw new Error('nothing takes it') }), /nothing takes it/)
   try {
     assert.equal(await held.reaped, null)
-    await until(() => !groupAlive(held.pgid), 'the whole group to be gone')
+    await until(() => !groupAlive(held.child.pid), 'the whole group to be gone')
   } finally {
-    reap(held.pgid)
+    reap(held.child.pid)
   }
   assert.throws(() => leadGroup('/nonexistent/dsh', [], {}, () => assert.fail('registered')), /did not start/)
   await pause(100)
 })
 
-test('dsh is started owned: its group is the one it leads, written down with its start time, and held by the teardown at once', () => withTemp(async dir => {
+test('dsh is started owned: its group is written down at once and again with its start time, and held by the teardown', () => withTemp(async dir => {
   const recorded = []
+  const writtenBeforeEachRead = []
   const teardown = createTeardown(noReport)
   const hooks = process.listenerCount('exit')
-  const dsh = startDsh(fakeSandbox(dir), teardown, claim => { recorded.push(claim) }, false)
+  const processes = () => {
+    writtenBeforeEachRead.push(recorded.length)
+    return liveProcesses()
+  }
+  const dsh = startDsh(fakeSandbox(dir), teardown, claim => { recorded.push(claim) }, false, { processes })
   try {
-    assert.deepEqual(recorded, [{ pgid: dsh.pid, root: dir, start: liveProcesses().find(candidate => candidate.pid === dsh.pid).start }])
-    assert.deepEqual(ownershipOf(recorded[0], liveProcesses(), cwdOf), { proven: true, alive: true })
+    const { start } = liveProcesses().find(candidate => candidate.pid === dsh.pid)
+    assert.deepEqual(recorded, [{ pgid: dsh.pid, root: dir }, { pgid: dsh.pid, root: dir, start }])
+    assert.deepEqual(writtenBeforeEachRead, [1], 'the group was not in the owner file before the process table was first read')
+    assert.deepEqual(ownershipOf(recorded[1], liveProcesses(), cwdOf), { proven: true, alive: true })
     assert.equal(process.listenerCount('exit'), hooks + 1)
     await teardown.run()
     await until(() => !groupAlive(dsh.pid), 'dsh to be ended by the teardown that held it from the start')
@@ -1245,7 +1246,7 @@ test('a process table that cannot be read leaves dsh owned all the same: its gro
   const teardown = createTeardown(noReport)
   const dsh = startDsh(fakeSandbox(dir, 'ignore-eof'), teardown, claim => { recorded.push(claim) }, false, { processes: () => undefined })
   try {
-    assert.deepEqual(recorded, [{ pgid: dsh.pid, root: dir, start: undefined }])
+    assert.deepEqual(recorded, [{ pgid: dsh.pid, root: dir }])
     await teardown.run()
     await until(() => liveProcesses().every(candidate => candidate.pgid !== dsh.pid), 'dsh and what it started to be gone')
   } finally {
@@ -1262,6 +1263,20 @@ test('dsh whose group cannot be written down is ended at once, with everything i
   assert.throws(() => startDsh(fakeSandbox(dir, 'ignore-eof'), createTeardown(noReport), record, false), /dsh was ended because its process group could not be recorded: the owner file is full/)
   try {
     assert.ok(led !== undefined)
+    await until(() => liveProcesses().every(candidate => candidate.pgid !== led), 'dsh and what it started to be gone')
+  } finally {
+    reap(led)
+  }
+}))
+
+test('dsh whose start time cannot be written down is ended at once as well, and the start fails', () => withTemp(async dir => {
+  let led
+  const record = claim => {
+    led = claim.pgid
+    if (claim.start !== undefined) throw new Error('the owner file is full')
+  }
+  assert.throws(() => startDsh(fakeSandbox(dir, 'ignore-eof'), createTeardown(noReport), record, false), /dsh was ended because its process group could not be recorded: the owner file is full/)
+  try {
     await until(() => liveProcesses().every(candidate => candidate.pgid !== led), 'dsh and what it started to be gone')
   } finally {
     reap(led)
@@ -1306,6 +1321,7 @@ test('a write to a dsh that has closed its input is not fatal to the harness', (
     dsh.cancel()
     dsh.cancel()
     await pause(200)
+    assert.deepEqual(dsh.seen.filter(item => item.src === 'error'), [], 'a write to a dsh that is gone is no boundary error')
   } finally {
     await teardown.run()
   }
@@ -1317,7 +1333,7 @@ test('stop ends a dsh that ignores the end of its input, and what is left in its
     await dsh.start()
     assert.equal(liveProcesses().filter(candidate => candidate.pgid === dsh.pid).length, 2, 'dsh and the sleep it started share the group')
     const began = Date.now()
-    await dsh.stop()
+    assert.equal((await dsh.stop()).left, undefined, 'a dsh the harness ended did not leave anything')
     assert.ok(Date.now() - began < 5_000, 'stop waited no longer than the limit it was given')
     assert.equal(groupAlive(dsh.pid), false)
     await until(() => liveProcesses().every(candidate => candidate.pgid !== dsh.pid), 'everything in dsh\'s group to be gone')
@@ -1330,11 +1346,130 @@ test('stop ends what a dsh that left on its own left behind, and says how it lef
   const dsh = startDsh(fakeSandbox(dir, 'leaves-child'), createTeardown(noReport), () => {}, false)
   try {
     await dsh.start()
-    assert.deepEqual(await dsh.stop(), { exitCode: 0, stderr: '' })
+    assert.deepEqual(await dsh.stop(), { exitCode: 0, stderr: '', left: 1 })
     await until(() => liveProcesses().every(candidate => candidate.pgid !== dsh.pid), 'what dsh left in its group to be gone')
-    assert.deepEqual(await dsh.stop(), { exitCode: 0, stderr: '' })
+    assert.deepEqual(await dsh.stop(), { exitCode: 0, stderr: '', left: 1 })
   } finally {
     reap(dsh.pid)
+  }
+}))
+
+test('stop says how many processes were in dsh\'s group when it left on its own, and reads the process table only when there were some', () => withTemp(async dir => {
+  const reads = []
+  const processes = () => {
+    reads.push('read')
+    return liveProcesses()
+  }
+  const room = name => {
+    mkdirSync(join(dir, name))
+    return join(dir, name)
+  }
+  const clean = startDsh(fakeSandbox(room('clean')), createTeardown(noReport), () => {}, false, { processes })
+  try {
+    await clean.start()
+    reads.length = 0
+    assert.deepEqual(await clean.stop(), { exitCode: 0, stderr: '', left: 0 })
+    assert.deepEqual(reads, [], 'the process table was read for a group that was empty')
+  } finally {
+    reap(clean.pid)
+  }
+  const leaving = startDsh(fakeSandbox(room('leaving'), 'leaves-child'), createTeardown(noReport), () => {}, false, { processes: () => undefined })
+  try {
+    await leaving.start()
+    assert.deepEqual(await leaving.stop(), { exitCode: 0, stderr: '', left: undefined }, 'a table that cannot say leaves the count unknown, not zero')
+  } finally {
+    reap(leaving.pid)
+  }
+}))
+
+test('a group id is read from the group only while its leader runs', async () => {
+  const group = leadGroup('/bin/sh', ['-c', 'exit 0'], { stdio: 'ignore' }, () => {})
+  assert.equal(runningId(group), group.child.pid)
+  await group.reaped
+  assert.throws(() => runningId(group), /the group is reaped, so it has no id/)
+  assert.deepEqual(Object.keys(group).toSorted(), ['child', 'end', 'life', 'reaped'], 'the group carries no id of its own')
+})
+
+/** Runs `body` with a `ps` that answers nothing, ever, first on PATH. */
+const withHungPs = async (dir, body) => {
+  const bin = join(dir, 'ps-bin')
+  mkdirSync(bin)
+  writeFileSync(join(bin, 'ps'), '#!/bin/sh\nexec sleep 600\n')
+  chmodSync(join(bin, 'ps'), 0o755)
+  const previous = process.env.PATH
+  process.env.PATH = `${bin}:${previous}`
+  try {
+    return await body()
+  } finally {
+    process.env.PATH = previous
+  }
+}
+
+test('a process table read that gets no answer is cut off at the limit it is given, and says so', () => withTemp(dir => withHungPs(dir, () => {
+  const took = read => {
+    const began = Date.now()
+    read()
+    return Date.now() - began
+  }
+  assert.ok(took(() => assert.equal(liveProcesses(200), undefined)) < 2_000, 'a hung ps held the harness past its limit')
+  assert.ok(took(() => assert.throws(() => processTable(200), /ps failed: no answer within 200 ms/)) < 2_000, 'a hung ps held the harness past its limit')
+})))
+
+test('a failed write to dsh\'s input is a boundary error, except EPIPE, which is dsh already gone', () => withTemp(async dir => {
+  const real = Duplex.prototype.write
+  const failWith = code => {
+    Duplex.prototype.write = function failing() {
+      this.emit('error', Object.assign(new Error(`write ${code}`), { code }))
+      return false
+    }
+  }
+  const dsh = startDsh(fakeSandbox(dir), createTeardown(noReport), () => {}, false)
+  try {
+    await dsh.start()
+    failWith('EPIPE')
+    dsh.cancel()
+    assert.deepEqual(dsh.seen.filter(item => item.src === 'error'), [])
+    failWith('EBADF')
+    dsh.cancel()
+    assert.deepEqual(dsh.seen.filter(item => item.src === 'error'), [{ src: 'error', error: { source: 'acp', why: 'writing to dsh failed: write EBADF' } }])
+  } finally {
+    Duplex.prototype.write = real
+    await dsh.stop()
+    reap(dsh.pid)
+  }
+}))
+
+test('stop withdraws the teardown step that held dsh once dsh is gone, and not before', () => withTemp(async dir => {
+  const added = []
+  const withdrawn = []
+  const teardown = { add: step => { added.push(step); return () => { withdrawn.push(step) } } }
+  const dsh = startDsh(fakeSandbox(dir), teardown, () => {}, false)
+  try {
+    assert.equal(added.length, 1)
+    await dsh.start()
+    assert.deepEqual(withdrawn, [])
+    await dsh.stop()
+    assert.deepEqual(withdrawn, added)
+  } finally {
+    reap(dsh.pid)
+  }
+}))
+
+test('a group written to the owner file again replaces what was written for it, so the start time comes after the group', () => withTemp(dir => {
+  const previous = process.env.TMPDIR
+  process.env.TMPDIR = dir
+  try {
+    const runDir = createRunDir()
+    const written = () => JSON.parse(readFileSync(join(runDir.path, 'owner.json'), 'utf8')).groups
+    runDir.addGroup({ pgid: 4242, root: join(runDir.path, 'v1') })
+    runDir.addGroup({ pgid: 4343, root: join(runDir.path, 'v2') })
+    assert.deepEqual(written(), [{ pgid: 4242, root: join(runDir.path, 'v1') }, { pgid: 4343, root: join(runDir.path, 'v2') }])
+    runDir.addGroup({ pgid: 4242, root: join(runDir.path, 'v1'), start: 'Fri Dec 11 00:15:40 2026' })
+    assert.deepEqual(written(), [{ pgid: 4242, root: join(runDir.path, 'v1'), start: 'Fri Dec 11 00:15:40 2026' }, { pgid: 4343, root: join(runDir.path, 'v2') }])
+    runDir.remove()
+  } finally {
+    if (previous === undefined) delete process.env.TMPDIR
+    else process.env.TMPDIR = previous
   }
 }))
 
@@ -1385,26 +1520,6 @@ test('a run directory is removed with its owner file last, so a removal that sto
   }
 }))
 
-const RUN_MAIN = join(import.meta.dirname, 'support', 'run-main.mjs')
-
-/** Runs the live-compat main in its own process, over a fake dsh, with its temp dir and Claude config dir inside `dir`. */
-const runMain = (dir, env = {}) => {
-  const temp = join(dir, 'tmp')
-  mkdirSync(temp, { recursive: true })
-  const child = spawn(process.execPath, [RUN_MAIN, '--driver-check', '--versions', '0.2.2-rc.5', '--results-dir', join(dir, 'results')], {
-    env: { ...process.env, TMPDIR: temp, CLAUDE_CONFIG_DIR: join(dir, 'claude'), ...env }, stdio: ['ignore', 'pipe', 'pipe'],
-  })
-  const output = { out: '', err: '' }
-  child.stdout.on('data', chunk => { output.out += chunk })
-  child.stderr.on('data', chunk => { output.err += chunk })
-  const closed = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })))
-  const leftovers = () => ({
-    entries: readdirSync(temp).filter(name => name.startsWith(RUN_PREFIX) || name.endsWith('.lock')),
-    processes: liveProcesses().filter(candidate => candidate.command.includes(temp)).map(candidate => candidate.command),
-  })
-  return { child, temp, output, closed, leftovers }
-}
-
 const stalledFile = run => {
   const [name] = readdirSync(run.temp).filter(entry => entry.startsWith(RUN_PREFIX))
   return name === undefined ? undefined : join(run.temp, name, 'v1', 'work', 'stalled')
@@ -1422,6 +1537,16 @@ test('a run that completes leaves no run directory, no lock and no process, and 
   assert.deepEqual(run.leftovers(), { entries: [], processes: [] })
   const report = JSON.parse(readFileSync(join(dir, 'results', '0.2.2-rc.5.json'), 'utf8'))
   assert.deepEqual(report.notes.filter(note => /^dsh exited|owner file has no start time/.test(note)), [], 'dsh was ended by the teardown, not stopped when its version was done, or its start time was not written')
+  assert.deepEqual(report.notes.filter(note => /^dsh left/.test(note)), ['dsh left 0 processes in its group when it exited'])
+}))
+
+test('a run says how many processes dsh left in its group when it left on its own, and that it ended them', () => withTemp(async dir => {
+  const run = runMain(dir, { FAKE_DSH_FLAW: 'leaves-child' })
+  const { code } = await run.closed
+  assert.equal(code, 0, run.output.err)
+  const report = JSON.parse(readFileSync(join(dir, 'results', '0.2.2-rc.5.json'), 'utf8'))
+  assert.deepEqual(report.notes.filter(note => /^dsh left/.test(note)), ['dsh left 1 process in its group when it exited (the harness ended them)'])
+  assert.deepEqual(run.leftovers(), { entries: [], processes: [] })
 }))
 
 test('a run that breaks leaves no run directory, no lock and no process, and exits 1 with the reason', () => withTemp(async dir => {
