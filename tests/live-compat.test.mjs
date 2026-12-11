@@ -700,9 +700,36 @@ test('the claims guard reports a docs sentence and peer ranges the record does n
   assert.deepEqual(claims({ peers: { '@deepseek-ai/cordis': '*' } }), ['package.json has no peer dependency on @deepseek-ai/dsh-llm'])
 })
 
-/** A docs page may not say which dsh versions the bridge was tested with: the README line is the one place the record backs, and a list kept in prose falls behind it. */
-const docsTestedVersionProblems = (name, text) => text.split(/(?<=\.)\s+|\n/)
-  .filter(sentence => /\btested\b/i.test(sentence) && /\bdsh\b/i.test(sentence) && /\d+\.\d+\.\d+/.test(sentence))
+/** The units markdown renders as one: the wrapped lines of a paragraph or list item join, and a blank line, heading, table row or fence line ends the unit. */
+const markdownBlocks = text => {
+  const blocks = []
+  let open = []
+  let fenced = false
+  const close = () => {
+    if (open.length > 0) blocks.push(open.join(' '))
+    open = []
+  }
+  for (const line of text.split('\n')) {
+    if (/^\s*(```|~~~)/.test(line)) {
+      close()
+      fenced = !fenced
+    } else if (fenced || /^\s*(#{1,6}\s|\|)/.test(line)) {
+      close()
+      blocks.push(line.trim())
+    } else if (line.trim() === '') {
+      close()
+    } else {
+      if (/^\s*([-*+]|\d+[.)])\s/.test(line)) close()
+      open.push(line.trim())
+    }
+  }
+  close()
+  return blocks
+}
+
+/** A docs page may not say which dsh versions the bridge was tested with: the README line is the one place the record backs, and a list kept in prose falls behind it. A version has two or three parts, so `dsh 0.3` counts. */
+const docsTestedVersionProblems = (name, text) => markdownBlocks(text).flatMap(block => block.split(/(?<=\.)\s+/))
+  .filter(sentence => /\btested\b/i.test(sentence) && /\bdsh\b/i.test(sentence) && /\d+\.\d+/.test(sentence))
   .map(sentence => `${name} says "${sentence.slice(0, 70)}"; only the README line, which the record backs, names the dsh versions the bridge was tested with`)
 
 test('the docs guard reports a sentence that names a tested dsh version', () => {
@@ -714,6 +741,15 @@ test('the docs guard reports a sentence that names a tested dsh version', () => 
   ])
   assert.equal(page('Tested with dsh 0.2.2-rc.5 and 0.2.3-alpha.4 on Claude Haiku 5.5.').length, 1)
   assert.equal(page('First line.\nIt was tested on dsh 0.2.1-rc.2 and 0.2.2-rc.5\nand more.').length, 1)
+  assert.equal(page('The bridge was\ntested against dsh\n0.2.1-rc.2 last week.').length, 1)
+  assert.equal(page('- The bridge was tested\n  against dsh 0.2.1-rc.2.\n- Done.').length, 1)
+  assert.equal(page('The bridge was tested against dsh 0.3. Later.').length, 1)
+  assert.deepEqual(page('The tested floor is 2.1.\nThe dsh harness loads it.'), [])
+  assert.deepEqual(page('Tested\n\ndsh 0.2.1-rc.2'), [])
+  assert.deepEqual(page('## Tested\ndsh 0.2.1-rc.2 loads it.'), [])
+  assert.deepEqual(page('- tested\n- dsh 0.2.1-rc.2'), [])
+  assert.deepEqual(page('| tested |\n| dsh 0.2.1-rc.2 |'), [])
+  assert.deepEqual(page('```\n# tested\n# dsh 0.2.1-rc.2\n```'), [])
 })
 
 test('the committed README, docs, peers and record agree', () => {
