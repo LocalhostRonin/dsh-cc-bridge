@@ -589,6 +589,33 @@ test('a record parses, is written back the same, and every malformed field is na
   assert.deepEqual(problems({ schema: 1, results: [7] }), ['results[0] is not an object'])
 })
 
+test('a dsh-llm or cordis that is not one exact version is refused, with the field and the value named', () => {
+  const parsed = result => parseRecord(JSON.stringify({ schema: 1, results: [result] }))
+  const refused = [
+    ['cordis', '4.2.0-alpha.3\n    continue-on-error: true'],
+    ['dshLlm', 'latest'],
+    ['dshLlm', '^0.2.2'],
+    ['cordis', '~4.1.0'],
+    ['dshLlm', '>=0.2.2-rc.5'],
+    ['cordis', '4.1.0 || 4.2.0'],
+    ['cordis', '*'],
+    ['dshLlm', '0.2'],
+    ['dshLlm', 'v0.2.2-rc.5'],
+    ['cordis', '4.1.0 '],
+    ['dshLlm', ' 0.2.2-rc.5'],
+    ['cordis', '4.1.0\n'],
+    ['cordis', '4.1.0+build.5'],
+  ]
+  for (const [field, value] of refused) {
+    const { record, problems } = parsed({ ...RESULT, [field]: value })
+    assert.deepEqual(problems, [`results[0].${field} is not an exact version: ${JSON.stringify(value)}`])
+    assert.equal(record, undefined)
+  }
+  assert.deepEqual(parsed({ ...RESULT, dshLlm: 'latest', cordis: '^4' }).problems, ['results[0].dshLlm is not an exact version: "latest"', 'results[0].cordis is not an exact version: "^4"'])
+  assert.deepEqual(parsed({ ...RESULT, dshLlm: '' }).problems, ['results[0].dshLlm is not a non-empty string'])
+  for (const [dshLlm, cordis] of [['0.2.2-rc.5', '4.1.0'], ['0.2.3-alpha.4', '4.2.0-alpha.3'], ['1.0.0', '10.20.30']]) assert.deepEqual(parsed({ ...RESULT, dshLlm, cordis }).problems, [])
+})
+
 const RUN = {
   mode: 'live', model: MODEL, date: '2026-12-10', planned: 9, attempts: 9, transcriptRequests: 9, findings: [], decisionLines: ['claude-bridge session: mode=fresh reason=no-record session=deadbeef'], notes: ['a note | with a pipe'],
   facts: { dsh: '0.2.2-rc.5', dshLlm: '0.2.2-rc.5', cordis: '4.1.0', bridgeVersion: '0.2.0', bridgeCommit: 'a'.repeat(40), bridgeDirty: false, sdk: '0.3.336', cli: '2.1.0', node: '25.5.0' },
@@ -748,7 +775,8 @@ ${rows}    steps:
 
 const readCi = () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
-  const { record } = parseRecord(readFileSync(join(ROOT, 'docs', 'live-compat.json'), 'utf8'))
+  const { record, problems } = parseRecord(readFileSync(join(ROOT, 'docs', 'live-compat.json'), 'utf8'))
+  assert.deepEqual(problems, [])
   return { workflow: readFileSync(join(ROOT, '.github', 'workflows', 'ci.yml'), 'utf8'), record, pinned: pkg.devDependencies['@deepseek-ai/dsh-llm'] }
 }
 
@@ -756,6 +784,16 @@ test('the CI workflow, apart from its verify job, is the template rendered from 
   const { workflow, record, pinned } = readCi()
   assert.equal(withoutVerifyBody(workflow), ciTemplate(record, pinned))
   assert.ok(record.results.some(result => result.status === 'pass' && result.dshLlm !== pinned), 'no passing result is left for the job to hold')
+})
+
+test('a record value that would reshape the rendered workflow never reaches the template', () => {
+  const { record, pinned } = readCi()
+  const injected = '4.2.0-alpha.3\n    continue-on-error: true'
+  for (const [field, value] of [['cordis', injected], ['dshLlm', 'latest']]) {
+    const hostile = { ...record, results: record.results.map(result => result.dshLlm === '0.2.3-alpha.4' ? { ...result, [field]: value } : result) }
+    assert.ok(ciTemplate(hostile, pinned).includes(`${field === 'cordis' ? 'cordis' : 'dsh-llm'}: ${value}`), 'the template renders a record value as it is')
+    assert.deepEqual(parseRecord(JSON.stringify(hostile)).problems, [`results[${record.results.findIndex(result => result.dshLlm === '0.2.3-alpha.4')}].${field} is not an exact version: ${JSON.stringify(value)}`])
+  }
 })
 
 test('any change outside the verify job, or to the record the template is rendered from, makes the workflow differ from it', () => {
@@ -778,7 +816,7 @@ test('any change outside the verify job, or to the record the template is render
   const R = '    runs-on: ubuntu-latest\n'
   const ROW = '          - dsh-llm: 0.2.3-alpha.4\n            cordis: 4.2.0-alpha.3\n'
   const FLOOR = '@deepseek-ai/dsh-llm@0.2.1-rc.2'
-  // Each row is one edit inside the dsh-llm job. The ids are the probes' that got past the earlier line-by-line guards.
+  // Each row is one edit inside the dsh-llm job.
   const MUTATIONS = [
     ['a row for a version the record lacks', ROW, `${ROW}          - dsh-llm: 0.2.2-rc.1\n            cordis: 4.0.5\n`],
     ['a row version changed', '- dsh-llm: 0.2.2-rc.5', '- dsh-llm: 0.2.2-rc.4'],
@@ -799,48 +837,48 @@ test('any change outside the verify job, or to the record the template is render
     ['lint after check', `${L}${CHECK}`, `${CHECK}${L}`],
     ['npm test replaced by echo', T, '      - run: echo test'],
     ['an extra run line', T, `${T}\n      - run: echo hi`],
-    ['the install in place of npm ci (N10)', C, I],
-    ['an install before npm ci (N10b)', C, `${I}${C}`],
-    ['npm i after the install (R1)', I, `${I}      - run: npm i --no-save ${FLOOR}\n`],
-    ['npm --no-save install (R2)', I, `${I}      - run: npm --no-save install ${FLOOR}\n`],
-    ['npm add (R5)', I, `${I}      - run: npm add --no-save ${FLOOR}\n`],
+    ['the install in place of npm ci', C, I],
+    ['an install before npm ci', C, `${I}${C}`],
+    ['npm i after the install', I, `${I}      - run: npm i --no-save ${FLOOR}\n`],
+    ['npm --no-save install', I, `${I}      - run: npm --no-save install ${FLOOR}\n`],
+    ['npm add', I, `${I}      - run: npm add --no-save ${FLOOR}\n`],
     ['npm ci after the install', I, `${I}${C}`],
-    ['a chained npm ci (R3)', I, `${I}      - run: echo reset && npm ci\n`],
-    ['npm ci in a script block (R4)', I, `${I}      - run: |\n          npm ci\n`],
+    ['a chained npm ci', I, `${I}      - run: echo reset && npm ci\n`],
+    ['npm ci in a script block', I, `${I}      - run: |\n          npm ci\n`],
     ['the command on the next line', I, `${I}      - run:\n          npm ci\n`],
     ['a quoted run key', I, `${I}      - "run": npm ci\n`],
     ['a run key in a one-line map', I, `${I}      - { run: npm ci }\n`],
-    ['an anchor on the run key (N3)', I, `${I}      - &k run: npm ci\n`],
-    ['a quoted " #" before the run key (N4)', I, `${I}      - { name: "lint #2", run: npm ci }\n`],
-    ['a tag on the run key (N12)', I, `${I}      - !!str run: npm ci\n`],
-    ['an explicit ? run key (N13)', I, `${I}      - ? run\n        : npm ci\n`],
-    ['an escaped run key (N14)', I, `${I}      - "r\\x75n": npm ci\n`],
-    ['a run on the second line of a flow map (N15)', I, `${I}      - { name: x,\n          run: npm ci }\n`],
-    ['an anchor on a run value (N16)', L, '      - run: &x npm run lint\n'],
-    ['a quoted run value holding " #" (N17)', I, `${I}      - run: "npm ci #"\n`],
-    ['a hash with no space before it (N18)', T, '      - run: npm test#; npm ci'],
-    ['a trailing comment (N11)', T, `${T} # && npm ci`],
-    ['lint with || true (L1)', L, '      - run: npm run lint || true\n'],
+    ['an anchor on the run key', I, `${I}      - &k run: npm ci\n`],
+    ['a quoted " #" before the run key', I, `${I}      - { name: "lint #2", run: npm ci }\n`],
+    ['a tag on the run key', I, `${I}      - !!str run: npm ci\n`],
+    ['an explicit ? run key', I, `${I}      - ? run\n        : npm ci\n`],
+    ['an escaped run key', I, `${I}      - "r\\x75n": npm ci\n`],
+    ['a run on the second line of a flow map', I, `${I}      - { name: x,\n          run: npm ci }\n`],
+    ['an anchor on a run value', L, '      - run: &x npm run lint\n'],
+    ['a quoted run value holding " #"', I, `${I}      - run: "npm ci #"\n`],
+    ['a hash with no space before it', T, '      - run: npm test#; npm ci'],
+    ['a trailing comment', T, `${T} # && npm ci`],
+    ['lint with || true', L, '      - run: npm run lint || true\n'],
     ['a command continued on the next line', L, `${L}          && npm install --no-save ${FLOOR}\n`],
-    ['a docker uses step after the install (N1)', I, `${I}      - uses: docker://node:24\n        with:\n          entrypoint: npm\n          args: ci\n`],
-    ['an alias step after the install (N2)', I, `${I}      - &again\n        run: npm ci\n      - *again\n`],
+    ['a docker uses step after the install', I, `${I}      - uses: docker://node:24\n        with:\n          entrypoint: npm\n          args: ci\n`],
+    ['an alias step after the install', I, `${I}      - &again\n        run: npm ci\n      - *again\n`],
     ['an if on a step', T, `${T}\n        if: false`],
-    ['a quoted if (B1)', T, `${T}\n        "if": false`],
-    ['a space before the colon of if (B2)', T, `${T}\n        if : false`],
-    ['spaces after the dash before if (B3)', T, '      -   if: false\n        run: npm test'],
-    ['a step name holding if: (F1)', T, "      - name: 'skip if: never'\n        run: npm test"],
-    ["a quoted 'continue-on-error' on the job (B4)", R, `${R}    'continue-on-error': true\n`],
+    ['a quoted if', T, `${T}\n        "if": false`],
+    ['a space before the colon of if', T, `${T}\n        if : false`],
+    ['spaces after the dash before if', T, '      -   if: false\n        run: npm test'],
+    ['a step name holding if:', T, "      - name: 'skip if: never'\n        run: npm test"],
+    ["a quoted 'continue-on-error' on the job", R, `${R}    'continue-on-error': true\n`],
     ['continue-on-error on a step', CHECK, `${CHECK}        continue-on-error: true\n`],
     ['an if on the job', R, `${R}    if: false\n`],
-    ['an if after a quoted " #" in a one-line map (N4b)', T, '      - { name: "test #1", if: false, run: npm test }'],
-    ['an anchor on an if key (N5)', T, `${T}\n        &c if: false`],
-    ['a tag on continue-on-error (N5b)', T, `${T}\n        !!str continue-on-error: true`],
-    ['a job default shell (B5)', R, `${R}    defaults:\n      run:\n        shell: true {0}\n`],
-    ['an anchor on the shell key (N6)', R, `${R}    defaults:\n      run:\n        &s shell: true {0}\n`],
-    ['an escaped shell key (N6b)', T, `${T}\n        "sh\\x65ll": true {0}`],
-    ['an env on the install step (N7)', I, `${I}        env:\n          npm_config_dry_run: "true"\n`],
-    ['an env on the job (N8)', R, `${R}    env:\n      npm_config_script_shell: "true"\n`],
-    ['a working-directory on the lib/ check (N9)', LIB, `${LIB}        working-directory: docs\n`],
+    ['an if after a quoted " #" in a one-line map', T, '      - { name: "test #1", if: false, run: npm test }'],
+    ['an anchor on an if key', T, `${T}\n        &c if: false`],
+    ['a tag on continue-on-error', T, `${T}\n        !!str continue-on-error: true`],
+    ['a job default shell', R, `${R}    defaults:\n      run:\n        shell: true {0}\n`],
+    ['an anchor on the shell key', R, `${R}    defaults:\n      run:\n        &s shell: true {0}\n`],
+    ['an escaped shell key', T, `${T}\n        "sh\\x65ll": true {0}`],
+    ['an env on the install step', I, `${I}        env:\n          npm_config_dry_run: "true"\n`],
+    ['an env on the job', R, `${R}    env:\n      npm_config_script_shell: "true"\n`],
+    ['a working-directory on the lib/ check', LIB, `${LIB}        working-directory: docs\n`],
     ['an anchor line', '    timeout-minutes: 15\n', '    timeout-minutes: &t 15\n'],
     ['a comment', R, `${R}    # a comment\n`],
     ['a trailing space', R, '    runs-on: ubuntu-latest \n'],

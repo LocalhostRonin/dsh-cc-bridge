@@ -4,6 +4,7 @@
  */
 
 import { readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { CHECK_IDS } from './scenario.ts'
 import type { CheckId } from './scenario.ts'
 import type { CheckResult, Finding, Verdict } from './invariants.ts'
@@ -79,11 +80,21 @@ const VERDICTS: readonly string[] = ['pass', 'fail', 'inconclusive']
 
 const STRING_FIELDS = ['dsh', 'dshLlm', 'cordis', 'bridgeVersion', 'sdk', 'cli', 'node', 'model'] as const
 
+/** The versions CI installs: each must be one exact version, because the workflow is rendered from them. */
+const EXACT_VERSION_FIELDS = ['dshLlm', 'cordis'] as const
+
+// semver ships no types, so it is loaded here instead of imported; it is a devDependency and this script is not in `files`.
+const { valid } = createRequire(import.meta.url)('semver') as { valid: (version: string) => string | null }
+
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
 
 const resultProblems = (value: unknown, at: string): string[] => {
   if (!isObject(value)) return [`${at} is not an object`]
   const problems = STRING_FIELDS.filter(field => typeof value[field] !== 'string' || value[field] === '').map(field => `${at}.${field} is not a non-empty string`)
+  for (const field of EXACT_VERSION_FIELDS) {
+    const version = value[field]
+    if (typeof version === 'string' && version !== '' && valid(version) !== version) problems.push(`${at}.${field} is not an exact version: ${JSON.stringify(version)}`)
+  }
   if (typeof value['bridgeCommit'] !== 'string' || !COMMIT.test(value['bridgeCommit'])) problems.push(`${at}.bridgeCommit is not a 40-character commit`)
   if (typeof value['date'] !== 'string' || !DAY.test(value['date'])) problems.push(`${at}.date is not a YYYY-MM-DD date`)
   if (!Number.isSafeInteger(value['requests']) || (value['requests'] as number) < 0) problems.push(`${at}.requests is not a count`)
