@@ -1,9 +1,11 @@
 /**
  * The lifecycle fault matrix of the live compatibility test. Each row runs the whole harness (`main`, in its own process,
  * over a fake dsh) and interrupts or faults it at one chosen point; one helper then holds every row to the same
- * post-conditions, which do not depend on which wait the signal happened to land in. No row depends on how fast the machine
- * is: the fake dsh holds a signalled run open (and a run that ends by itself until the test has looked at it), so a test that
- * is kept waiting cannot find the run over, and a signal that has to land in one wait follows what the harness or the fake
+ * post-conditions, which do not depend on which wait the signal happened to land in. No row's outcome depends on how fast the
+ * machine is or on how long the test is kept waiting: the fake dsh holds a signalled run open (and a run that ends by itself
+ * until the test has looked at it), the first read of the process table is held until the test releases it (the harness gives
+ * that read more time than the test's own waits take; only the row whose read never answers keeps the harness's short limit,
+ * and it finds the run in flight either way), and a signal that has to land in one wait follows what the harness or the fake
  * writes at that point. Only the rows named for an offset after dsh is ready choose where the signal lands by the clock:
  *
  * - P1 the exit code is the signal's (130 INT, 143 TERM, 129 HUP), 0 for a run that ends by itself, 1 for a run that fails
@@ -38,6 +40,8 @@ const EXIT_LIMIT_MS = 300
 const WAIT_FOR_SIGNAL_MS = 20_000
 const TEARDOWN_HELD = 'teardown-held'
 const DEADLINE_MS = 60_000
+/** How long the harness lets a held read of the process table go unanswered: longer than the test's own waits that sit inside the hold (two), so the test ends the hold and the clock does not. */
+const HELD_READ_LIMIT_MS = 2 * DEADLINE_MS
 const RUN_LIMIT_MS = 90_000
 const RUN_BOUND_MS = 45_000
 const HUNG_PS_S = 120
@@ -233,7 +237,7 @@ const validateRows = rows => {
 /**
  * A `ps` first on the harness's PATH that notes its first call and then behaves as `mode` says, and is the real one otherwise.
  * With `hold`, the first call also waits for the test to say `release`, so the test can read the owner file and signal the
- * harness while that read is in flight and not before or after it.
+ * harness while that read is in flight and not before or after it; it gives up when the harness that called it is gone.
  */
 const psShim = (dir, mode, hold) => {
   const bin = join(dir, 'ps-bin')
@@ -241,16 +245,17 @@ const psShim = (dir, mode, hold) => {
   mkdirSync(bin)
   mkdirSync(state)
   const real = spawnSync('/bin/sh', ['-c', 'command -v ps'], { encoding: 'utf8' }).stdout.trim()
-  const once = (name, action) => `if [ ! -e "${state}/${name}" ]; then : > "${state}/${name}"; ${action}; fi`
+  // The first call takes its marker before it waits, so a first call that the harness gives up on while it waits still counts as the one that misbehaves
+  const once = (name, action) => ({ take: `if [ ! -e "${state}/${name}" ]; then : > "${state}/${name}"; first=1; fi`, action: `if [ -n "$first" ]; then ${action}; fi` })
   const behaviour = {
-    healthy: ':',
-    'fail-always': 'echo "ps: injected failure" >&2; exit 1',
+    healthy: { action: ':' },
+    'fail-always': { action: 'echo "ps: injected failure" >&2; exit 1' },
     'fail-once': once('failed', 'echo "ps: injected failure" >&2; exit 1'),
     'slow-once': once('slowed', 'sleep 1.5'),
     'hung-once': once('hung', `exec sleep ${HUNG_PS_S}`),
   }[mode]
-  const waiting = hold ? `if [ ! -e "${state}/held" ]; then : > "${state}/held"; while [ ! -e "${state}/release" ]; do sleep 0.01; done; fi` : ':'
-  writeFileSync(join(bin, 'ps'), `#!/bin/sh\n: > "${state}/called"\n${waiting}\n${behaviour}\nexec "${real}" "$@"\n`)
+  const waiting = hold ? `if [ ! -e "${state}/held" ]; then : > "${state}/held"; while [ ! -e "${state}/release" ] && kill -0 "$PPID" 2>/dev/null; do sleep 0.01; done; fi` : ':'
+  writeFileSync(join(bin, 'ps'), `#!/bin/sh\n: > "${state}/called"\n${behaviour.take ?? ':'}\n${waiting}\n${behaviour.action}\nexec "${real}" "$@"\n`)
   chmodSync(join(bin, 'ps'), 0o755)
   return { path: `${bin}:${process.env.PATH}`, called: join(state, 'called'), release: () => writeFileSync(join(state, 'release'), '') }
 }
@@ -284,9 +289,10 @@ const learnGroup = (run, ctx) => {
 }
 
 /** The groups the owner file names, waiting for a read that does not land while the file is being rewritten. */
-const groupsOf = async (run, what) => {
+const groupsOf = async (run, what, isOver) => {
   let groups
-  await until(() => (groups = ownerOf(run)?.groups) !== undefined, what)
+  await until(() => (groups = ownerOf(run)?.groups) !== undefined || isOver(), what)
+  assert.ok(groups !== undefined, `the run was over before ${what}\n${run.output.err}\n${run.output.out.slice(-600)}`)
   return groups
 }
 
@@ -375,14 +381,16 @@ const holds = async (spec, ctx, run, result) => {
 const runRow = spec => withTemp(async dir => {
   const ctx = { dir, temp: join(dir, 'tmp'), projects: join(dir, 'claude', 'projects'), started: [], alive: [], gone: [], keep: [], removed: [], pgid: undefined, ownerAtPs: undefined, ownerMidRun: undefined, refusal: undefined }
   mkdirSync(ctx.temp, { recursive: true })
-  const ps = psShim(dir, spec.ps, spec.trigger.after === 'ps')
+  const heldRead = spec.trigger.after === 'ps'
+  const ps = psShim(dir, spec.ps, heldRead)
   await spec.setup?.(ctx)
   const flaw = spec.flaw === 'writes-home' ? { FAKE_DSH_WRITES_INTO_HOME: '1' } : spec.flaw === undefined ? {} : { FAKE_DSH_FLAW: spec.flaw }
   const hold = holdOf(spec)
   const waitsForSignal = spec.signal !== undefined && spec.trigger.after === 'eof'
   const env = {
     PATH: ps.path, FAKE_DSH_PACE_MS: String(PACE_MS), HARNESS_EXIT_LIMIT_MS: String(waitsForSignal ? WAIT_FOR_SIGNAL_MS : EXIT_LIMIT_MS),
-    ...(hold === undefined ? {} : { FAKE_DSH_HOLD_AT: String(hold) }), ...(spec.signal === 'twice' ? { HARNESS_HOLDS_TEARDOWN: '1' } : {}), ...flaw,
+    ...(hold === undefined ? {} : { FAKE_DSH_HOLD_AT: String(hold) }), ...(heldRead && spec.ps !== 'hung-once' ? { HARNESS_PS_LIMIT_MS: String(HELD_READ_LIMIT_MS) } : {}),
+    ...(spec.signal === 'twice' ? { HARNESS_HOLDS_TEARDOWN: '1' } : {}), ...flaw,
   }
   const run = runMain(dir, env)
   try {
@@ -396,7 +404,7 @@ const runRow = spec => withTemp(async dir => {
       }, 'dsh to be up')
       if (hold !== undefined) {
         await until(() => over || markerExists(run, 'held'), 'dsh to be held at boot')
-        ctx.ownerMidRun = await groupsOf(run, 'the owner file, while dsh is held at boot')
+        ctx.ownerMidRun = await groupsOf(run, 'the owner file, while dsh is held at boot', () => over)
         writeFileSync(markerPath(run, 'release'), '')
       }
     } else {
@@ -406,7 +414,7 @@ const runRow = spec => withTemp(async dir => {
         learnGroup(run, ctx)
         return over || ctx.pgid !== undefined
       }, 'the id of dsh\'s group')
-      if (after === 'ps') ctx.ownerAtPs = (await groupsOf(run, 'the owner file, as the first read of the process table starts'))[0]
+      if (after === 'ps') ctx.ownerAtPs = (await groupsOf(run, 'the owner file, as the first read of the process table starts', () => over))[0]
       await pause(ms)
       // SIGKILL ends the harness where it stands, so the row lets the owner file be complete first, unless it is the first read of the table that is under test
       if (spec.signal === 'SIGKILL' && after !== 'ps') await until(() => over || ownerOf(run)?.groups.some(group => group.start !== undefined), 'the start time to be in the owner file')

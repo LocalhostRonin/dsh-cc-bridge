@@ -84,7 +84,7 @@ interface Context {
   /** Aborts when the run is interrupted, ending any install still in flight. */
   readonly interrupt: AbortSignal
   readonly installer: Installer
-  readonly seams: Pick<DriverSeams, 'exitLimitMs'> & {
+  readonly seams: Pick<DriverSeams, 'exitLimitMs' | 'psLimitMs'> & {
     /** A teardown step that runs after dsh and the sandbox are gone and before the run directory is removed, so a test can hold teardown half way. */
     readonly holdTeardown?: Undo
   }

@@ -66,9 +66,10 @@ const linesOf = (stream: Readable, onLine: (line: string) => void): void => {
   createInterface({ input: stream }).on('line', onLine)
 }
 
-/** What a test replaces: how the process table is read (the start time written to the owner file, the count of what dsh left), and how long `stop` waits for dsh to leave once its input is closed. */
+/** What a test replaces: how the process table is read (the start time written to the owner file, the count of what dsh left) and for how long a read may go unanswered, and how long `stop` waits for dsh to leave once its input is closed. */
 export interface DriverSeams {
   readonly processes?: () => Member[] | undefined
+  readonly psLimitMs?: number
   readonly exitLimitMs?: number
 }
 
@@ -87,7 +88,7 @@ const leftIn = (pgid: number, processes: () => Member[] | undefined): number | u
  * (teardown has begun, the file cannot be written) dsh is ended at once and this throws.
  */
 export const startDsh = (sandbox: Sandbox, teardown: Pick<Teardown, 'add'>, recordGroup: (claim: GroupClaim) => void, hasCli: boolean, seams: DriverSeams = {}): Dsh => {
-  const { processes = liveProcesses, exitLimitMs = EXIT_LIMIT_MS } = seams
+  const { psLimitMs, processes = () => liveProcesses(psLimitMs), exitLimitMs = EXIT_LIMIT_MS } = seams
   let left: number | undefined
   let forced = false
   let withdrawEnd = (): void => undefined
