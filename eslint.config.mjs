@@ -142,7 +142,11 @@ export default defineConfig(
     },
   },
   {
-    files: ['scripts/live-compat/**/*.{ts,mjs}'],
+    files: ['scripts/live-compat/**/*.{mts,cts}'],
+    languageOptions: { parser: tseslint.parser },
+  },
+  {
+    files: ['scripts/live-compat/**/*.{ts,mts,cts,js,mjs,cjs}'],
     rules: {
       'no-restricted-syntax': ['error', ...processKill()],
       'no-restricted-imports': ['error', { paths: processModules.map(name => ({ name, message: killMessage })) }],

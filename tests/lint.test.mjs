@@ -288,6 +288,21 @@ test('a signal sent with process.kill anywhere in scripts/live-compat/ but its t
   }
 })
 
+test('a signal sent with process.kill is an error in a script of every extension and at any depth under scripts/live-compat/', async () => {
+  const plain = "process.kill(Number(process.argv[2]), 'SIGTERM')"
+  const typed = "export const f = (pid: number): void => { process.kill(pid, 'SIGTERM') }"
+  const probes = {
+    'scripts/live-compat/probe.ts': typed,
+    'scripts/live-compat/probe.mts': typed,
+    'scripts/live-compat/probe.cts': typed,
+    'scripts/live-compat/probe.js': plain,
+    'scripts/live-compat/probe.mjs': plain,
+    'scripts/live-compat/probe.cjs': plain,
+    'scripts/live-compat/nested/probe.cjs': plain,
+  }
+  for (const [filePath, code] of Object.entries(probes)) assert.deepEqual(await lintKills(code, filePath), ['no-restricted-syntax'], filePath)
+})
+
 test('process.kill with signal 0 only asks whether a process is there, and is allowed in scripts/live-compat/; the rule stops at that directory', async () => {
   assert.deepEqual(await lintKills('export const there = (pid: number) => process.kill(-pid, 0)', 'scripts/live-compat/acp.ts'), [])
   assert.deepEqual(await lintKills("export const f = (pid: number) => process.kill(pid, 'SIGKILL')", 'scripts/other.ts'), [])
