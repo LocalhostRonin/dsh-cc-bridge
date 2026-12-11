@@ -700,7 +700,7 @@ test('the claims guard reports a docs sentence and peer ranges the record does n
   assert.deepEqual(claims({ peers: { '@deepseek-ai/cordis': '*' } }), ['package.json has no peer dependency on @deepseek-ai/dsh-llm'])
 })
 
-/** The units markdown renders as one: the wrapped lines of a paragraph or list item join, and a blank line, heading, table row or fence line ends the unit. */
+/** The units markdown renders as one: the wrapped lines of a paragraph or list item join. A blank line, heading, table row or fence line ends the unit, and lines inside a fence stay one per block. */
 const markdownBlocks = text => {
   const blocks = []
   let open = []
@@ -727,7 +727,7 @@ const markdownBlocks = text => {
   return blocks
 }
 
-/** A docs page may not say which dsh versions the bridge was tested with: the README line is the one place the record backs, and a list kept in prose falls behind it. A version has two or three parts, so `dsh 0.3` counts. */
+/** A docs page may not say which dsh versions the bridge was tested with: the README line is the one place the record backs, and a list kept in prose falls behind it. Any N.N counts as a version, so `dsh 0.3` is caught and so is a CLI or model number in the same sentence. */
 const docsTestedVersionProblems = (name, text) => markdownBlocks(text).flatMap(block => block.split(/(?<=\.)\s+/))
   .filter(sentence => /\btested\b/i.test(sentence) && /\bdsh\b/i.test(sentence) && /\d+\.\d+/.test(sentence))
   .map(sentence => `${name} says "${sentence.slice(0, 70)}"; only the README line, which the record backs, names the dsh versions the bridge was tested with`)
@@ -749,7 +749,7 @@ test('the docs guard reports a sentence that names a tested dsh version', () => 
   assert.deepEqual(page('## Tested\ndsh 0.2.1-rc.2 loads it.'), [])
   assert.deepEqual(page('- tested\n- dsh 0.2.1-rc.2'), [])
   assert.deepEqual(page('| tested |\n| dsh 0.2.1-rc.2 |'), [])
-  assert.deepEqual(page('```\n# tested\n# dsh 0.2.1-rc.2\n```'), [])
+  assert.deepEqual(page('```\ntested\ndsh 0.2.1-rc.2\n```'), [])
 })
 
 test('the committed README, docs, peers and record agree', () => {
