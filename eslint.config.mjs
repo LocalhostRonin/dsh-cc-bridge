@@ -60,7 +60,12 @@ const killMessage = 'The harness only signals what it created and proved: proces
 
 // A guard against accidents, like the timers rule above. Caught: process.kill as a call, as a value (`const send = process.kill`),
 // through a string-literal key, or destructured out of process, with the second argument anything but the literal 0, and
-// the process module imported by name. Open: globalThis.process, an alias of process, a key built at run time.
+// the process module imported by name, required, or imported dynamically (its name written as a string literal or a
+// template literal with no expressions and handed to any call or to import()). Open: globalThis.process, an alias of
+// process, a key built at run time, a module name built at run time.
+const processModules = ['node:process', 'process']
+const processModule = `/^(${processModules.join('|')})$/`
+
 // `inside` names the one function that may signal, in the file that holds it.
 const processKill = (inside = '') => [
   {
@@ -68,9 +73,11 @@ const processKill = (inside = '') => [
     message: killMessage,
   },
   { selector: "VariableDeclarator[init.name='process'] > ObjectPattern > Property[key.name='kill']", message: killMessage },
+  {
+    selector: `CallExpression > Literal[value=${processModule}], CallExpression > TemplateLiteral > TemplateElement[value.raw=${processModule}], ImportExpression > Literal.source[value=${processModule}], ImportExpression > TemplateLiteral.source > TemplateElement[value.raw=${processModule}]`,
+    message: killMessage,
+  },
 ]
-
-const processModules = ['node:process', 'process']
 
 export default defineConfig(
   { ignores: ['lib/**'] },
@@ -125,7 +132,7 @@ export default defineConfig(
     },
   },
   {
-    files: ['scripts/**/*.ts'],
+    files: ['scripts/**/*.{ts,mts,cts}'],
     extends: [js.configs.recommended, tseslint.configs.strictTypeChecked],
     languageOptions: {
       parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname },
@@ -140,10 +147,6 @@ export default defineConfig(
       '@typescript-eslint/restrict-template-expressions': ['error', { allowNumber: true }],
       '@typescript-eslint/no-confusing-void-expression': ['error', { ignoreArrowShorthand: true }],
     },
-  },
-  {
-    files: ['scripts/live-compat/**/*.{mts,cts}'],
-    languageOptions: { parser: tseslint.parser },
   },
   {
     files: ['scripts/live-compat/**/*.{ts,mts,cts,js,mjs,cjs}'],

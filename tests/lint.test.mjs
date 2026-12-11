@@ -56,6 +56,20 @@ const compiledFromSrc = () => {
   }
 }
 
+const compiledFromLiveCompat = () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-bridge-tsc-'))
+  try {
+    mkdirSync(join(dir, 'nested', 'deep'), { recursive: true })
+    for (const folder of ['.', 'nested', 'nested/deep']) {
+      for (const extension of ['ts', 'mts', 'cts', 'js', 'mjs', 'cjs']) writeFileSync(join(dir, folder, `probe.${extension}`), '')
+    }
+    const { config } = ts.readConfigFile(join(ROOT, 'scripts', 'live-compat', 'tsconfig.json'), ts.sys.readFile)
+    return ts.parseJsonConfigFileContent(config, ts.sys, dir).fileNames.map(name => name.slice(dir.length + 1)).sort()
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
 test('a comment that is not on the allowlist is an error, whatever its form', () => {
   const code = [
     '// a line comment',
@@ -315,4 +329,42 @@ test('process.kill signals from killGroup in group.ts and signalGroup in sandbox
   assert.deepEqual(await lintKills(kill('signalGroup'), 'scripts/live-compat/group.ts'), ['no-restricted-syntax'])
   assert.deepEqual(await lintKills(kill('killGroup'), 'scripts/live-compat/sandbox.ts'), ['no-restricted-syntax'])
   assert.deepEqual(await lintKills(kill('endGroup'), 'scripts/live-compat/group.ts'), ['no-restricted-syntax'])
+})
+
+test('tsc compiles every .ts, .mts and .cts under scripts/live-compat/ at any depth, and no script of another extension', () => {
+  const folders = ['', 'nested/', 'nested/deep/']
+  assert.deepEqual(compiledFromLiveCompat(), folders.flatMap(folder => ['cts', 'mts', 'ts'].map(extension => `${folder}probe.${extension}`)).sort())
+})
+
+test('every file tsc compiles under scripts/live-compat/ gets type-aware parsing, type-aware rules and the process.kill confinement', async () => {
+  const eslint = new ESLint({ cwd: ROOT })
+  for (const name of compiledFromLiveCompat()) {
+    const config = await eslint.calculateConfigForFile(join(ROOT, 'scripts', 'live-compat', name))
+    assert.ok(config, `scripts/live-compat/${name} is compiled by tsc but ESLint has no config for it`)
+    for (const rule of ['@typescript-eslint/await-thenable', 'no-restricted-syntax', 'no-restricted-imports']) {
+      assert.equal(config.rules[rule]?.[0], 2, `${rule} is not an error on scripts/live-compat/${name}`)
+    }
+    assert.equal(config.languageOptions.parserOptions.projectService, true, `scripts/live-compat/${name} is not parsed with type information`)
+    assert.equal(config.linterOptions.noInlineConfig, true, `scripts/live-compat/${name} may switch rules off inline`)
+  }
+})
+
+test('the process module required or imported dynamically is an error in a script of every extension and in the two functions that may signal', async () => {
+  const probes = {
+    'scripts/live-compat/probe.cjs': "const p = require('node:process')",
+    'scripts/live-compat/probe.js': "const { kill } = require('process')",
+    'scripts/live-compat/nested/probe.cjs': 'const p = require(`process`)',
+    'scripts/live-compat/probe.mjs': "export const p = await import('node:process')",
+    'scripts/live-compat/probe.ts': "export const p = await import('process')",
+    'scripts/live-compat/probe.mts': 'export const p = await import(`node:process`)',
+    'scripts/live-compat/probe.cts': "import { createRequire } from 'node:module'\nexport const p = createRequire(__filename)('node:process')",
+    'scripts/live-compat/group.ts': "export const p = await import('node:process')",
+    'scripts/live-compat/sandbox.ts': "export const p = await import('node:process')",
+  }
+  for (const [filePath, code] of Object.entries(probes)) assert.deepEqual(await lintKills(code, filePath), ['no-restricted-syntax'], filePath)
+})
+
+test('requiring or importing another module is not an error under scripts/live-compat/', async () => {
+  assert.deepEqual(await lintKills("const path = require('node:path')", 'scripts/live-compat/probe.cjs'), [])
+  assert.deepEqual(await lintKills("export const path = await import('node:path')", 'scripts/live-compat/probe.mjs'), [])
 })
