@@ -11,6 +11,15 @@ import { RUN_PREFIX, liveProcesses } from '../../scripts/live-compat/sandbox.ts'
 
 export const RUN_MAIN = join(import.meta.dirname, 'run-main.mjs')
 
+const PS_PATIENCE_MS = 60_000
+
+/** The live processes, waiting as long as a loaded machine needs for `ps`: the few seconds the harness gives its own read are not the test's to judge. */
+export const tableOf = () => {
+  const table = liveProcesses(PS_PATIENCE_MS)
+  if (table === undefined) throw new Error('ps did not answer')
+  return table
+}
+
 /** Runs `body` with a new directory under the temp directory, as the file system names it, and removes it afterwards. */
 export const withTemp = async body => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'live-compat-test-')))
@@ -34,7 +43,7 @@ export const runMain = (dir, env = {}, args = ['--driver-check', '--versions', '
   const closed = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })))
   const leftovers = () => ({
     entries: readdirSync(temp).filter(name => name.startsWith(RUN_PREFIX) || name.endsWith('.lock')),
-    processes: liveProcesses().filter(candidate => candidate.command.includes(temp)).map(candidate => candidate.command),
+    processes: tableOf().filter(candidate => candidate.command.includes(temp)).map(candidate => candidate.command),
   })
   return { child, temp, output, closed, leftovers }
 }

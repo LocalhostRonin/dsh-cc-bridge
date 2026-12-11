@@ -24,7 +24,7 @@ import {
   RESERVED_PORT, acquireLock, addBridge, assertIsolated, createRunDir, createSandbox, createTeardown, descendantsOf, factsOf, installDsh,
   listeningPorts, packBridge, processTable, projectsDir, removeOwnTranscripts, sweepStale, workPathOf,
 } from './sandbox.ts'
-import type { RunDir, Sandbox, Teardown } from './sandbox.ts'
+import type { RunDir, Sandbox, Teardown, Undo } from './sandbox.ts'
 import { startDsh } from './acp.ts'
 import type { DriverSeams } from './acp.ts'
 
@@ -84,7 +84,10 @@ interface Context {
   /** Aborts when the run is interrupted, ending any install still in flight. */
   readonly interrupt: AbortSignal
   readonly installer: Installer
-  readonly seams: Pick<DriverSeams, 'exitLimitMs'>
+  readonly seams: Pick<DriverSeams, 'exitLimitMs'> & {
+    /** A teardown step that runs after dsh and the sandbox are gone and before the run directory is removed, so a test can hold teardown half way. */
+    readonly holdTeardown?: Undo
+  }
 }
 
 interface Executed {
@@ -221,6 +224,7 @@ export const main = async (args: readonly string[], installer: Installer = { ins
     for (const refused of swept.refused) console.error(`sweep: ${refused}`)
     const runDir = createRunDir()
     teardown.add(() => { runDir.remove() })
+    if (seams.holdTeardown !== undefined) teardown.add(seams.holdTeardown)
     const tarball = options.driverCheck ? undefined : await packBridge(REPO, join(runDir.path, 'pack'), interrupt.signal)
     const context: Context = { options, runDir, tarball, seed: randomBytes(SEED_BYTES).toString('hex'), teardown, interrupt: interrupt.signal, installer, seams }
     for (const [index, version] of options.versions.entries()) {

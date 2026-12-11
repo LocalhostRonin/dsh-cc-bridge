@@ -10,24 +10,30 @@
  * stops answering at that point and writes a file named `stalled` into its working directory, so a test can send a signal while
  * the harness is waiting there). FAKE_DSH_WRITES_INTO_HOME=1 makes it keep writing files into DSH_HOME, as a real dsh does while it runs.
  * FAKE_DSH_PACE_MS makes it wait that long before it says it is up and before every request, so a test can signal the harness in the middle of a run that would otherwise be over in a blink.
- * Two files in its working directory say where it is, each holding its pid (which is its group's id): `ready` once it is
- * running, `eof` when its input has closed.
+ * FAKE_DSH_HOLD_AT=boot (before it says it is up) or =n (request n, once it is paced) makes it wait until a file named `release` is in its working
+ * directory, so a run cannot end before the test has signalled it (or released it), however long the test itself is kept waiting.
+ * Files in its working directory say where it is: `ready` and `eof` hold its pid (which is its group's id), `ready` once it is running
+ * and `eof` when its input has closed; `held` (a request is waiting for `release`) and `looping` (a tool step began its first round
+ * under the `loop-tools` flaw) are empty. A reply that is being cancelled streams until the cancel arrives.
  */
 
 import { spawn } from 'node:child_process'
-import { mkdirSync, writeFileSync, writeSync } from 'node:fs'
+import { existsSync, mkdirSync, writeFileSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 
 const flaw = process.env.FAKE_DSH_FLAW
 const PACE_MS = Number(process.env.FAKE_DSH_PACE_MS ?? 0)
+const HOLD_AT = process.env.FAKE_DSH_HOLD_AT
 const DELTA_MS = 5
-const DELTAS = 400
+// Only a bound for a run nobody cancels: a reply that waits for its cancel must not end by itself while the harness is still on its way to send it
+const MAX_DELTAS = 12_000
+const DELTAS_AFTER_IGNORED_CANCEL = 20
 const WRITE_DIRS = 20
 const LOOP_ROUNDS = 40
 const tool = flaw === 'bash-tool' ? 'bash' : 'read'
 
-const mark = name => writeFileSync(join(process.cwd(), name), String(process.pid))
+const mark = (name, text = String(process.pid)) => writeFileSync(join(process.cwd(), name), text)
 
 mark('ready')
 
@@ -55,6 +61,11 @@ const update = (sessionId, body) => send({ method: 'session/update', params: { s
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
 
+const holdUntilReleased = async () => {
+  mark('held', '')
+  while (!existsSync(join(process.cwd(), 'release'))) await pause(10)
+}
+
 let lastEnd = 'none'
 let cancelled = false
 let attempts = 0
@@ -72,6 +83,7 @@ const decide = () => {
 const attempt = async body => {
   await pause(PACE_MS)
   attempts += 1
+  if (String(attempts) === HOLD_AT) await holdUntilReleased()
   const id = `attempt-${attempts}`
   observe({ t: 'log', level: 'info', logger: 'claude-bridge', text: `claude-bridge session: ${decide()} session=${sessionId.slice(-8)}` })
   observe({ t: 'frame', frame: 'start', attempt: id })
@@ -106,6 +118,7 @@ const prompt = async text => {
   const files = [...text.matchAll(/\/\S+\.txt/g)].map(found => found[0])
   if (files.length > 0 && flaw === 'loop-tools') {
     for (let round = 0; round < LOOP_ROUNDS && !cancelled; round++) {
+      if (round === 0) mark('looping', '')
       const id = `call-${calls += 1}`
       await attempt(async () => {
         update(sessionId, { sessionUpdate: 'tool_call', toolCallId: id, title: tool, kind: 'other', status: 'in_progress' })
@@ -135,11 +148,13 @@ const prompt = async text => {
   if (/Count from 1 to/.test(text)) {
     let stop = 'end_turn'
     await attempt(async id => {
-      for (let delta = 0; delta < DELTAS; delta++) {
+      let ignored = 0
+      for (let delta = 0; delta < MAX_DELTAS; delta++) {
         if (cancelled && flaw !== 'no-cancel') {
           stop = 'cancelled'
           return 'aborted'
         }
+        if (cancelled && (ignored += 1) > DELTAS_AFTER_IGNORED_CANCEL) break
         observe({ t: 'chunk', attempt: id, kind: 'text-delta' })
         await pause(DELTA_MS)
       }
@@ -173,6 +188,7 @@ if (flaw === 'ignore-eof') {
 
 if (!stalls('boot')) {
   await pause(PACE_MS)
+  if (HOLD_AT === 'boot') await holdUntilReleased()
   observe({ t: 'observer-up' })
 }
 createInterface({ input: process.stdin }).on('line', async line => {

@@ -1,7 +1,10 @@
 /**
  * The lifecycle fault matrix of the live compatibility test. Each row runs the whole harness (`main`, in its own process,
  * over a fake dsh) and interrupts or faults it at one chosen point; one helper then holds every row to the same
- * post-conditions, which do not depend on which wait the signal happened to land in, so no row is timing-sensitive:
+ * post-conditions, which do not depend on which wait the signal happened to land in. No row depends on how fast the machine
+ * is: the fake dsh holds a signalled run open (and a run that ends by itself until the test has looked at it), so a test that
+ * is kept waiting cannot find the run over, and a signal that has to land in one wait follows what the harness or the fake
+ * writes at that point. Only the rows named for an offset after dsh is ready choose where the signal lands by the clock:
  *
  * - P1 the exit code is the signal's (130 INT, 143 TERM, 129 HUP), 0 for a run that ends by itself, 1 for a run that fails
  * - P2 no run directory and no lock is left under the temp directory, and no process that names it
@@ -22,20 +25,25 @@ import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { REQUEST_CAP } from '../scripts/live-compat/scenario.ts'
-import { RUN_PREFIX, encodeCwd, liveProcesses } from '../scripts/live-compat/sandbox.ts'
-import { runMain, withTemp } from './support/run-harness.mjs'
+import { REQUEST_CAP, buildScenario, plannedRequests } from '../scripts/live-compat/scenario.ts'
+import { RUN_PREFIX, encodeCwd } from '../scripts/live-compat/sandbox.ts'
+import { runMain, tableOf, withTemp } from './support/run-harness.mjs'
 
 const ROW_COUNT = 47
 const CONCURRENCY = 4
-const ROW_LIMIT_MS = 60_000
-const MATRIX_LIMIT_MS = 240_000
+const ROW_LIMIT_MS = 180_000
+const MATRIX_LIMIT_MS = 600_000
 const PACE_MS = 120
 const EXIT_LIMIT_MS = 300
-const SECOND_SIGNAL_MS = 15
-const RUN_LIMIT_MS = 40_000
-const RUN_BOUND_MS = 12_000
-const HUNG_PS_S = 20
+const WAIT_FOR_SIGNAL_MS = 20_000
+const TEARDOWN_HELD = 'teardown-held'
+const DEADLINE_MS = 60_000
+const RUN_LIMIT_MS = 90_000
+const RUN_BOUND_MS = 45_000
+const HUNG_PS_S = 120
+/** A request inside a tool loop, which starts at the fourth request, after three plain sends. */
+const LOOP_REQUEST = 5
+const LAST_REQUEST = plannedRequests(buildScenario('seed', '/work'))
 const REPORT = '0.2.2-rc.5.json'
 const SIGNAL_EXIT = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 }
 
@@ -52,7 +60,7 @@ const within = (promise, ms, what) => {
 }
 
 /** Polls `test` every few milliseconds until it holds or the deadline passes. */
-const until = async (test, what, limitMs = 15_000) => {
+const until = async (test, what, limitMs = DEADLINE_MS) => {
   const deadline = Date.now() + limitMs
   while (!test()) {
     assert.ok(Date.now() < deadline, `deadline passed waiting for ${what}`)
@@ -106,7 +114,7 @@ const exists = pid => {
   }
 }
 
-const startOf = pid => liveProcesses().find(candidate => candidate.pid === pid).start
+const startOf = pid => tableOf().find(candidate => candidate.pid === pid).start
 
 const bystanderRow = (name, refusal, claimOf, { script = 'sleep 60', leaderLeaves = false } = {}) => row(UNDISTURBED, name, {
   setup: async ctx => {
@@ -143,7 +151,7 @@ const ROWS = [
   row(INTERRUPTED, 'SIGINT 100 ms into the run (the baseline)'),
   row(INTERRUPTED, 'SIGTERM', { signal: 'SIGTERM' }),
   row(INTERRUPTED, 'SIGHUP', { signal: 'SIGHUP' }),
-  row(INTERRUPTED, 'a second SIGINT 15 ms after the first', { signal: 'twice' }),
+  row(INTERRUPTED, 'a second SIGINT while teardown is held half way, which only the next run can clean up after', { signal: 'twice' }),
   row(INTERRUPTED, 'SIGKILL, with a dsh that ignores the end of its input, which only the next run can end', { signal: 'SIGKILL', flaw: 'ignore-eof' }, 'the harness cannot clean up, and a dsh that leaves on its own would not need the next run'),
   row(INTERRUPTED, 'SIGKILL as the first read of the process table starts, with a dsh that ignores the end of its input: the next run leaves the group alone and says so', { signal: 'SIGKILL', flaw: 'ignore-eof', trigger: { after: 'ps', ms: 0 } }, 'a group with no start time is unproven, and only a dsh that does not leave on its own is still there to be left alone'),
   ...[0, 10, 25, 50, 200, 400, 800].map(ms => row(INTERRUPTED, `SIGINT ${ms} ms after dsh is ready`, { trigger: { after: 'ready', ms } })),
@@ -152,7 +160,7 @@ const ROWS = [
   row(INTERRUPTED, 'SIGINT during a run with a dsh that ignores the end of its input', { flaw: 'ignore-eof' }),
   row(INTERRUPTED, 'SIGINT during a run with a dsh that leaves a child behind', { flaw: 'leaves-child' }),
   row(INTERRUPTED, 'SIGINT while dsh keeps writing into its home directory', { flaw: 'writes-home' }),
-  row(INTERRUPTED, 'SIGTERM while a tool step loops', { signal: 'SIGTERM', flaw: 'loop-tools', trigger: { after: 'ready', ms: 900 } }, 'the loop only starts at the fourth step'),
+  row(INTERRUPTED, 'SIGTERM while a tool step loops', { signal: 'SIGTERM', flaw: 'loop-tools', trigger: { after: 'looping', ms: 0 } }, 'the loop only starts at the fourth step'),
   ...['fail-once', 'fail-always', 'slow-once', 'hung-once'].map(ps => row(INTERRUPTED, `SIGINT as the first read of the process table starts, which is ${ps}`, { ps, trigger: { after: 'ps', ms: 0 } }, 'the owner file is read as the first read starts')),
   ...['fail-once', 'fail-always'].map(ps => row(INTERRUPTED, `SIGINT as the first read of the process table starts, which is ${ps}, with a dsh that ignores the end of its input`, { ps, flaw: 'ignore-eof', trigger: { after: 'ps', ms: 0 } }, 'a dsh that leaves on its own hides a group the harness has lost')),
 
@@ -261,7 +269,7 @@ const ownerOf = run => {
 
 const isGroupId = value => Number.isInteger(value) && value > 1
 
-/** The id of dsh's group, from what dsh wrote (`ready`, which may be read half written) or the owner file, whichever is there first. Never an id that could name more than dsh's group: 0 is the caller's own. */
+/** The id of dsh's group, from what dsh wrote (`ready`, which is there before its content is) or the owner file, whichever says it first. Never an id that could name more than dsh's group: 0 is the caller's own. */
 const learnGroup = (run, ctx) => {
   const name = ownDir(run)
   if (name === undefined || ctx.pgid !== undefined) return
@@ -269,14 +277,39 @@ const learnGroup = (run, ctx) => {
   try {
     found = Number(readFileSync(join(run.temp, name, 'v1', 'work', 'ready'), 'utf8'))
   } catch {
-    found = ownerOf(run)?.groups[0]?.pgid
+    found = undefined
   }
+  if (!isGroupId(found)) found = ownerOf(run)?.groups[0]?.pgid
   if (isGroupId(found)) ctx.pgid = found
 }
 
-const markerExists = (run, what) => {
+/** The groups the owner file names, waiting for a read that does not land while the file is being rewritten. */
+const groupsOf = async (run, what) => {
+  let groups
+  await until(() => (groups = ownerOf(run)?.groups) !== undefined, what)
+  return groups
+}
+
+/** A file in dsh's working directory, which is where the fake dsh writes what it has reached and reads `release`. */
+const markerPath = (run, what) => {
   const name = ownDir(run)
-  return name !== undefined && existsSync(join(run.temp, name, 'v1', 'work', what))
+  return name === undefined ? undefined : join(run.temp, name, 'v1', 'work', what)
+}
+
+const markerExists = (run, what) => {
+  const path = markerPath(run, what)
+  return path !== undefined && existsSync(path)
+}
+
+/**
+ * Where the fake dsh holds (see FAKE_DSH_HOLD_AT): a run that ends by itself at boot, once the test has read the owner
+ * file, and a signalled run late, or inside the loop for a loop, so that however long the test is kept waiting the run is still in flight.
+ * Not at all for a row that has to see the run reach its end, or one that stages its own setup.
+ */
+const holdOf = spec => {
+  if (spec.signal === undefined) return spec.setup === undefined ? 'boot' : undefined
+  if (spec.trigger.after === 'eof') return undefined
+  return spec.flaw === 'loop-tools' ? LOOP_REQUEST : LAST_REQUEST
 }
 
 const killGroups = pgids => {
@@ -297,11 +330,11 @@ const expectedCode = rowSpec => {
 
 /** The post-conditions every row is held to. */
 const holds = async (spec, ctx, run, result) => {
-  const label = message => `${message}\n${run.output.err}`
+  const label = message => `${message}\n${run.output.err}\n${run.output.out.slice(-600)}`
   const byDefault = UNANSWERED.includes(spec.signal) && result.code === null
   // P1
   if (spec.signal === 'SIGKILL') assert.equal(result.signal, 'SIGKILL', label('P1: the harness was not killed'))
-  else if (spec.signal === 'twice') assert.ok(result.code === SIGNAL_EXIT.SIGINT || byDefault && result.signal === 'SIGINT', label(`P1: exit ${result.code} signal ${result.signal}`))
+  else if (spec.signal === 'twice') assert.equal(result.signal, 'SIGINT', label(`P1: the second signal did not end the harness at once (exit ${result.code})`))
   else assert.equal(result.code, expectedCode(spec), label('P1: exit code'))
   // P5
   assert.doesNotMatch(run.output.err, /cleanup failed/, 'P5: teardown reported a failure')
@@ -313,7 +346,7 @@ const holds = async (spec, ctx, run, result) => {
     else assert.equal(existsSync(join(ctx.dir, 'results')), false, 'P4: a signalled run wrote a report')
   }
   // P3
-  if (ctx.pgid !== undefined && !byDefault) await until(() => !groupAlive(ctx.pgid), `P3: dsh's group ${ctx.pgid} to be gone`, 5_000)
+  if (ctx.pgid !== undefined && !byDefault) await until(() => !groupAlive(ctx.pgid), `P3: dsh's group ${ctx.pgid} to be gone`)
   // P6
   if (spec.signal === undefined && spec.flaw === 'loop-tools') {
     const report = JSON.parse(readFileSync(join(ctx.dir, 'results', REPORT), 'utf8'))
@@ -322,7 +355,7 @@ const holds = async (spec, ctx, run, result) => {
   }
   // P7
   for (const pgid of ctx.alive) assert.ok(groupAlive(pgid), `P7: group ${pgid}, which the harness could not prove its own, was ended`)
-  for (const pgid of ctx.gone) await until(() => !groupAlive(pgid), `P7: group ${pgid}, which the harness proved the dead run's, to be ended`, 5_000)
+  for (const pgid of ctx.gone) await until(() => !groupAlive(pgid), `P7: group ${pgid}, which the harness proved the dead run's, to be ended`)
   for (const path of ctx.keep) assert.ok(existsSync(path), `P7: ${path} was removed`)
   for (const path of ctx.removed) assert.equal(existsSync(path), false, `P7: ${path} was not removed`)
   if (ctx.refusal !== undefined) assert.match(run.output.err, ctx.refusal, 'P7: the refusal was not printed')
@@ -345,7 +378,12 @@ const runRow = spec => withTemp(async dir => {
   const ps = psShim(dir, spec.ps, spec.trigger.after === 'ps')
   await spec.setup?.(ctx)
   const flaw = spec.flaw === 'writes-home' ? { FAKE_DSH_WRITES_INTO_HOME: '1' } : spec.flaw === undefined ? {} : { FAKE_DSH_FLAW: spec.flaw }
-  const env = { PATH: ps.path, FAKE_DSH_PACE_MS: String(PACE_MS), HARNESS_EXIT_LIMIT_MS: String(EXIT_LIMIT_MS), ...flaw }
+  const hold = holdOf(spec)
+  const waitsForSignal = spec.signal !== undefined && spec.trigger.after === 'eof'
+  const env = {
+    PATH: ps.path, FAKE_DSH_PACE_MS: String(PACE_MS), HARNESS_EXIT_LIMIT_MS: String(waitsForSignal ? WAIT_FOR_SIGNAL_MS : EXIT_LIMIT_MS),
+    ...(hold === undefined ? {} : { FAKE_DSH_HOLD_AT: String(hold) }), ...(spec.signal === 'twice' ? { HARNESS_HOLDS_TEARDOWN: '1' } : {}), ...flaw,
+  }
   const run = runMain(dir, env)
   try {
     const began = Date.now()
@@ -356,19 +394,26 @@ const runRow = spec => withTemp(async dir => {
         learnGroup(run, ctx)
         return over || ctx.pgid !== undefined
       }, 'dsh to be up')
-      ctx.ownerMidRun = ownerOf(run)?.groups
+      if (hold !== undefined) {
+        await until(() => over || markerExists(run, 'held'), 'dsh to be held at boot')
+        ctx.ownerMidRun = await groupsOf(run, 'the owner file, while dsh is held at boot')
+        writeFileSync(markerPath(run, 'release'), '')
+      }
     } else {
       const { after, ms } = spec.trigger
       await until(() => over || (after === 'ps' ? existsSync(ps.called) : markerExists(run, after)), `the run to reach ${after}`)
-      learnGroup(run, ctx)
-      if (after === 'ps') ctx.ownerAtPs = ownerOf(run)?.groups[0]
+      await until(() => {
+        learnGroup(run, ctx)
+        return over || ctx.pgid !== undefined
+      }, 'the id of dsh\'s group')
+      if (after === 'ps') ctx.ownerAtPs = (await groupsOf(run, 'the owner file, as the first read of the process table starts'))[0]
       await pause(ms)
       // SIGKILL ends the harness where it stands, so the row lets the owner file be complete first, unless it is the first read of the table that is under test
       if (spec.signal === 'SIGKILL' && after !== 'ps') await until(() => over || ownerOf(run)?.groups.some(group => group.start !== undefined), 'the start time to be in the owner file')
       assert.equal(run.child.kill(spec.signal === 'twice' ? 'SIGINT' : spec.signal), true, 'the run was over before the signal reached it')
       if (spec.signal === 'twice') {
-        await pause(SECOND_SIGNAL_MS)
-        run.child.kill('SIGINT')
+        await until(() => over || existsSync(join(run.temp, TEARDOWN_HELD)), 'teardown to be held half way')
+        assert.equal(run.child.kill('SIGINT'), true, 'the harness was over before the second signal reached it')
       }
       if (after === 'ps') ps.release()
     }
@@ -376,21 +421,23 @@ const runRow = spec => withTemp(async dir => {
     assert.ok(Date.now() - began < RUN_BOUND_MS, `the run took longer than ${RUN_BOUND_MS} ms: a deadline that should be short (dsh leaving, a process table read) was not`)
     await holds(spec, ctx, run, result)
     if (UNANSWERED.includes(spec.signal)) {
+      assert.notDeepEqual(run.leftovers().entries, [], 'the harness that was not let clean up left no run directory or lock for the next run to clean')
+      if (spec.flaw === 'ignore-eof') assert.ok(groupAlive(ctx.pgid), 'the dsh that ignores the end of its input was gone before the next run could end it')
       const next = runMain(dir, { PATH: ps.path })
       const { code } = await within(next.closed, RUN_LIMIT_MS, 'the run after the unanswered signal')
-      assert.equal(code, 0, `the run after the unanswered signal did not pass: ${next.output.err}`)
+      assert.equal(code, 0, `the run after the unanswered signal did not pass: ${next.output.err}\n${next.output.out.slice(-600)}`)
       if (spec.trigger.after === 'ps') {
         assert.match(next.output.err, /group \d+ left alone: no start time was recorded/, 'the run after the unanswered signal did not say it left the group alone')
         assert.deepEqual(next.leftovers().entries, [], 'the run after the unanswered signal left a directory or a lock')
         assert.ok(groupAlive(ctx.pgid), 'the run after the unanswered signal ended a group it could not prove its own')
       } else {
         assert.deepEqual(next.leftovers(), { entries: [], processes: [] }, 'the run after the unanswered signal left something')
-        if (ctx.pgid !== undefined) await until(() => !groupAlive(ctx.pgid), 'the group of the run that was not let clean up to be gone', 5_000)
+        if (ctx.pgid !== undefined) await until(() => !groupAlive(ctx.pgid), 'the group of the run that was not let clean up to be gone')
       }
     }
   } finally {
     run.child.kill('SIGKILL')
-    const table = liveProcesses()
+    const table = tableOf()
     const own = table.find(member => member.pid === process.pid).pgid
     killGroups([ctx.pgid, ...ctx.started, ...table.filter(member => member.command.includes(ctx.temp)).map(member => member.pgid)].filter(pgid => pgid !== undefined && pgid !== own))
   }

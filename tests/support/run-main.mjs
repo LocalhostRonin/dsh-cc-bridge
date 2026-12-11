@@ -4,10 +4,13 @@
  * behind. The install of dsh is the one thing replaced: HARNESS_INSTALL_FAILS=1 makes it fail, as a registry that is down does,
  * and HARNESS_INSTALL_STALLS=1 makes it a child process (with the sandbox in its command line) that only the abort signal ends.
  * HARNESS_EXIT_LIMIT_MS shortens how long the run waits for dsh to leave once its input is closed (15 s without it).
+ * HARNESS_HOLDS_TEARDOWN=1 stops teardown half way, once dsh and the sandbox are gone and before the run directory is removed, and says so
+ * with a file named `teardown-held` in the temp directory: only a signal ends the run for the next minute, and a second one ends it at once.
  */
 
 import { execFile } from 'node:child_process'
 import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { main } from '../../scripts/live-compat/main.ts'
@@ -36,4 +39,15 @@ const installer = {
 
 const limit = process.env.HARNESS_EXIT_LIMIT_MS
 
-process.exit(await main(process.argv.slice(2), installer, limit === undefined ? {} : { exitLimitMs: Number(limit) }))
+const HELD_FOR_MS = 60_000
+
+// The timer is what keeps the process alive: with nothing else pending, Node would end it, unsettled, before the test's signal arrived
+const holdTeardown = async () => {
+  writeFileSync(join(tmpdir(), 'teardown-held'), '')
+  await new Promise(resolve => setTimeout(resolve, HELD_FOR_MS))
+}
+
+process.exit(await main(process.argv.slice(2), installer, {
+  ...(limit === undefined ? {} : { exitLimitMs: Number(limit) }),
+  ...(process.env.HARNESS_HOLDS_TEARDOWN === '1' ? { holdTeardown } : {}),
+}))
