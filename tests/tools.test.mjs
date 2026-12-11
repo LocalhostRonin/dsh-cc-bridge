@@ -59,7 +59,7 @@ test('a parameter schema that is not an object is refused at startup, naming the
       () => createToolServer([{ name: 'broken_tool', description: 'x', parameters }], () => Promise.reject(new Error('unused'))),
       error => {
         assert.ok(error instanceof LlmError, `${error}`)
-        assert.equal(error.code, 'INVALID_TOOL_SCHEMA')
+        assert.equal(error.code, 'INVALID_REQUEST')
         assert.match(error.message, /"broken_tool"/)
         assert.match(error.message, new RegExp(`has a ${kind} parameter schema`))
         return true

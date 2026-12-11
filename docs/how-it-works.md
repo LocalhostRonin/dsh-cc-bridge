@@ -16,7 +16,7 @@ The bridge sits between them. That seam is where this project's defects have clu
 
 The query is not closed when the first `stream()` returns. It is parked: the child process stays alive with its tool handler still waiting. When the second `stream()` arrives with the results, the bridge hands them to the waiting handler and reads on from the same query.
 
-The harness's tools reach the CLI over an in-process MCP server. Each tool's JSON Schema is served as given, not rebuilt through Zod, which loses everything below the top level. A tool whose parameter schema is not an object is refused with `INVALID_TOOL_SCHEMA`, because MCP requires an object. The server name is `harness-tools`; the bridge strips the `mcp__harness-tools__` prefix from tool names before the harness sees them.
+The harness's tools reach the CLI over an in-process MCP server. Each tool's JSON Schema is served as given, not rebuilt through Zod, which loses everything below the top level. A tool whose parameter schema is not an object is refused with `INVALID_REQUEST`, because MCP requires an object. The server name is `harness-tools`; the bridge strips the `mcp__harness-tools__` prefix from tool names before the harness sees them.
 
 ## Pairing results with calls
 

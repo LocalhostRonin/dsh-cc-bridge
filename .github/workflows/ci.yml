@@ -61,3 +61,35 @@ jobs:
           else
             npm run coverage:ratchet -- "$BASE"
           fi
+
+  # The `verify` job above runs the pinned devDependency, the oldest dsh-llm the bridge claims. This job runs the newer ones.
+  dsh-llm:
+    name: dsh-llm ${{ matrix.dsh-llm }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # The newer dsh-llm versions the bridge was recorded against, each with the cordis it was recorded with (dsh-llm's own peer range names it).
+        # A test holds these rows to the committed record of runs (docs/), so a row cannot drift from what was recorded.
+        include:
+          - dsh-llm: 0.2.2-rc.5
+            cordis: 4.1.0
+          - dsh-llm: 0.2.3-alpha.4
+            cordis: 4.2.0-alpha.3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.x
+          cache: npm
+      - run: npm ci
+      # dsh-llm's peer dsh-error installs with it; --no-save leaves package.json and the lockfile as committed.
+      - run: npm install --no-save @deepseek-ai/dsh-llm@${{ matrix.dsh-llm }} @deepseek-ai/cordis@${{ matrix.cordis }}
+      - run: npm run check
+      - run: npm run build
+      - name: lib/ does not depend on the dsh-llm it was built against
+        run: git diff --exit-code -- lib
+      - run: npm test

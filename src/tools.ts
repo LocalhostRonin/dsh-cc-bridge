@@ -32,7 +32,7 @@ export function createToolServer(
     if (schema === undefined || schema['type'] !== 'object') {
       throw new LlmError(
         `tool "${tool.name}" has a ${String(schema?.['type'] ?? 'missing')} parameter schema; MCP requires an object schema.`,
-        'INVALID_TOOL_SCHEMA')
+        'INVALID_REQUEST')
     }
   }
 

@@ -3034,7 +3034,7 @@ const MALFORMED_TOOL_USES = [
 ]
 
 for (const [name, block, field, afterGoodCall] of MALFORMED_TOOL_USES) {
-  test(`a tool_use block with ${name} fails the turn as INVALID_TOOL_USE, parks nothing and starts no call`, async () => {
+  test(`a tool_use block with ${name} fails the turn as INVALID_RESPONSE, parks nothing and starts no call`, async () => {
     const adapter = new ClaudeBridgeAdapter({})
     const failed = await runTurn(adapter, fake => {
       if (afterGoodCall) fake.pushToolBlocks([{ id: 'toolu_A', name: 'alpha' }])
@@ -3043,12 +3043,12 @@ for (const [name, block, field, afterGoodCall] of MALFORMED_TOOL_USES) {
       fake.push({ type: 'message_stop' })
     }, { tools: [TOOL('alpha')] })
 
-    assertFailed(failed, 'INVALID_TOOL_USE', TOOL_USE_MESSAGES[field])
+    assertFailed(failed, 'INVALID_RESPONSE', TOOL_USE_MESSAGES[field])
     // The exact message is edited along with its wording; this keeps the rule that the block's values never reach it.
     for (const value of Object.values(block).filter(value => value !== '')) {
       assert.ok(!failed.error.message.includes(String(value)), `the message echoes ${JSON.stringify(value)}`)
     }
-    assert.ok(!RETRYABLE.includes('INVALID_TOOL_USE'), 'a malformed tool_use is retried by default')
+    assert.ok(!RETRYABLE.includes('INVALID_RESPONSE'), 'a malformed tool_use is retried by default')
     assert.equal(
       failed.chunks.filter(chunk => chunk.type === 'block-start').length, afterGoodCall ? 1 : 0,
       'only the well-formed call was announced',

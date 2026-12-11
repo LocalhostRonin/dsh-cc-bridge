@@ -682,6 +682,48 @@ test('the committed README, docs, peers and record agree', () => {
   assert.ok(Object.keys(docs).every(name => /was tested against/.test(docs[name])), 'a docs page no longer states what it was tested against, so the guard holds nothing')
 })
 
+/** What is wrong with the dsh-llm job's matrix in a workflow file: each row must be a passing result in the record, with the cordis it recorded, and each passing result the pin does not cover must have a row. */
+const ciMatrixProblems = ({ workflow, record, pinnedDshLlm }) => {
+  const lines = workflow.split('\n')
+  const start = lines.indexOf('  dsh-llm:')
+  if (start < 0) return ['the workflow has no dsh-llm job']
+  const end = lines.findIndex((line, index) => index > start && /^ {0,2}\S/.test(line))
+  const job = lines.slice(start, end < 0 ? undefined : end).join('\n')
+  const rows = [...job.matchAll(/^ +- dsh-llm: (\S+)\n +cordis: (\S+)$/gm)].map(found => ({ dshLlm: found[1], cordis: found[2] }))
+  const passing = record.results.filter(result => result.status === 'pass' && result.dshLlm !== pinnedDshLlm)
+  const problems = []
+  for (const row of rows) {
+    const recorded = passing.find(result => result.dshLlm === row.dshLlm)
+    if (recorded === undefined) problems.push(`CI row dsh-llm ${row.dshLlm} is not a passing result in the record`)
+    else if (recorded.cordis !== row.cordis) problems.push(`CI row dsh-llm ${row.dshLlm} has cordis ${row.cordis}; the record has ${recorded.cordis}`)
+  }
+  for (const result of passing.filter(result => !rows.some(row => row.dshLlm === result.dshLlm))) problems.push(`the record has a passing result for dsh-llm ${result.dshLlm} with no CI row`)
+  if (!job.includes('npm install --no-save @deepseek-ai/dsh-llm@${{ matrix.dsh-llm }} @deepseek-ai/cordis@${{ matrix.cordis }}')) problems.push('the job does not install the matrix row\'s dsh-llm and cordis')
+  return problems
+}
+
+test('the CI job for newer dsh-llm versions has one row per passing result the pinned version does not cover, with the cordis it recorded', () => {
+  const workflow = readFileSync(join(ROOT, '.github', 'workflows', 'ci.yml'), 'utf8')
+  const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
+  const { record } = parseRecord(readFileSync(join(ROOT, 'docs', 'live-compat.json'), 'utf8'))
+  const input = { workflow, record, pinnedDshLlm: pkg.devDependencies['@deepseek-ai/dsh-llm'] }
+  assert.deepEqual(ciMatrixProblems(input), [])
+  assert.ok(record.results.some(result => result.status === 'pass' && result.dshLlm !== input.pinnedDshLlm), 'no passing result is left for the job to hold')
+
+  const mutant = (from, to) => {
+    assert.ok(workflow.includes(from), `the workflow no longer has ${from}`)
+    return ciMatrixProblems({ ...input, workflow: workflow.replace(from, to) })
+  }
+  assert.deepEqual(mutant('- dsh-llm: 0.2.2-rc.5', '- dsh-llm: 0.2.2-rc.4'), ['CI row dsh-llm 0.2.2-rc.4 is not a passing result in the record', 'the record has a passing result for dsh-llm 0.2.2-rc.5 with no CI row'])
+  assert.deepEqual(mutant('cordis: 4.1.0', 'cordis: 4.0.5'), ['CI row dsh-llm 0.2.2-rc.5 has cordis 4.0.5; the record has 4.1.0'])
+  assert.deepEqual(mutant('- dsh-llm: 0.2.3-alpha.4\n            cordis: 4.2.0-alpha.3\n', ''), ['the record has a passing result for dsh-llm 0.2.3-alpha.4 with no CI row'])
+  assert.deepEqual(mutant('@deepseek-ai/cordis@${{ matrix.cordis }}', '@deepseek-ai/cordis'), ['the job does not install the matrix row\'s dsh-llm and cordis'])
+  assert.deepEqual(mutant('\n  dsh-llm:\n', '\n  other:\n'), ['the workflow has no dsh-llm job'])
+  const failed = { schema: 1, results: record.results.map(result => result.dshLlm === '0.2.3-alpha.4' ? { ...result, status: 'fail', checks: { ...result.checks, cancel: 'fail' } } : result) }
+  assert.deepEqual(ciMatrixProblems({ ...input, record: failed }), ['CI row dsh-llm 0.2.3-alpha.4 is not a passing result in the record'])
+  assert.deepEqual(ciMatrixProblems({ ...input, pinnedDshLlm: '0.2.2-rc.5' }), ['CI row dsh-llm 0.2.2-rc.5 is not a passing result in the record', 'the record has a passing result for dsh-llm 0.2.1-rc.2 with no CI row'])
+})
+
 test('options parse, defaults hold, and anything unknown or contradictory is refused with the usage', () => {
   const now = new Date('2026-12-10T12:34:56Z')
   const parsed = parseArgs([], {}, now)

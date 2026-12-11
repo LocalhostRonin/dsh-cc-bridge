@@ -1,14 +1,14 @@
 
 import { CONTEXT_WINDOW_EXCEEDED_CODE, QUOTA_EXCEEDED_CODE, isContextWindowExceededError, isQuotaExceededError } from '@deepseek-ai/dsh-llm'
 
+const AUTH_CODE = 'AUTH'
+const UNKNOWN_CODE = 'UNKNOWN'
+
 export interface ResultFailure {
-  code: string
+  code: typeof QUOTA_EXCEEDED_CODE | typeof CONTEXT_WINDOW_EXCEEDED_CODE | typeof AUTH_CODE | typeof UNKNOWN_CODE
   status?: number
   message: string
 }
-
-const AUTH_CODE = 'AUTH'
-const UNKNOWN_CODE = 'UNKNOWN'
 
 const DETAIL_LIMIT = 400
 
@@ -38,7 +38,7 @@ const statusOf = (result: Record<string, unknown>, text: string): number | undef
   return stated !== undefined && isHttpError(Number(stated)) ? Number(stated) : undefined
 }
 
-const classify = (result: Record<string, unknown>, text: string, status: number | undefined): { code: string; lead: string } => {
+const classify = (result: Record<string, unknown>, text: string, status: number | undefined): { code: ResultFailure['code']; lead: string } => {
   if (status === 402 || isQuotaExceededError(text) || QUOTA_WORDS.test(text)) {
     return { code: QUOTA_EXCEEDED_CODE, lead: 'Claude Code stopped on a usage or credit limit, and the request was not retried because a retry could bill' }
   }

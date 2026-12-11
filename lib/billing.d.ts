@@ -1,9 +1,10 @@
+import { QUOTA_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm';
 export type BillingState = 'plan' | 'warn' | 'would-bill' | 'billed' | 'exhausted';
 export type BillingVerdict = {
     readonly stop: false;
 } | {
     readonly stop: true;
-    readonly code: string;
+    readonly code: typeof QUOTA_EXCEEDED_CODE;
     readonly message: string;
     readonly refusal: string;
 };

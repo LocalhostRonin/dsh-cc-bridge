@@ -12,7 +12,7 @@ Start with the error code. The bridge raises every failure as a dsh error with a
 | `IMAGE_OFFLOAD_REQUIRED`, `UNSUPPORTED_CONTENT` | [Images](#images) |
 | `CONTEXT_WINDOW_EXCEEDED` | [Context window](#context-window) |
 | `STREAM_CLOSED` | [STREAM_CLOSED](#stream_closed) |
-| `INVALID_TOOL_USE`, `INVALID_TOOL_SCHEMA` | [Tool errors](#tool-errors) |
+| `INVALID_RESPONSE`, `INVALID_REQUEST` | [Tool errors](#tool-errors) |
 
 ## Not signed in
 
@@ -95,8 +95,10 @@ Code `CONTEXT_WINDOW_EXCEEDED`: `Claude Code reports the conversation does not f
 
 ## Tool errors
 
-- `INVALID_TOOL_USE`: Claude Code streamed a tool call with no usable id or name, so the call cannot be paired with a result.
-- `INVALID_TOOL_SCHEMA`: dsh offered a tool whose parameter schema is not an object. MCP requires an object schema. The message names the tool.
+- `INVALID_RESPONSE`: Claude Code streamed a tool call with no usable id or name, so the call cannot be paired with a result.
+- `INVALID_REQUEST`: dsh offered a tool whose parameter schema is not an object. MCP requires an object schema. The message names the tool.
+
+Both are codes dsh defines and its other providers also raise, so the message is what tells you the bridge raised it. Neither is retried by default.
 
 ## Other failures
 

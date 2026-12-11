@@ -5,7 +5,7 @@ export type BillingState = 'plan' | 'warn' | 'would-bill' | 'billed' | 'exhauste
 
 export type BillingVerdict =
   | { readonly stop: false }
-  | { readonly stop: true; readonly code: string; readonly message: string; readonly refusal: string }
+  | { readonly stop: true; readonly code: typeof QUOTA_EXCEEDED_CODE; readonly message: string; readonly refusal: string }
 
 const record = (value: unknown): Record<string, unknown> | undefined =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
