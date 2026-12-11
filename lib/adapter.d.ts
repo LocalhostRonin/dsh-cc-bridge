@@ -2,6 +2,9 @@ import { LlmAdapter } from '@deepseek-ai/dsh-llm';
 import type { GenerateOptions, LlmImageRequestPricing, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm';
 import type { BridgeConfig } from './config.ts';
 import type { ImageAttachments, ImageRef, ImageTarget } from './images.ts';
+type OptionsWithAnyPurpose = Omit<GenerateOptions, 'purpose'> & {
+    readonly purpose?: string;
+};
 export declare class ClaudeBridgeAdapter extends LlmAdapter {
     private readonly sessions;
     private readonly records;
@@ -18,9 +21,9 @@ export declare class ClaudeBridgeAdapter extends LlmAdapter {
     imageRequestTarget(_provider: string, model: string, image: ImageRef): ImageTarget;
     prepareCall(provider: string, model: string, _signal?: AbortSignal): Promise<{
         model: LlmResolvedModelInfo;
-        stream: (options: GenerateOptions) => AsyncIterable<StreamChunk>;
+        stream: (options: OptionsWithAnyPurpose) => AsyncIterable<StreamChunk>;
     }>;
-    stream(options: GenerateOptions): AsyncIterable<StreamChunk>;
+    stream(options: OptionsWithAnyPurpose): AsyncIterable<StreamChunk>;
     private readImages;
     private serve;
     private send;
@@ -32,4 +35,5 @@ export declare class ClaudeBridgeAdapter extends LlmAdapter {
     private consume;
     private holdUntil;
 }
+export {};
 //# sourceMappingURL=adapter.d.ts.map

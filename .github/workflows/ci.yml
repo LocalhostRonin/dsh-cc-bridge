@@ -88,6 +88,7 @@ jobs:
       - run: npm ci
       # dsh-llm's peer dsh-error installs with it; --no-save leaves package.json and the lockfile as committed.
       - run: npm install --no-save @deepseek-ai/dsh-llm@${{ matrix.dsh-llm }} @deepseek-ai/cordis@${{ matrix.cordis }}
+      - run: npm run lint
       - run: npm run check
       - run: npm run build
       - name: lib/ does not depend on the dsh-llm it was built against

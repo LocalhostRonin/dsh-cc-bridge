@@ -27,6 +27,8 @@ import {
 } from './images.ts'
 import type { ImageAttachments, ImageRef, ImageTarget, Part, RenderedImages } from './images.ts'
 
+type OptionsWithAnyPurpose = Omit<GenerateOptions, 'purpose'> & { readonly purpose?: string }
+
 const CHILD_ENV = {
   ENABLE_CLAUDEAI_MCP_SERVERS: '0',
   DISABLE_AUTO_COMPACT: '1',
@@ -263,7 +265,7 @@ const toolUseField = (block: Record<string, unknown>, field: 'id' | 'name'): str
   )
 }
 
-const effortFor = (options: GenerateOptions): string | undefined => {
+const effortFor = (options: OptionsWithAnyPurpose): string | undefined => {
   const requested = options.reasoningEffort
   if (requested === undefined) return undefined
   const effort = offeredEffort(options.model, requested)
@@ -345,25 +347,25 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
 
   override async prepareCall(
     provider: string, model: string, _signal?: AbortSignal,
-  ): Promise<{ model: LlmResolvedModelInfo; stream: (options: GenerateOptions) => AsyncIterable<StreamChunk> }> {
+  ): Promise<{ model: LlmResolvedModelInfo; stream: (options: OptionsWithAnyPurpose) => AsyncIterable<StreamChunk> }> {
     return {
       model: await this.resolveModel(provider, model),
       stream: options => this.stream(options),
     }
   }
 
-  async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+  async * stream(options: OptionsWithAnyPurpose): AsyncIterable<StreamChunk> {
     const wanted = imageBlocksOf(options.messages)
     const images = wanted.length === 0 ? NO_IMAGES : await this.readImages(wanted, options)
     yield * this.serve(options, images, false)
   }
 
-  private readImages(wanted: readonly ImageBlock[], options: GenerateOptions): Promise<RenderedImages> {
+  private readImages(wanted: readonly ImageBlock[], options: OptionsWithAnyPurpose): Promise<RenderedImages> {
     options.signal?.throwIfAborted()
     return renderImages(wanted, options.model, this.attachments(), options.signal)
   }
 
-  private async * serve(options: GenerateOptions, images: RenderedImages, afterMiss: boolean): AsyncIterable<StreamChunk> {
+  private async * serve(options: OptionsWithAnyPurpose, images: RenderedImages, afterMiss: boolean): AsyncIterable<StreamChunk> {
     options.signal?.throwIfAborted()
     const key = String(options.sessionId ?? 'default')
 
@@ -425,7 +427,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
   }
 
   private async begin(
-    key: string, options: GenerateOptions, tools: readonly ToolSchema[],
+    key: string, options: OptionsWithAnyPurpose, tools: readonly ToolSchema[],
     conversation: Conversation, effort: string | undefined, launch: Launch | undefined,
   ): Promise<Started> {
     options.signal?.throwIfAborted()
@@ -521,7 +523,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
   }
 
   private async * consume(
-    key: string, session: BridgeSession, options: GenerateOptions, turn?: Turn,
+    key: string, session: BridgeSession, options: OptionsWithAnyPurpose, turn?: Turn,
   ): AsyncIterable<StreamChunk> {
     const reading = session.startReading()
     if (reading === undefined) throw closedStream()
