@@ -752,7 +752,10 @@ const matrixRowsOf = job => {
 const CI_INSTALL = 'npm install --no-save @deepseek-ai/dsh-llm@${{ matrix.dsh-llm }} @deepseek-ai/cordis@${{ matrix.cordis }}'
 const CI_COMMANDS = ['npm ci', CI_INSTALL, 'npm run lint', 'npm run check', 'npm run build', 'git diff --exit-code -- lib', 'npm test']
 
-/** What is wrong with the dsh-llm job in a workflow file: each matrix row must be a passing result in the record, with the cordis it recorded, each passing result the pin does not cover must have a row, the job must list its steps in order, install nothing again after the matrix row's versions, and use no `if` or `continue-on-error`. A row or layout the guard cannot read is a problem, not a skip. */
+/** The value a workflow line gives `key`, or undefined when the line does not set it. The key may be bare or quoted, have a space before its colon, sit behind list dashes or inside a one-line `{ }` map, and a trailing comment is not part of the value. */
+const valueOfKey = (line, key) => new RegExp(`(?:^|[{,])\\s*(?:-\\s+)*(["']?)${key}\\1\\s*:(.*)$`).exec(line.replace(/(?:^|\s)#.*$/, ''))?.[2].trim()
+
+/** What is wrong with the dsh-llm job in a workflow file: each matrix row must be a passing result in the record, with the cordis it recorded, each passing result the pin does not cover must have a row, the job must list its steps in order, run nothing after the matrix row's versions are installed but the steps it lists, and use no `if` or `continue-on-error`; the workflow must set no `shell`. A row or layout the guard cannot read is a problem, not a skip. */
 const ciMatrixProblems = ({ workflow, record, pinnedDshLlm }) => {
   const lines = workflow.split('\n')
   const start = lines.indexOf('  dsh-llm:')
@@ -767,7 +770,7 @@ const ciMatrixProblems = ({ workflow, record, pinnedDshLlm }) => {
     else if (recorded.cordis !== row.cordis) problems.push(`CI row dsh-llm ${row.dshLlm} has cordis ${row.cordis}; the record has ${recorded.cordis}`)
   }
   for (const result of passing.filter(result => !rows.some(row => row.dshLlm === result.dshLlm))) problems.push(`the record has a passing result for dsh-llm ${result.dshLlm} with no CI row`)
-  const runs = job.map(line => /^\s*(?:- )?run: (.+)$/.exec(line)?.[1])
+  const runs = job.map(line => valueOfKey(line, 'run'))
   let ran = -1
   for (const command of CI_COMMANDS) {
     const at = runs.indexOf(command, ran + 1)
@@ -775,13 +778,21 @@ const ciMatrixProblems = ({ workflow, record, pinnedDshLlm }) => {
     else problems.push(command === CI_INSTALL ? 'the job does not install the matrix row\'s dsh-llm and cordis' : `the job does not run ${command} after the steps before it`)
   }
   const installed = runs.indexOf(CI_INSTALL)
+  const listed = CI_COMMANDS.slice(CI_COMMANDS.indexOf(CI_INSTALL) + 1)
   if (installed >= 0) {
-    for (const command of runs.slice(installed + 1)) {
-      if (command !== undefined && /^npm (?:ci|install)(?:\s|$)/.test(command)) problems.push(`the job installs again after the matrix row's dsh-llm and cordis: ${command}`)
+    for (const [at, run] of runs.entries()) {
+      if (at < installed || run === undefined) continue
+      const next = job.slice(at + 1).find(isYaml)
+      const keyColumn = job[at].length - job[at].replace(/^\s*(?:-\s+)*/, '').length
+      if (at > installed && !listed.includes(run)) problems.push(`the job runs something after the matrix row's dsh-llm and cordis that is not one of its listed steps: ${job[at].trim()}`)
+      else if (next !== undefined && indentOf(next) > keyColumn) problems.push(`the job continues a run line after the matrix row's dsh-llm and cordis, so it may run more than it lists: ${job[at].trim()}`)
     }
   }
   for (const line of job) {
-    if (/^\s*(?:- )?(?:if|continue-on-error):/.test(line)) problems.push(`the dsh-llm job has a line that can skip a step or hide its failure: ${line.trim()}`)
+    if (valueOfKey(line, 'if') !== undefined || valueOfKey(line, 'continue-on-error') !== undefined) problems.push(`the dsh-llm job has a line that can skip a step or hide its failure: ${line.trim()}`)
+  }
+  for (const line of lines) {
+    if (valueOfKey(line, 'shell') !== undefined) problems.push(`the workflow sets a shell, which can change what a run line does: ${line.trim()}`)
   }
   return problems
 }
@@ -839,13 +850,14 @@ test('the CI job for newer dsh-llm versions has one row per passing result the p
   assert.deepEqual(inJob('        include:\n', '        include: ${{ fromJSON(vars.ROWS) }}\n'), cannotRead('include: ${{ fromJSON(vars.ROWS) }}'))
 
   // The job keeps running its steps in order.
+  const extra = line => [`the job runs something after the matrix row's dsh-llm and cordis that is not one of its listed steps: ${line}`]
   assert.deepEqual(inJob('      - run: npm run check\n', ''), ['the job does not run npm run check after the steps before it'])
-  assert.deepEqual(inJob('      - run: npm test', '      - run: echo test'), ['the job does not run npm test after the steps before it'])
+  assert.deepEqual(inJob('      - run: npm test', '      - run: echo test'), ['the job does not run npm test after the steps before it', ...extra('- run: echo test')])
   assert.deepEqual(inJob('      - run: npm run check\n      - run: npm run build\n', '      - run: npm run build\n      - run: npm run check\n'), ['the job does not run npm run build after the steps before it'])
   assert.deepEqual(inJob('      - run: npm run lint\n', ''), ['the job does not run npm run lint after the steps before it'])
   assert.deepEqual(inJob('      - run: npm run lint\n      - run: npm run check\n', '      - run: npm run check\n      - run: npm run lint\n'), ['the job does not run npm run check after the steps before it'])
 
-  // Each step runs and fails the job: nothing skips a step or lets it fail, on a step or on the job.
+  // Each step runs and fails the job: nothing skips a step or lets it fail, on a step or on the job, however the key is spelled.
   const hides = line => [`the dsh-llm job has a line that can skip a step or hide its failure: ${line}`]
   assert.deepEqual(inJob('      - run: npm test', '      - run: npm test\n        if: false'), hides('if: false'))
   assert.deepEqual(inJob('      - run: npm test', '      - if: github.event_name == \'push\'\n        run: npm test'), hides('- if: github.event_name == \'push\''))
@@ -854,11 +866,42 @@ test('the CI job for newer dsh-llm versions has one row per passing result the p
   assert.deepEqual(inJob('    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    if: false\n'), hides('if: false'))
   assert.deepEqual(inJob('    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    continue-on-error: true\n'), hides('continue-on-error: true'))
   assert.deepEqual(inJob('    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    # if: a comment is not a condition\n'), [])
+  assert.deepEqual(inJob('      - run: npm test', '      - run: npm test\n        "if": false'), hides('"if": false'))
+  assert.deepEqual(inJob('      - run: npm test', '      - run: npm test\n        if : false'), hides('if : false'))
+  assert.deepEqual(inJob('      - run: npm test', '      -   if: false\n        run: npm test'), hides('-   if: false'))
+  assert.deepEqual(inJob('    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    \'continue-on-error\': true\n'), hides('\'continue-on-error\': true'))
+  assert.deepEqual(inJob('      - run: npm test', '      - run: npm test\n        "continue-on-error" : true'), hides('"continue-on-error" : true'))
+  assert.deepEqual(inJob('      - run: npm test', '      - run: npm test\n      - { if: false, name: later }'), hides('- { if: false, name: later }'))
+  assert.deepEqual(inJob('      - run: npm test', '      - run: npm test\n      - { name: later, continue-on-error: true }'), hides('- { name: later, continue-on-error: true }'))
 
-  // Nothing installs again after the row's dsh-llm and cordis, because that would put the check, the build and the tests back on another version.
-  const installsAgain = command => [`the job installs again after the matrix row's dsh-llm and cordis: ${command}`]
-  assert.deepEqual(inJob('      - run: npm run check\n', '      - run: npm ci\n      - run: npm run check\n'), installsAgain('npm ci'))
-  assert.deepEqual(inJob('      - run: npm test', '      - run: npm install --no-save @deepseek-ai/dsh-llm@0.2.1-rc.2\n      - run: npm test'), installsAgain('npm install --no-save @deepseek-ai/dsh-llm@0.2.1-rc.2'))
+  // Nothing sets a shell, because a shell that ignores the script turns every run line into a no-op that passes. A default set on the job or on the workflow reaches the steps too.
+  const shells = line => [`the workflow sets a shell, which can change what a run line does: ${line}`]
+  assert.deepEqual(inJob('      - run: npm test', '      - run: npm test\n        shell: true {0}'), shells('shell: true {0}'))
+  assert.deepEqual(inJob('      - run: npm test', '      - run: npm test\n        "shell" : true {0}'), shells('"shell" : true {0}'))
+  assert.deepEqual(inJob('    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    defaults:\n      run:\n        shell: true {0}\n'), shells('shell: true {0}'))
+  assert.deepEqual(mutant('permissions:\n', 'defaults:\n  run:\n    shell: true {0}\n\npermissions:\n'), shells('shell: true {0}'))
+
+  // After the row's dsh-llm and cordis, a run line is one of the steps the job lists, so nothing installs again however it is written: another verb or a flag before it, a chain, a script block, a value on the next line, a quoted key, a one-line map. A trailing comment is not part of the command.
+  const INSTALL_STEP = '      - run: npm install --no-save @deepseek-ai/dsh-llm@${{ matrix.dsh-llm }} @deepseek-ai/cordis@${{ matrix.cordis }}\n'
+  const after = step => inJob(INSTALL_STEP, `${INSTALL_STEP}${step}`)
+  const FLOOR = '@deepseek-ai/dsh-llm@0.2.1-rc.2'
+  assert.deepEqual(after('      - run: npm ci\n'), extra('- run: npm ci'))
+  assert.deepEqual(after(`      - run: npm install --no-save ${FLOOR}\n`), extra(`- run: npm install --no-save ${FLOOR}`))
+  assert.deepEqual(after(`      - run: npm i --no-save ${FLOOR}\n`), extra(`- run: npm i --no-save ${FLOOR}`))
+  assert.deepEqual(after(`      - run: npm add --no-save ${FLOOR}\n`), extra(`- run: npm add --no-save ${FLOOR}`))
+  assert.deepEqual(after(`      - run: npm --no-save install ${FLOOR}\n`), extra(`- run: npm --no-save install ${FLOOR}`))
+  assert.deepEqual(after('      - run: echo reset && npm ci\n'), extra('- run: echo reset && npm ci'))
+  assert.deepEqual(after('      - run: |\n          npm ci\n'), extra('- run: |'))
+  assert.deepEqual(after('      - run:\n          npm ci\n'), extra('- run:'))
+  assert.deepEqual(after('      - "run": npm ci\n'), extra('- "run": npm ci'))
+  assert.deepEqual(after('      - \'run\' : npm ci\n'), extra('- \'run\' : npm ci'))
+  assert.deepEqual(after('      - { run: npm ci }\n'), extra('- { run: npm ci }'))
+  assert.deepEqual(inJob('      - run: npm run lint\n', '      - run: npm run lint || true\n'), ['the job does not run npm run lint after the steps before it', ...extra('- run: npm run lint || true')])
+  assert.deepEqual(inJob('      - run: npm test', '      - run: npm test # the suite'), [])
+  const continues = line => [`the job continues a run line after the matrix row's dsh-llm and cordis, so it may run more than it lists: ${line}`]
+  assert.deepEqual(inJob('      - run: npm run lint\n', `      - run: npm run lint\n          && npm install --no-save ${FLOOR}\n`), continues('- run: npm run lint'))
+  assert.deepEqual(inJob(INSTALL_STEP, `${INSTALL_STEP.trimEnd()}\n          && npm install --no-save ${FLOOR}\n`), continues('- run: npm install --no-save @deepseek-ai/dsh-llm@${{ matrix.dsh-llm }} @deepseek-ai/cordis@${{ matrix.cordis }}'))
+  assert.deepEqual(inJob('      - run: npm test', '      - run: npm test\n        env:\n          CI: true'), [])
 })
 
 test('options parse, defaults hold, and anything unknown or contradictory is refused with the usage', () => {
