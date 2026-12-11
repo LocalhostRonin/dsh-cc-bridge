@@ -142,7 +142,7 @@ export default defineConfig(
     },
   },
   {
-    files: ['scripts/live-compat/**/*.ts'],
+    files: ['scripts/live-compat/**/*.{ts,mjs}'],
     rules: {
       'no-restricted-syntax': ['error', ...processKill()],
       'no-restricted-imports': ['error', { paths: processModules.map(name => ({ name, message: killMessage })) }],
