@@ -1,6 +1,6 @@
 {
   "name": "dsh-cc-bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Use a Claude Pro or Max subscription as a DeepSeek Harness model provider, by driving the Claude Code CLI through the Agent SDK.",
   "keywords": [
     "dsh-plugin",
@@ -25,6 +25,7 @@
     "src",
     "cordis.patch.yml",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "license": "MIT",
@@ -44,8 +45,8 @@
     "zod": "^4.6.6"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "*",
-    "@deepseek-ai/dsh-llm": "*"
+    "@deepseek-ai/cordis": "~4.0.5 || ~4.1.0 || ~4.2.0-alpha.1",
+    "@deepseek-ai/dsh-llm": "^0.2.1-rc.1 || ^0.2.2-rc.1 || ^0.2.3-alpha.1"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "~4.0.5",

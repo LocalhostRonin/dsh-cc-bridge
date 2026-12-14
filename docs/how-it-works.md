@@ -146,7 +146,7 @@ Only images in user messages and tool results are sent. An image in an assistant
 
 A session that continues sends an image once: it writes only the new entries, so the CLI's own history, which its prompt cache serves, carries the earlier images. A fresh query sends every image still in the history again. Because the record compares images by the digest of the bytes sent, the bridge reads each image from dsh's attachment service on every call, even when it will not send it.
 
-The bridge is built and typechecked against `@deepseek-ai/dsh-llm` 0.2.1-rc.2, the version its development dependency pins. The package's peer dependency does not set a minimum, so an older dsh is not stopped at install. A harness with no attachment service refuses a call that carries an image with `UNSUPPORTED_CONTENT`.
+The bridge is built and typechecked against `@deepseek-ai/dsh-llm` 0.2.1-rc.2, the version its development dependency pins. The package's peer dependency names the dsh versions it accepts, and dsh does not load it on one outside them. A harness with no attachment service refuses a call that carries an image with `UNSUPPORTED_CONTENT`.
 
 ## Cancelling
 

@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-14
+
 Changes since Shane Conner's original [dsh-claude-bridge](https://github.com/shaneconner/dsh-claude-bridge/tree/c9fa57c8eff5cbca03a890b050c8056da5d7a291), which this project started from.
 
 ### Added
@@ -17,8 +19,13 @@ Changes since Shane Conner's original [dsh-claude-bridge](https://github.com/sha
 - Typed errors for CLI failures. A failed result from the CLI now ends the turn with a code (`AUTH`, `QUOTA`, `CONTEXT_WINDOW_EXCEEDED`, `UNKNOWN`) and the CLI's own detail, instead of a silent stop.
 - `MALFORMED_RESPONSE` for a tool call with no usable id or name, and `INVALID_REQUEST` for a tool whose parameter schema is not an object. Both are codes dsh's own DeepSeek provider raises for the same situations. Neither is retried by default; dsh 0.2.2 and later can be set to retry `MALFORMED_RESPONSE`.
 - An opt-in live smoke check, `npm run smoke:live`, that runs one real tool round on your Claude login.
+- An opt-in live compatibility test, `npm run test:live-compat`. For each dsh version it installs dsh in a temporary sandbox and runs the bridge on your Claude login (Haiku 5.5, nine requests per version) through plain turns, tool rounds, parallel tool calls and a cancel. The result goes to `docs/live-compat.json`, and the README claims no more than that file shows. It passed on dsh 0.2.1-rc.2, 0.2.2-rc.5 and 0.2.3-alpha.4.
 - Documentation: a short README, and `docs/` with how it works, configuration, troubleshooting, development and decision records.
 - A formal model of the session rules in `specs/session-continuity`, written in Quint.
+- Test coverage grew from two files to property tests over event orderings, replays of recorded SDK streams and a coverage floor that only rises. CI runs on Node 22.19, 24 and 25.
+- A banner and a row of links at the top of the README, so each page is one click away.
+- A page on whether using the bridge is allowed, `docs/is-this-allowed.md`, with a short version in the README.
+- A troubleshooting section for when dsh does not load the plugin.
 
 ### Changed
 
@@ -31,7 +38,12 @@ Changes since Shane Conner's original [dsh-claude-bridge](https://github.com/sha
 - The CLI no longer sends a second request on each query only to name its session.
 - Closing a query now also cancels input that was queued for it, so a queued message no longer runs as a turn of its own that nobody streams and your plan pays for.
 - The package is renamed `dsh-cc-bridge`, and the credits name both authors.
-- The Node requirement and dependency floors were raised to clear audit advisories.
+- The package now declares which dsh versions it accepts: from 0.2.1-rc.1, 0.2.2-rc.1 or 0.2.3-alpha.1 up to, but not including, 0.3.0, with the matching `@deepseek-ai/cordis`. It used to accept any version, so dsh now skips it on a dsh outside that range.
+- The README gives the npm command as the way to install.
+- The README says which dsh versions the bridge was tested with, and a test fails if that line names a version `docs/live-compat.json` does not show as passing.
+- The npm package now includes this changelog.
+- The bridge type-checks against dsh-llm 0.2.2 and 0.2.3, where the error code must be one of dsh's own. Two types that said "any string" now name the codes they hold, and CI checks, lints, builds and tests against those two versions as well.
+- The dependency floors for `@modelcontextprotocol/sdk` and `zod` were raised to clear audit advisories.
 
 ### Fixed
 
@@ -46,5 +58,3 @@ Changes since Shane Conner's original [dsh-claude-bridge](https://github.com/sha
 - Tool results that hold only media, or mix text with media, are named in the prompt instead of rendering as "(no output)" or dropping the media.
 - A tag opener split across two text blocks could reach the prompt unescaped. It is now escaped.
 - Fable 5 now uses its 1M-token window, as the other models that get it with no setting do.
-- Test coverage grew from two files to property tests over event orderings, replays of recorded SDK streams and a coverage floor that only rises. CI runs on Node 22.19, 24 and 25.
-- The bridge type-checks against dsh-llm 0.2.2 and 0.2.3, where the error code must be one of dsh's own. Two types that said "any string" now name the codes they hold, and CI checks, builds and tests against those two versions as well.

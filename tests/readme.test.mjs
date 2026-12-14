@@ -548,13 +548,16 @@ const markdownFiles = () => [
     .filter(path => path.endsWith('.md')).map(path => join(directory, path))),
 ]
 
-/** Every relative link of a Markdown file, in Markdown or in an HTML href or src, points at something that exists, and an anchor at a heading in that file. */
+const RAW_BASE = 'https://raw.githubusercontent.com/LocalhostRonin/dsh-cc-bridge/main/'
+
+/** Every relative link of a Markdown file, in Markdown or in an HTML href or src, points at something that exists, and an anchor at a heading in that file. The README's banner is an absolute raw URL, because npm shows the README with no base to resolve a relative path against; it must name a file in this repo. */
 const linkProblems = (file, text) => {
   const problems = []
   for (const [, target] of [...text.matchAll(/\]\(([^)\s]+)\)/g), ...text.matchAll(/\b(?:href|srcset|src)="([^"]+)"/g)]) {
-    if (/^[a-z][a-z0-9+.-]*:/i.test(target)) continue
-    const [path, anchor] = target.split('#')
-    const resolved = path === '' ? join(ROOT, file) : resolve(dirname(join(ROOT, file)), path)
+    const raw = target.startsWith(RAW_BASE)
+    if (!raw && /^[a-z][a-z0-9+.-]*:/i.test(target)) continue
+    const [path, anchor] = raw ? [target.slice(RAW_BASE.length)] : target.split('#')
+    const resolved = raw ? join(ROOT, path) : path === '' ? join(ROOT, file) : resolve(dirname(join(ROOT, file)), path)
     if (!existsSync(resolved)) {
       problems.push(`${file} links to ${target}, which does not exist`)
       continue
@@ -579,10 +582,10 @@ test('a link to a missing file or a missing heading is reported', () => {
     ['README.md links to docs/troubleshoot.md, which does not exist'])
   assert.deepEqual(linkProblems('README.md', mutatedReadme(['href="#install"', 'href="#instal"'])),
     ['README.md links to #instal, but README.md has no such heading'])
-  assert.deepEqual(linkProblems('README.md', mutatedReadme(['src="assets/banner-light.svg"', 'src="assets/banner-light.png"'])),
-    ['README.md links to assets/banner-light.png, which does not exist'])
-  assert.deepEqual(linkProblems('README.md', mutatedReadme(['srcset="assets/banner-dark.svg"', 'srcset="assets/banner-dark.png"'])),
-    ['README.md links to assets/banner-dark.png, which does not exist'])
+  assert.deepEqual(linkProblems('README.md', mutatedReadme([`src="${RAW_BASE}assets/banner-light.svg"`, `src="${RAW_BASE}assets/banner-light.png"`])),
+    [`README.md links to ${RAW_BASE}assets/banner-light.png, which does not exist`])
+  assert.deepEqual(linkProblems('README.md', mutatedReadme([`srcset="${RAW_BASE}assets/banner-dark.svg"`, `srcset="${RAW_BASE}assets/banner-dark.png"`])),
+    [`README.md links to ${RAW_BASE}assets/banner-dark.png, which does not exist`])
   assert.deepEqual(linkProblems('docs/how-it-works.md', mutatedHowItWorks(['(decisions/)', '(decision/)'])),
     ['docs/how-it-works.md links to decision/, which does not exist'])
 })

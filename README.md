@@ -1,4 +1,4 @@
-<h1 align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg"><img src="assets/banner-light.svg" alt="dsh-cc-bridge" width="760"></picture></h1>
+<h1 align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/LocalhostRonin/dsh-cc-bridge/main/assets/banner-dark.svg"><img src="https://raw.githubusercontent.com/LocalhostRonin/dsh-cc-bridge/main/assets/banner-light.svg" alt="dsh-cc-bridge" width="760"></picture></h1>
 
 <p align="center"><strong>Use Claude models in DeepSeek Harness with your Claude Pro, Max or Ultra subscription, through Claude Code.</strong></p>
 
@@ -25,13 +25,9 @@ Yes, it does work today. The bridge executes Claude Code via Anthropic's Agent S
 Node 22.19 or later in the 22 line, or else Node 24 and up, is required; plus dsh, and a Claude subscription.
 
 1. **[Sign in to Claude Code with your subscription](https://code.claude.com/docs/en/quickstart).**
-2. **Add the plugin.** Once the package is published to npm, the command is:
+2. **Add the plugin.**
    ```sh
    dsh plugin --profile web add dsh-cc-bridge
-   ```
-   It is not published yet. Until it is, add it straight from GitHub:
-   ```sh
-   dsh plugin --profile web add github:LocalhostRonin/dsh-cc-bridge
    ```
 3. **Restart dsh.** A plugin adds one route, `claude-bridge`, while disabling nothing: it resides alongside anything else that handles models.
 4. **Pick a model.** In dsh's model picker, choose one from the *Claude (subscription, via Claude Code)* group. In agent settings, the same model is written as `claude-bridge/claude-sonnet-5-5`; the [model list](docs/configuration.md#models) has every id.

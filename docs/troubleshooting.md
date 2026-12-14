@@ -104,6 +104,12 @@ Both are codes dsh defines, and dsh's own DeepSeek provider raises the same code
 
 Other CLI failures come back as `UNKNOWN`, with a message that starts `Claude Code ended the query with an error` or `Claude Code stopped the query with <subtype>`, then the CLI's own text, shortened to 400 characters. This includes a CLI that stopped for its own reasons (for example `error_max_turns`), and an HTTP 400 for a rejected request.
 
+## The plugin does not load
+
+If `claude-bridge` does not appear in dsh, check which dsh you run. dsh skips a plugin whose declared dsh range does not include the running dsh version, and the bridge declares its range in the `peerDependencies` of its package. The [README](../README.md#install) lists the versions it was tested with.
+
+What to do: update the bridge with `dsh plugin --profile web add dsh-cc-bridge`. If your dsh is newer than the latest release accepts, no release covers it yet; [open an issue](https://github.com/LocalhostRonin/dsh-cc-bridge/issues).
+
 ## Reading the session log line
 
 Every call that offers tools logs one line at info level. It tells you whether the call continued the Claude Code session or started over:
