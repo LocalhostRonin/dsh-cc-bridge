@@ -1,0 +1,47 @@
+name: publish
+
+# A release is a pushed tag vX.Y.Z. This job stages the package on npm through trusted publishing (OIDC) and publishes nothing:
+# a maintainer approves the staged package on npmjs.com with 2FA. No npm credential is stored anywhere. See "Releasing" in docs/development.md.
+# There is no manual trigger: a manual run can start on a branch, and only a tag names a release.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      # The whole history, because prepack runs tests/commit-refs.test.mjs, which checks the commits the docs cite against it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # The Node the suite passes on in CI on Linux today; trusted publishing needs 22.14 or later.
+          node-version: 25.x
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      # Staging needs npm 11.15 or later, and the OIDC sign-in 11.5.1; the npm bundled with Node can be older.
+      - run: npm install -g npm@11
+      - run: npm --version
+      - name: the tag is the version in package.json
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::tag $TAG is not v$version, the version in package.json"
+            exit 1
+          fi
+      - run: npm ci
+      # npm runs prepack first: lint, check, test and build.
+      - run: npm stage publish
