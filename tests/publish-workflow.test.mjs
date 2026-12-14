@@ -1,7 +1,8 @@
 /**
  * The release workflow, held offline to what makes a release safe: it runs on a version tag and on nothing else, signs in to npm
  * with its OIDC identity and holds no stored credential, can only stage a package (a maintainer approves it on npmjs.com), builds
- * from the whole history, and refuses a tag that is not the version in package.json. docs/development.md names the fields npm
+ * from the whole history, refuses a tag that is not the version in package.json, and has no key that lets the job go on past a failing
+ * step. docs/development.md names the fields npm
  * matches the workflow by, and they are held to package.json and to the file.
  *
  * What this cannot show is that npm accepts the OIDC sign-in: that needs the trusted publisher set up on npmjs.com and a real run.
@@ -52,6 +53,26 @@ const runOf = step => {
   return body.slice(0, end < 0 ? undefined : end).map(line => line.slice(10)).join('\n')
 }
 
+/**
+ * The keys that may stand at each level of the workflow. Any other key, such as `continue-on-error`, `if`, `defaults` or `strategy`, can let
+ * the job go on past a failing step or change what runs, and none of the properties below reads them. The workflow has no use for them, so
+ * a key that is not named here is refused, whatever its name, rather than refusing the keys known to do harm.
+ */
+const ALLOWED_KEYS = [
+  ['top-level', ['name', 'on', 'permissions', 'jobs']],
+  ['job', ['runs-on', 'timeout-minutes', 'permissions', 'steps']],
+  ['step', ['name', 'uses', 'with', 'env', 'run']],
+]
+
+const keyOf = line => line.trim().split(':')[0]
+
+/** The keys at each level of ALLOWED_KEYS, in the same order: the top-level lines, the job's lines at four spaces, a step's first line and its lines at eight. */
+const keysByLevel = lines => [
+  lines.filter(line => /^\S/.test(line)),
+  (topBlock(lines, 'jobs') ?? '').split('\n').filter(line => /^ {4}\S/.test(line)),
+  stepsOf(lines).flatMap(step => step.split('\n').filter((line, index) => index === 0 || /^ {8}\S/.test(line))),
+].map(level => level.map(keyOf))
+
 /** Each is a tag, the package.json version it is held to, and whether the guard lets it through. */
 const GUARD_CASES = [
   { tag: 'v1.2.3', version: '1.2.3', accepted: true },
@@ -96,6 +117,11 @@ const problemsOf = workflow => {
   const steps = stepsOf(lines)
   const runs = steps.map(runOf)
 
+  keysByLevel(lines).forEach((keys, level) => {
+    const [name, allowed] = ALLOWED_KEYS[level]
+    const refused = keys.filter(key => !allowed.includes(key))
+    expect(refused.length === 0, `the ${name} keys must be only ${allowed.join(', ')}, not ${refused.join(', ')}: any other key, such as continue-on-error or if, can let the job go on past a failing step`)
+  })
   expect(topBlock(lines, 'on') === 'on:\n  push:\n    tags:\n      - "v*"', 'it must run on a pushed tag matching v* and on nothing else')
   expect(topBlock(lines, 'permissions') === 'permissions:\n  contents: read', 'the workflow-wide permissions must be contents: read and nothing else')
   const jobsAt = lines.indexOf('jobs:')
@@ -170,6 +196,10 @@ const MUTATIONS = [
   ['a guard that does not fail', edit('            exit 1\n', '            exit 0\n'), 'the tag guard'],
   ['a guard that forgets the v', edit('"v$version"', '"$version"'), 'the tag guard'],
   ['a guard that strips the v from the tag', edit('[ "$TAG" != "v$version" ]', '[ "${TAG#v}" != "$version" ]'), 'the tag guard'],
+  ['continue-on-error on the tag guard', edit('        env:\n          TAG: ${{ github.ref_name }}\n', '        continue-on-error: true\n        env:\n          TAG: ${{ github.ref_name }}\n'), 'step keys must be only'],
+  ['if: false on the tag guard', edit('        env:\n          TAG: ${{ github.ref_name }}\n', '        if: false\n        env:\n          TAG: ${{ github.ref_name }}\n'), 'step keys must be only'],
+  ['continue-on-error on the job', edit('    timeout-minutes: 15\n', '    timeout-minutes: 15\n    continue-on-error: true\n'), 'job keys must be only'],
+  ['a default shell for the workflow', edit('permissions:\n  contents: read\n\njobs:', 'permissions:\n  contents: read\n\ndefaults:\n  run:\n    shell: sh\n\njobs:'), 'top-level keys must be only'],
 ]
 
 test('the release workflow stages on a version tag with no stored credential, from the whole history, and refuses a tag that is not the version', () => {

@@ -119,7 +119,7 @@ The sandbox holds its own dsh install and `DSH_HOME`, `DSH_AGENTS_HOME` and `XDG
 
 ## Releasing
 
-A release is a version tag. `.github/workflows/publish.yml` runs on a pushed tag matching `v*` and signs in to npm with its own OIDC identity, so no npm token exists anywhere ([trusted publishing](https://docs.npmjs.com/trusted-publishers)). It can only stage the package, with `npm stage publish`. Nothing is public until a maintainer approves the staged package with 2FA ([staged publishing](https://docs.npmjs.com/staged-publishing)). There is no manual trigger, so only a tag starts a release.
+A release is a version tag. `.github/workflows/publish.yml` runs on a pushed tag matching `v*` and signs in to npm with its own OIDC identity, so no long-lived npm token is stored ([trusted publishing](https://docs.npmjs.com/trusted-publishers)). It can only stage the package, with `npm stage publish`. Nothing is public until a maintainer approves the staged package with 2FA ([staged publishing](https://docs.npmjs.com/staged-publishing)). There is no manual trigger, so only a tag starts a release.
 
 To release:
 
