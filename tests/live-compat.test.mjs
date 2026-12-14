@@ -1195,7 +1195,14 @@ test('ps output becomes members with their group, start and whole command line',
     { pid: 1, pgid: 1, start: 'Thu Dec 3 03:29:43 2026', command: '/sbin/launchd' },
     { pid: 560, pgid: 500, start: 'Fri Dec 11 00:15:40 2026', command: 'node /x/dsh --profile acp --patch /tmp/a b/p.yml' },
   ])
-  assert.ok(liveProcesses().some(member => member.pid === process.pid && member.command.includes('--test')))
+  const child = spawn('/bin/sleep', ['60'], { detached: true, stdio: 'ignore' })
+  try {
+    const seen = liveProcesses().find(candidate => candidate.pid === child.pid)
+    assert.deepEqual({ ...seen, start: undefined }, { pid: child.pid, pgid: child.pid, start: undefined, command: '/bin/sleep 60' })
+    assert.match(seen.start, /^\w{3} \w{3} \d{1,2} \d\d:\d\d:\d\d \d{4}$/)
+  } finally {
+    reap(child.pid)
+  }
 })
 
 const START = 'Fri Dec 11 00:15:40 2026'
@@ -1241,6 +1248,11 @@ const reap = pgid => {
     // already gone
   }
 }
+
+/** The pids in a group that are not zombies. What was killed stays in the process table, and `kill(-pgid, 0)` finds it on Linux, until its parent (once orphaned, init) reaps it, which is not up to whoever killed it. */
+const livingIn = pgid => [...spawnSync('ps', ['-A', '-o', 'pid=,pgid=,stat='], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' } }).stdout.matchAll(/^\s*(\d+)\s+(\d+)\s+(\S+)\s*$/gm)]
+  .filter(([, , group, state]) => Number(group) === pgid && !state.startsWith('Z'))
+  .map(([, pid]) => Number(pid))
 
 test('a sweep never signals a process group it cannot prove is the dead run\'s, however the owner file lists it', async () => withTemp(async dir => {
   const dead = spawnSync(process.execPath, ['-e', ''])
@@ -1619,10 +1631,11 @@ test('stop ends a dsh that ignores the end of its input, and what is left in its
   try {
     await dsh.start()
     assert.equal(liveProcesses().filter(candidate => candidate.pgid === dsh.pid).length, 2, 'dsh and the sleep it started share the group')
+    assert.equal(livingIn(dsh.pid).length, 2, 'both are alive until stop ends them')
     const began = Date.now()
     assert.equal((await dsh.stop()).left, undefined, 'a dsh the harness ended did not leave anything')
     assert.ok(Date.now() - began < 5_000, 'stop waited no longer than the limit it was given')
-    assert.equal(groupAlive(dsh.pid), false)
+    await until(() => livingIn(dsh.pid).length === 0, 'nothing in dsh\'s group to be alive')
     await until(() => liveProcesses().every(candidate => candidate.pgid !== dsh.pid), 'everything in dsh\'s group to be gone')
   } finally {
     reap(dsh.pid)
