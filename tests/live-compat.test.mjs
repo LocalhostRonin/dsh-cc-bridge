@@ -1635,7 +1635,7 @@ test('stop ends a dsh that ignores the end of its input, and what is left in its
     const began = Date.now()
     assert.equal((await dsh.stop()).left, undefined, 'a dsh the harness ended did not leave anything')
     assert.ok(Date.now() - began < 5_000, 'stop waited no longer than the limit it was given')
-    await until(() => livingIn(dsh.pid).length === 0, 'nothing in dsh\'s group to be alive')
+    assert.deepEqual(livingIn(dsh.pid), [], 'nothing in dsh\'s group is alive once stop resolves')
     await until(() => liveProcesses().every(candidate => candidate.pgid !== dsh.pid), 'everything in dsh\'s group to be gone')
   } finally {
     reap(dsh.pid)
