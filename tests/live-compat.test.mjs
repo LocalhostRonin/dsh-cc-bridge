@@ -814,6 +814,7 @@ ${rows}    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.x
@@ -936,6 +937,7 @@ test('any change outside the verify job, or to the record the template is render
     ['an env on the install step', I, `${I}        env:\n          npm_config_dry_run: "true"\n`],
     ['an env on the job', R, `${R}    env:\n      npm_config_script_shell: "true"\n`],
     ['a working-directory on the lib/ check', LIB, `${LIB}        working-directory: docs\n`],
+    ['the whole history not fetched', '          fetch-depth: 0\n', ''],
     ['an anchor line', '    timeout-minutes: 15\n', '    timeout-minutes: &t 15\n'],
     ['a comment', R, `${R}    # a comment\n`],
     ['a trailing space', R, '    runs-on: ubuntu-latest \n'],

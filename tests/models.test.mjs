@@ -16,7 +16,7 @@ test('the current Claude models are listed', () => {
 /**
  * Measured in the Agent SDK against a subscription login, per plan: the rows other than claude-haiku-5-5 in
  * pi-claude-bridge diag/CONTEXT-SIZE.md, "Served context windows"; claude-haiku-5-5 by the live probe recorded
- * in this repo's commit 642df54, which has no row there. claude-fable-5 is the Pro, credits-on cells of that table
+ * in this repo's commit 1e480ab, which has no row there. claude-fable-5 is the Pro, credits-on cells of that table
  * and one live request on a subscription login on 2026-12-10: `claude-fable-5[1m]` was served with contextWindow
  * 1000000. With Pro credits off the CLI refuses the model itself ("Fable 5 requires usage credits"), whatever the
  * id asked for, so there is no window for the bridge to pick differently.
