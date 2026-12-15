@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## Unreleased
 
+### Added
+
+- Support for dsh 0.3.0-rc.2. dsh does not load a plugin whose dsh-llm peer range leaves out the running dsh, and the range ended at 0.2. It now also admits `^0.3.0-rc.2`, and dsh 0.2.1-rc.2 and later 0.2 releases still load the bridge.
+- The live compatibility test runs dsh 0.3.0-rc.2 by default, and passed on dsh 0.2.1-rc.2, 0.2.2-rc.5, 0.2.3-alpha.4 and 0.3.0-rc.2. CI also runs lint, check, build and the tests against dsh-llm 0.3.0-rc.2.
+- A test that fails when the package's dsh peer range would leave out a dsh version the live record shows passing.
+
 ## 0.3.0 - 2026-12-14
 
 Changes since Shane Conner's original [dsh-claude-bridge](https://github.com/shaneconner/dsh-claude-bridge/tree/c9fa57c8eff5cbca03a890b050c8056da5d7a291), which this project started from.

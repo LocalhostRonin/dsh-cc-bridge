@@ -76,7 +76,9 @@ jobs:
           - dsh-llm: 0.2.2-rc.5
             cordis: 4.1.0
           - dsh-llm: 0.2.3-alpha.4
-            cordis: 4.2.0-alpha.3
+            cordis: 4.2.0
+          - dsh-llm: 0.3.0-rc.2
+            cordis: 4.2.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

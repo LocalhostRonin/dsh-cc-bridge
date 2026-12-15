@@ -34,7 +34,7 @@ Node 22.19 or later in the 22 line, or else Node 24 and up, is required; plus ds
 
 The CLI that the bridge runs is the one bundled with the Agent SDK (Claude Code 2.1.336), rather than the `claude` installed on your `PATH`. Recorded test fixtures show it serving the 5.5 models. Set `pathToClaudeCodeExecutable` only when you want an alternative binary.
 
-Tested with dsh 0.2.1-rc.2, 0.2.2-rc.5 and 0.2.3-alpha.4 on Claude Haiku 5.5 (commit 126ffb0).
+Tested with dsh 0.2.1-rc.2, 0.2.2-rc.5, 0.2.3-alpha.4 and 0.3.0-rc.2 on Claude Haiku 5.5 (commit a454c7a).
 
 ## What works
 

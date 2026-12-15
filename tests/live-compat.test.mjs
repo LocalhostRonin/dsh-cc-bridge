@@ -889,7 +889,8 @@ test('any change outside the verify job, or to the record the template is render
   const BUILD = '      - run: npm run build\n'
   const LIB = '        run: git diff --exit-code -- lib\n'
   const R = '    runs-on: ubuntu-latest\n'
-  const ROW = '          - dsh-llm: 0.2.3-alpha.4\n            cordis: 4.2.0-alpha.3\n'
+  const last = record.results.at(-1)
+  const ROW = `          - dsh-llm: ${last.dshLlm}\n            cordis: ${last.cordis}\n`
   const FLOOR = '@deepseek-ai/dsh-llm@0.2.1-rc.2'
   // Each row is one edit inside the dsh-llm job.
   const MUTATIONS = [
