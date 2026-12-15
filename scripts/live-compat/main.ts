@@ -30,7 +30,7 @@ import type { DriverSeams } from './acp.ts'
 
 const REPO = resolve(import.meta.dirname, '..', '..')
 const RECORD_PATH = join(REPO, 'docs', 'live-compat.json')
-export const DEFAULT_VERSIONS = ['0.2.1-rc.2', '0.2.2-rc.5', '0.2.3-alpha.4']
+export const DEFAULT_VERSIONS = ['0.2.1-rc.2', '0.2.2-rc.5', '0.2.3-alpha.4', '0.3.0-rc.2']
 const SEED_BYTES = 3
 const NOTE_LIMIT = 240
 const MS_PER_SECOND = 1000

@@ -97,7 +97,7 @@ BRIDGE_LIVE_COMPAT=1 npm run test:live-compat -- --driver-check --versions 0.2.2
 
 | Option | What it does |
 |---|---|
-| `--versions a,b` | The dsh versions, one at a time. Default `0.2.1-rc.2,0.2.2-rc.5,0.2.3-alpha.4`; `BRIDGE_LIVE_COMPAT_VERSIONS` sets the same list. |
+| `--versions a,b` | The dsh versions, one at a time. Default `0.2.1-rc.2,0.2.2-rc.5,0.2.3-alpha.4,0.3.0-rc.2`; `BRIDGE_LIVE_COMPAT_VERSIONS` sets the same list. |
 | `--results-dir DIR` | Where `<version>.json`, `<version>.md`, `<version>.trace.json` and `summary.md` go. Default a new directory under the temp directory. |
 | `--driver-check` | Runs the same scenario against a stub provider that makes the rule's decisions. It makes no Claude request and installs no bridge. It shows whether the driver still works on a new dsh version. |
 | `--write-record` | Writes the run into `docs/live-compat.json`, only when every version passed and the tracked tree is clean. |

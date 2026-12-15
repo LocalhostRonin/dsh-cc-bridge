@@ -693,6 +693,23 @@ test('the claims guard reports peer ranges the record does not back', () => {
   assert.deepEqual(claims({ peers: { '@deepseek-ai/cordis': '*' } }), ['package.json has no peer dependency on @deepseek-ai/dsh-llm'])
 })
 
+/** dsh 0.3.0-rc.2 did not load the bridge, whose @deepseek-ai/dsh-llm range ended at 0.2, and widening the range for 0.3 must keep every 0.2 version the record shows passing, 0.2.1-rc.2 included. */
+test('the claims guard reports a dsh version the record shows passing that would not load the bridge', () => {
+  const peers = range => ({ '@deepseek-ai/cordis': '*', '@deepseek-ai/dsh-llm': range })
+  const passing = versions => ({ schema: 1, results: versions.map(dsh => ({ ...RESULT, dsh, dshLlm: dsh })) })
+  const record = passing(['0.2.1-rc.2', '0.2.2-rc.5', '0.2.3-alpha.4', '0.3.0-rc.2'])
+  const until02 = '^0.2.1-rc.1 || ^0.2.2-rc.1 || ^0.2.3-alpha.1'
+  const refused = (dsh, peer, range) => `the record shows dsh ${dsh} passing, but dsh ${dsh} would not load the bridge: the ${peer} range "${range}" does not admit it`
+  assert.deepEqual(claims({ record, peers: peers(`${until02} || ^0.3.0-rc.2`) }), [])
+  assert.deepEqual(claims({ record, peers: peers(until02) }), [refused('0.3.0-rc.2', '@deepseek-ai/dsh-llm', until02)])
+  assert.deepEqual(claims({ record, peers: peers('^0.2.2-rc.1 || ^0.2.3-alpha.1 || ^0.3.0-rc.2') }), [refused('0.2.1-rc.2', '@deepseek-ai/dsh-llm', '^0.2.2-rc.1 || ^0.2.3-alpha.1 || ^0.3.0-rc.2')])
+  assert.deepEqual(claims({ record, peers: peers('>=0.2.1-rc.1') }), [], 'dsh counts prereleases of a later version as inside a range')
+  assert.deepEqual(claims({ record: passing(['0.3.0-rc.2']), peers: { ...peers('*'), '@deepseek-ai/dsh': '^0.2.1-rc.1' } }), [refused('0.3.0-rc.2', '@deepseek-ai/dsh', '^0.2.1-rc.1')])
+  assert.deepEqual(claims({ record: passing(['0.3.0-rc.2']), peers: { ...peers('*'), '@deepseek-ai/dsh-error': '' } }), [refused('0.3.0-rc.2', '@deepseek-ai/dsh-error', '')], 'dsh treats an empty range as unmet')
+  const failed = { ...RESULT, dsh: '0.3.0-rc.2', dshLlm: '0.3.0-rc.2', status: 'fail', checks: { ...RESULT.checks, load: 'fail' } }
+  assert.deepEqual(claims({ record: { schema: 1, results: [RESULT, failed] }, peers: peers('^0.2.2-rc.1') }), [], 'a version that failed need not load')
+})
+
 /** The units markdown renders as one: the wrapped lines of a paragraph or list item join. A blank line, heading, table row or fence line ends the unit, and lines inside a fence stay one per block. */
 const markdownBlocks = text => {
   const blocks = []

@@ -4798,7 +4798,7 @@ test('the adapter tells dsh that every listed model takes images, the size to pr
 
 /**
  * dsh's own DeepSeek provider meets some of the same situations as the bridge, and dsh's retry settings and error handling go by the code. For each such situation the bridge raises the code the provider raises.
- * The provider's codes were read in @deepseek-ai/dsh-llm-deepseek 0.2.1-rc.2, 0.2.2-rc.5 and 0.2.3-alpha.4, in the file and function named on each row.
+ * The provider's codes were read in @deepseek-ai/dsh-llm-deepseek 0.2.1-rc.2, 0.2.2-rc.5, 0.2.3-alpha.4 and 0.3.0-rc.2, in the file and function named on each row.
  * Not a row: HTTP 400, 429 and 5xx. The provider codes them INVALID_REQUEST, RATE_LIMIT and SERVER; the bridge answers with UNKNOWN, which dsh does not retry, and FAILED_RESULTS holds that.
  */
 const DSH_PROVIDER_CODES = [

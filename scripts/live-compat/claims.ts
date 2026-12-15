@@ -1,5 +1,6 @@
 /**
- * The claims guard: what the README and the package say was tested may not exceed what docs/live-compat.json shows.
+ * The claims guard: what the README and the package say was tested may not exceed what docs/live-compat.json shows,
+ * and the package may not drop a dsh version the record shows passing.
  * The functions are pure; the module itself loads record.ts, which loads semver. tests/live-compat.test.mjs reads the files and hands them in.
  */
 
@@ -62,4 +63,15 @@ const peerProblems = (input: ClaimsInput): string[] => Object.entries(PEER_FIELD
   return problems
 })
 
-export const claimsProblems = (input: ClaimsInput): string[] => [...readmeProblems(input), ...peerProblems(input)]
+/**
+ * dsh decides whether to load a plugin from the running dsh version alone: it must satisfy every @deepseek-ai/dsh or
+ * @deepseek-ai/dsh-* peer range, prereleases included, and an empty range is unmet. Other peers, cordis among them, play no part.
+ */
+const isDshPeer = (name: string): boolean => name === '@deepseek-ai/dsh' || name.startsWith('@deepseek-ai/dsh-')
+
+const loadProblems = (input: ClaimsInput): string[] => passed(input.record).flatMap(result => Object.entries(input.peers).flatMap(([peer, range]) =>
+  range === undefined || !isDshPeer(peer) || (range.trim() !== '' && semver.satisfies(result.dsh, range, { includePrerelease: true }))
+    ? []
+    : [`the record shows dsh ${result.dsh} passing, but dsh ${result.dsh} would not load the bridge: the ${peer} range "${range}" does not admit it`]))
+
+export const claimsProblems = (input: ClaimsInput): string[] => [...readmeProblems(input), ...peerProblems(input), ...loadProblems(input)]
