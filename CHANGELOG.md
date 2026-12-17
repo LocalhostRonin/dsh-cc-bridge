@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## Unreleased
 
+## 0.3.1 - 2026-12-17
+
 ### Added
 
 - Support for dsh 0.3.0-rc.2. dsh does not load a plugin whose dsh-llm peer range leaves out the running dsh, and the range ended at 0.2. It now also admits `^0.3.0-rc.2`, and dsh 0.2.1-rc.2 and later 0.2 releases still load the bridge.
