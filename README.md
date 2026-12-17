@@ -80,6 +80,12 @@ Options go in the plugin's `config:` block. There are four; all are optional.
 
 Refer to [docs/configuration.md](docs/configuration.md) to see all options, the model table, effort tiers, plus whatever the child process runs with.
 
+## Contributing
+
+[Bug reports and ideas](https://github.com/LocalhostRonin/dsh-cc-bridge/issues) are welcome. Small documentation fixes and focused bug fixes with regression tests can go straight to a pull request. For anything else, ask in an issue and wait for a maintainer’s invitation before starting.
+
+[How to contribute](docs/CONTRIBUTING.md)
+
 ## Credits
 
 - Started from Shane Conner's [dsh-claude-bridge](https://github.com/shaneconner/dsh-claude-bridge/tree/c9fa57c8eff5cbca03a890b050c8056da5d7a291) (MIT).
