@@ -5,7 +5,7 @@ import { query } from '@anthropic-ai/claude-agent-sdk'
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { BlockAssembler, LlmAdapter, LlmError, QUOTA_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
 import type {
-  ContentBlock, GenerateOptions, ImageBlock, LlmImageRequestPricing, LlmModelInfo, LlmProviderInfo,
+  ContentBlock, FinishReason, GenerateOptions, ImageBlock, LlmImageRequestPricing, LlmModelInfo, LlmProviderInfo,
   LlmResolvedModelInfo, RequestMessage, StreamChunk, TokenUsage, ToolResultMessage, ToolSchema,
 } from '@deepseek-ai/dsh-llm'
 import { MODELS, offeredEffort, cliModelId, contextWindowFor, inputModalitiesFor, reasoningFor } from './models.ts'
@@ -247,6 +247,16 @@ const judge = (message: unknown, allowExtraUsage: boolean): Verdict => {
   const refusal = refusalOf(record, allowExtraUsage)
   if (refusal !== undefined) return { kind: 'refuse', refusal }
   return record['type'] === 'stream_event' ? READ : IGNORE
+}
+
+const completionReason = (result: Record<string, unknown>, lastMessageStop: unknown): FinishReason => {
+  const terminal = result['terminal_reason']
+  if (result['subtype'] === 'success' && result['is_error'] === false && (terminal === undefined || terminal === 'completed')) {
+    const stop = result['stop_reason'] ?? lastMessageStop
+    if (stop === 'max_tokens') return { kind: 'max-tokens' }
+    if (stop === 'end_turn' || stop === 'stop_sequence' || (stop === undefined && terminal === 'completed')) return { kind: 'stop' }
+  }
+  throw new LlmError('Claude Code ended without a completed response', 'UNKNOWN')
 }
 
 const closedStream = (): LlmError => new LlmError('the CLI query was already closed', 'STREAM_CLOSED')
@@ -531,6 +541,8 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     const { round } = session
     const record = turn?.record
     let streamed = false
+    let lastMessageStop: unknown
+    let reason: FinishReason
     let clean = false
     const onAbort = (): void => {
       if (session.holds(reading)) session.kill()
@@ -547,7 +559,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
           throw session.holds(reading) ? error : closedStream()
         }
         if (step === undefined || !session.accept(reading)) throw closedStream()
-        if (step.done === true) break
+        if (step.done === true) throw new LlmError('the CLI query ended before reporting a result', 'STREAM_CLOSED')
         const message = step.value as Record<string, unknown>
 
         if (record !== undefined) this.noteMessage(record, message)
@@ -559,7 +571,8 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
           throw error
         }
         if (message['type'] === 'result') {
-          clean = record !== undefined && this.closeTakeChecks(key, record) && cleanResult(message)
+          reason = completionReason(message, lastMessageStop)
+          clean = reason.kind === 'stop' && record !== undefined && this.closeTakeChecks(key, record) && cleanResult(message)
           break
         }
         if (verdict.kind === 'ignore') continue
@@ -638,6 +651,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         }
 
         if (event['type'] === 'message_start') {
+          lastMessageStop = undefined
           const inner = event['message'] as Record<string, unknown> | undefined
           round.usage = usageFrom(inner?.['usage'] as Record<string, unknown> | undefined)
           if (record !== undefined) this.closeTakeChecks(key, record)
@@ -645,6 +659,8 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         }
 
         if (event['type'] === 'message_delta') {
+          const delta = event['delta'] as Record<string, unknown> | undefined
+          lastMessageStop = delta?.['stop_reason'] ?? lastMessageStop
           const raw = event['usage'] as Record<string, unknown> | undefined
           if (raw !== undefined) {
             const measured = usageFrom(raw)
@@ -660,7 +676,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         }
 
         if (event['type'] === 'message_stop' && round.sawToolCall) {
-          if (record === undefined) break
+          if (record === undefined) throw new LlmError('Claude Code requested a tool when none were offered', 'UNKNOWN')
           const usage = round.usage ?? { inputTokens: 0, outputTokens: 0 }
           if (this.closeTakeChecks(key, record)) {
             record.seen.push(...seenOf(assistantEntries(round.surfaced)))
@@ -705,7 +721,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         closing.state = { kind: 'idle' }
         committed = true
       }
-      yield { type: 'finish', reason: { kind: 'stop' } }
+      yield { type: 'finish', reason }
     } finally {
       if (closing !== undefined && !committed) this.forget(key, closing)
     }

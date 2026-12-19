@@ -37,6 +37,7 @@ export const FIELDS_READ = [
     { read: `${count} of a message start`, source: 'sdk', carries: streamEvent('message_start'), path: ['event', 'message', 'usage', count], kind: 'number' },
     { read: `${count} of a message delta`, source: 'sdk', carries: streamEvent('message_delta'), path: ['event', 'usage', count], kind: 'number' },
   ]),
+  { read: 'non-null stop reason of a message delta', source: 'sdk', carries: message => streamEvent('message_delta')(message) && message.event.delta?.stop_reason != null, path: ['event', 'delta', 'stop_reason'], kind: 'string' },
   ...[['status', 'string'], ['rateLimitType', 'string'], ['overageStatus', 'string'], ['isUsingOverage', 'boolean'], ['resetsAt', 'number']]
     .map(([field, kind]) => ({ read: `${field} of the rate limit report`, source: 'sdk', carries: message => message.type === 'rate_limit_event', path: ['rate_limit_info', field], kind })),
   { read: 'subtype of a result', source: 'sdk', carries: message => message.type === 'result', path: ['subtype'], kind: 'string' },
@@ -45,6 +46,7 @@ export const FIELDS_READ = [
   { read: 'is_error of a result', source: 'sdk', carries: message => message.type === 'result', path: ['is_error'], kind: 'boolean' },
   { read: 'result text of a result', source: 'sdk', carries: message => message.type === 'result', path: ['result'], kind: 'string' },
   { read: 'terminal_reason of a result', source: 'sdk', carries: message => message.type === 'result', path: ['terminal_reason'], kind: 'string' },
+  { read: 'non-null stop reason of a result', source: 'sdk', carries: message => message.type === 'result' && message.stop_reason != null, path: ['stop_reason'], kind: 'string' },
   { read: 'api_error_status of a failed result', source: 'sdk', carries: message => message.type === 'result' && message.is_error === true, path: ['api_error_status'], kind: 'number' },
   { read: 'name of a tools/call', source: 'mcp', carries: () => true, path: ['name'], kind: 'string' },
   { read: 'arguments of a tools/call', source: 'mcp', carries: () => true, path: ['arguments'], kind: 'object' },

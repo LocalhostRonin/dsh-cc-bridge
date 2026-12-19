@@ -91,7 +91,9 @@ Code `CONTEXT_WINDOW_EXCEEDED`: `Claude Code reports the conversation does not f
 
 ## STREAM_CLOSED
 
-`the CLI query was already closed`. A call ended because a newer call took over the same dsh session, or because the plugin unloaded while it waited. It is not a failure of the model. See [concurrency](how-it-works.md#concurrency).
+`the CLI query was already closed`. A call ended because a newer call took over the same dsh session, or because the plugin unloaded while it waited. See [concurrency](how-it-works.md#concurrency).
+
+`the CLI query ended before reporting a result`. The SDK stream ended before the bridge could confirm completion. Treat any text already streamed as partial.
 
 ## Tool errors
 
@@ -102,7 +104,9 @@ Both are codes dsh defines, and dsh's own DeepSeek provider raises the same code
 
 ## Other failures
 
-Other CLI failures come back as `UNKNOWN`, with a message that starts `Claude Code ended the query with an error` or `Claude Code stopped the query with <subtype>`, then the CLI's own text, shortened to 400 characters. This includes a CLI that stopped for its own reasons (for example `error_max_turns`), and an HTTP 400 for a rejected request.
+Other CLI failures come back as `UNKNOWN`. For a CLI error result, the message includes the CLI's own text, shortened to 400 characters. This includes a CLI that stopped for its own reasons (for example `error_max_turns`), and an HTTP 400 for a rejected request.
+
+The bridge also returns `UNKNOWN` if a standalone request tries to call a tool when none were offered, or if the SDK result does not establish completion. If the result says the model reached its output token limit, the bridge reports `max-tokens` to dsh rather than a normal stop.
 
 ## The plugin does not load
 

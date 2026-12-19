@@ -131,7 +131,7 @@ test('the attachment service is the host\'s own, found by name when a call carri
   const count = queries.length
   while (queries.length === count) await new Promise(resolve => setImmediate(resolve))
   queries.at(-1).pushText('ok')
-  queries.at(-1).end()
+  queries.at(-1).pushClean('ok')
   await turn
   assert.deepEqual(events.filter(event => event.startsWith('get')), ['get attachments'])
   assert.deepEqual(attachments.reads.map(read => read.ref.attachmentId), ['sha256:shot'])

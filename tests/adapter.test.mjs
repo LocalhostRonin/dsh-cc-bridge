@@ -197,9 +197,13 @@ const parkRound = async (adapter, ids, extra = {}) => {
 const finishFresh = async next => {
   assert.ok(calls.length >= 2, 'the fresh query was never started')
   const fresh = calls.at(-1)
-  fresh.fake.pushText('fresh')
-  fresh.fake.end()
+  reply(fresh.fake, 'fresh')
   await within(next)
+}
+
+const reply = (fake, text) => {
+  fake.pushText(text)
+  fake.pushClean(text)
 }
 
 beforeEach(() => { calls.length = 0 })
@@ -242,8 +246,7 @@ test('both results of a parallel tool round are delivered, including the undispa
   assert.equal(resultB.content[0].text, 'answer-B')
 
   assert.equal(calls.length, 1, 'the parked query was resumed, not restarted')
-  round.fake.pushText('done')
-  round.fake.end()
+  reply(round.fake, 'done')
   const tail = await resumed
   assert.equal(tail.at(-1).reason.kind, 'stop')
 })
@@ -268,8 +271,7 @@ test('a result that outruns the child is held rather than restarting the round',
   assert.equal(result.content[0].text, 'answer-A')
   assert.equal(calls.length, 1, 'no second query was started')
 
-  round.fake.pushText('done')
-  round.fake.end()
+  reply(round.fake, 'done')
   await resumed
 })
 
@@ -294,8 +296,7 @@ test('the host tool message resumes the parked query, which then finishes the tu
   assert.ok(!result.isError, 'a successful result is not marked as an error')
   assert.equal(calls.length, 1, 'the parked query was resumed, not restarted')
 
-  round.fake.pushText('done')
-  round.fake.end()
+  reply(round.fake, 'done')
   const tail = await resumed
   assert.deepEqual(tail.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['done'])
   assert.equal(tail.at(-1).reason.kind, 'stop')
@@ -325,8 +326,7 @@ test('a failed tool message reaches the CLI handler as an error result', async (
   assert.equal(result.content[0].text, 'no such file')
   assert.equal(calls.length, 1)
 
-  round.fake.pushText('done')
-  round.fake.end()
+  reply(round.fake, 'done')
   await resumed
 })
 
@@ -360,8 +360,7 @@ test('a new prompt after Stop on a running tool starts a fresh query instead of 
   assert.match(calls[1].prompt, /new question/)
   assert.equal(round.fake.interrupted, true, 'the abandoned round was ended')
 
-  calls[1].fake.pushText('fresh answer')
-  calls[1].fake.end()
+  reply(calls[1].fake, 'fresh answer')
   const chunks = await next
   assert.deepEqual(chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['fresh answer'])
   await within(dispatched)
@@ -387,8 +386,7 @@ test('a developer message after the tool results does not cost the parked query'
   assert.equal(result.content[0].text, 'answer-A')
   assert.equal(calls.length, 1, 'a developer message is not shown to the model, so it forces no restart')
 
-  round.fake.pushText('done')
-  round.fake.end()
+  reply(round.fake, 'done')
   await resumed
 })
 
@@ -408,8 +406,7 @@ test('a toolless call does not evict a round parked under the same session id', 
   // while the real turn is still mid-round.
   const title = drain(adapter.stream(baseOptions({ messages: [ask('title this')] })))
   assert.equal(calls.length, 2, 'the title call got its own query')
-  calls[1].fake.pushText('A Title')
-  calls[1].fake.end()
+  reply(calls[1].fake, 'A Title')
   const titleChunks = await title
   assert.equal(titleChunks.at(-1).reason.kind, 'stop')
 
@@ -423,8 +420,7 @@ test('a toolless call does not evict a round parked under the same session id', 
   })))
   assert.equal(calls.length, 2, 'resumed the parked query rather than starting a third')
   assert.equal((await within(dispatched)).content[0].text, 'answer-A')
-  round.fake.pushText('done')
-  round.fake.end()
+  reply(round.fake, 'done')
   await resumed
 })
 
@@ -442,8 +438,7 @@ const auxiliaryDuringRound = (parked, purpose) => baseOptions({
 /** Let a detached call's own query answer, then collect its stream. */
 const answerAuxiliary = async (auxiliary, text) => {
   const detached = calls.at(-1)
-  detached.fake.pushText(text)
-  detached.fake.end()
+  reply(detached.fake, text)
   return auxiliary
 }
 
@@ -471,8 +466,7 @@ test('a compaction call between a tool round and its continuation leaves the par
   assert.equal((await within(dispatched)).content[0].text, 'answer-A')
   assert.equal(calls.length, 2, 'the continuation resumed the parked query rather than starting another')
 
-  parked.round.fake.pushText('done')
-  parked.round.fake.end()
+  reply(parked.round.fake, 'done')
   const tail = await resumed
   assert.deepEqual(tail.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['done'])
   assert.equal(calls.length, 2)
@@ -499,8 +493,7 @@ test('any auxiliary purpose is detached, tools offered or not: a title call and 
     })))
     assert.equal((await within(dispatched)).content[0].text, 'answer-A', `${purpose}: the round still resumes`)
     assert.equal(calls.length, 2, `${purpose}: no extra query for the continuation`)
-    parked.round.fake.pushText('done')
-    parked.round.fake.end()
+    reply(parked.round.fake, 'done')
     await resumed
   }
 })
@@ -508,7 +501,7 @@ test('any auxiliary purpose is detached, tools offered or not: a title call and 
 const announcesToolCall = chunk =>
   chunk.type === 'tool-call-delta' || chunk.blockType === 'tool-call' || chunk.block?.type === 'tool-call'
 
-test('a detached call whose model calls a tool anyway announces nothing, finishes stop, and closes its child', async () => {
+test('a detached call that requests a tool rejects its partial text without disturbing a parked round', async () => {
   const shapes = {
     'an auxiliary call offered tools': tools => ({ tools, purpose: 'compaction' }),
     'a toolless call': () => ({ tools: [] }),
@@ -520,19 +513,19 @@ test('a detached call whose model calls a tool anyway announces nothing, finishe
     const parked = await parkRound(adapter, ['toolu_A'], { signal: turn.signal })
     const dispatched = callTool(parked.client, 'alpha', 'toolu_A')
     try {
-      const detached = drain(adapter.stream(baseOptions({
+      const detached = collect(adapter.stream(baseOptions({
         ...offered(parked.tools), signal: turn.signal, messages: [ask('summarize')],
       })))
       await queriesStarted(2)
       assert.equal(calls.length, 2, `${shape}: one query of its own`)
       calls[1].fake.pushTextThenToolCall('before ', { id: 'toolu_X', name: 'alpha' })
-      const chunks = await within(detached)
+      const { chunks, error } = await within(detached)
 
-      // One comparison, so a failing run reports every difference at once.
       assert.deepEqual({ [shape]: {
         announced: chunks.filter(announcesToolCall).length,
         text: chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text),
-        finish: chunks.at(-1).reason.kind,
+        finish: chunks.find(chunk => chunk.type === 'finish')?.reason.kind,
+        failure: error?.code,
         childInterrupted: calls[1].fake.interrupted,
         childAborted: calls[1].aborted,
         turnListeners: abortListeners(turn.signal),
@@ -541,7 +534,8 @@ test('a detached call whose model calls a tool anyway announces nothing, finishe
       } }, { [shape]: {
         announced: 0,
         text: ['before '],
-        finish: 'stop',
+        finish: undefined,
+        failure: 'UNKNOWN',
         childInterrupted: true,
         childAborted: true,
         turnListeners: 1,
@@ -556,8 +550,7 @@ test('a detached call whose model calls a tool anyway announces nothing, finishe
       })))
       assert.equal((await within(dispatched)).content[0].text, 'answer-A', `${shape}: the round still resumes`)
       assert.equal(calls.length, 2, `${shape}: no extra query for the continuation`)
-      parked.round.fake.pushText('done')
-      parked.round.fake.end()
+      reply(parked.round.fake, 'done')
       await resumed
       assert.equal(abortListeners(turn.signal), 0, `${shape}: nothing is left on the turn signal`)
     } finally {
@@ -635,8 +628,7 @@ test('the prompt carries tool calls and their results', async () => {
   assert.match(prompt, /<tool_result id="toolu_A" status="ok">\nport = 8080\n<\/tool_result>/)
   assert.match(prompt, /<user>\nwhat port\?\n<\/user>/)
 
-  calls[0].fake.pushText('8080')
-  calls[0].fake.end()
+  reply(calls[0].fake, '8080')
   await stream
 })
 
@@ -650,8 +642,7 @@ test('a failed tool result is carried as a failure, not as output', async () => 
     ],
   })))
   assert.match(calls[0].prompt, /<tool_result id="toolu_A" status="error">\nno such file\n<\/tool_result>/)
-  calls[0].fake.pushText('ok')
-  calls[0].fake.end()
+  reply(calls[0].fake, 'ok')
   await stream
 })
 
@@ -707,8 +698,7 @@ test('a parked round holds one abort listener, passed on when it resumes and gon
   // The handler is answered by the resumed call, so that call is reading the child by now.
   await within(dispatched)
   assert.equal(abortListeners(controller.signal), 1, 'the resumed call watches it, and the parked guard is released')
-  parked.round.fake.pushText('done')
-  parked.round.fake.end()
+  reply(parked.round.fake, 'done')
   await resumed
   assert.equal(abortListeners(controller.signal), 0, 'nothing is left on the signal once the turn is over')
 })
@@ -864,8 +854,7 @@ test('a late handler of an abandoned round does not disturb the next tool round 
     ],
   })))
   const resultC = await outcomeOf(dispatchedC)
-  fresh.fake.pushText('after C')
-  fresh.fake.end()
+  reply(fresh.fake, 'after C')
   const tail = await resumed
 
   assert.equal(resultC, 'answer-C')
@@ -942,8 +931,7 @@ test('an already aborted call leaves a round parked under another signal alone',
     messages: [...parked.history, answer('toolu_A', 'answer-A')],
   })))
   assert.equal((await within(dispatched)).content[0].text, 'answer-A')
-  parked.round.fake.pushText('done')
-  parked.round.fake.end()
+  reply(parked.round.fake, 'done')
   await resumed
 })
 
@@ -1026,6 +1014,43 @@ const runTurn = async (adapter, say, extra = {}) => {
   return { round, ...(await within(turn)) }
 }
 
+const completionWire = load('text').filter(line => line.kind === 'sdk').map(line => line.message)
+const completionText = completionWire.filter(message => message.event?.delta?.type === 'text_delta')
+  .map(message => message.event.delta.text).join('')
+
+for (const { label, result = 'end_turn', delta = 'end_turn', terminal = 'completed', finish, failure } of [
+  { label: 'a clean result', finish: 'stop' },
+  { label: 'EOF after the final message delta but before a result', result: false, failure: 'STREAM_CLOSED' },
+  { label: 'a token limit in the result even when the last message delta says end_turn', result: 'max_tokens', finish: 'max-tokens' },
+  { label: 'a nullable result with a token limit in the last message delta', result: null, delta: 'max_tokens', finish: 'max-tokens' },
+  { label: 'a nullable result with explicit SDK completion but no model stop reason', result: null, delta: null, finish: 'stop' },
+  { label: 'a nullable result without evidence of completion', result: null, delta: null, terminal: null, failure: 'UNKNOWN' },
+  { label: 'a result with a configured stop sequence', result: 'stop_sequence', delta: 'stop_sequence', finish: 'stop' },
+  { label: 'a paused result', result: 'pause_turn', failure: 'UNKNOWN' },
+  { label: 'a refusal result', result: 'refusal', failure: 'UNKNOWN' },
+  { label: 'an unrecognized model stop reason', result: 'unrecognized_stop', failure: 'UNKNOWN' },
+  { label: 'a final tool request without a tool block to dispatch', result: 'tool_use', failure: 'UNKNOWN' },
+  { label: 'a result with end_turn but a non-completed SDK terminal reason', terminal: 'max_turns', failure: 'UNKNOWN' },
+]) {
+  test(`standalone completion: ${label} reaches the DSH caller`, async () => {
+    const { chunks, error } = await runTurn(new ClaudeBridgeAdapter({}), fake => {
+      for (const message of completionWire) {
+        if (message.type === 'result') {
+          if (result !== false) fake.pushMessage({ ...message, stop_reason: result, terminal_reason: terminal ?? undefined })
+        } else if (message.event?.type === 'message_delta') {
+          fake.pushMessage({ ...message, event: { ...message.event, delta: {
+            ...message.event.delta, stop_reason: delta, stop_sequence: delta === 'stop_sequence' ? '###' : null,
+          } } })
+        } else fake.pushMessage(message)
+      }
+    })
+    const assembler = new BlockAssembler()
+    for (const chunk of chunks) assembler.push(chunk)
+    assert.deepEqual(assembler.blocks(), [{ type: 'text', text: completionText }])
+    assert.deepEqual({ finish: error === undefined ? assembler.finish.kind : undefined, failure: error?.code }, { finish, failure })
+  })
+}
+
 /** What a turn that was stopped must show: a quota-coded failure, no retry, no more output, the child closed. */
 const assertStopped = ({ chunks, error, round }) => {
   assert.ok(error, 'the turn failed instead of finishing')
@@ -1103,12 +1128,12 @@ test('the out-of-extra-usage refusal is a clear non-retryable error, not a silen
 
 test('the out-of-extra-usage refusal is matched only as a failed result, never as words the model said', async () => {
   const phrase = "You're out of extra usage"
-  const said = await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushText(phrase))
+  const said = await runTurn(new ClaudeBridgeAdapter({}), fake => reply(fake, phrase))
   assertFinished(said, phrase)
 
   const clean = await runTurn(new ClaudeBridgeAdapter({}), fake => {
     fake.pushText('answer')
-    fake.pushMessage({ ...failedResult(phrase), is_error: false })
+    fake.pushMessage(cleanResult(phrase))
   })
   assertFinished(clean, 'answer')
 })
@@ -1121,7 +1146,7 @@ test('a warning, and a plain allowed report with Extra Usage merely switched on,
   for (const report of reports) {
     const finished = await runTurn(new ClaudeBridgeAdapter({}), fake => {
       fake.pushMessage(rateLimit(report))
-      fake.pushText('carried on')
+      reply(fake, 'carried on')
     })
     assertFinished(finished, 'carried on')
   }
@@ -1147,11 +1172,11 @@ test('allowExtraUsage lets a request through while Extra Usage pays for it, and 
   const adapter = new ClaudeBridgeAdapter({ allowExtraUsage: true })
   const finished = await runTurn(adapter, fake => {
     fake.pushMessage(rateLimit(STOPPING_REPORTS(nowSeconds() + HOUR).billed))
-    fake.pushText('billed and allowed')
+    reply(fake, 'billed and allowed')
   })
   assertFinished(finished, 'billed and allowed')
 
-  const next = await runTurn(adapter, fake => fake.pushText('and again'))
+  const next = await runTurn(adapter, fake => reply(fake, 'and again'))
   assertFinished(next, 'and again')
   assert.equal(calls.length, 2, 'the next call started its own query')
 })
@@ -1159,7 +1184,7 @@ test('allowExtraUsage lets a request through while Extra Usage pays for it, and 
 test('allowExtraUsage lets a rejected window through to Extra Usage instead of stopping it', async () => {
   const finished = await runTurn(new ClaudeBridgeAdapter({ allowExtraUsage: true }), fake => {
     fake.pushMessage(rateLimit(STOPPING_REPORTS(nowSeconds() + HOUR)['would-bill']))
-    fake.pushText('served from Extra Usage')
+    reply(fake, 'served from Extra Usage')
   })
   assertFinished(finished, 'served from Extra Usage')
 })
@@ -1213,11 +1238,11 @@ for (const state of ['billed', 'would-bill', 'exhausted']) {
 test('no refusal is recorded for a reset already past or never reported', async () => {
   const adapter = new ClaudeBridgeAdapter({})
   assertStopped(await runTurn(adapter, fake => fake.pushMessage(rateLimit(STOPPING_REPORTS(nowSeconds() - 10).billed))))
-  assertFinished(await runTurn(adapter, fake => fake.pushText('after the reset')), 'after the reset')
+  assertFinished(await runTurn(adapter, fake => reply(fake, 'after the reset')), 'after the reset')
 
   const undated = new ClaudeBridgeAdapter({})
   assertStopped(await runTurn(undated, fake => fake.pushMessage(rateLimit(STOPPING_REPORTS(undefined).billed))))
-  assertFinished(await runTurn(undated, fake => fake.pushText('no reset to wait for')), 'no reset to wait for')
+  assertFinished(await runTurn(undated, fake => reply(fake, 'no reset to wait for')), 'no reset to wait for')
 })
 
 test('a recorded refusal lifts once its reset passes, and the next call starts its own query', async () => {
@@ -1228,7 +1253,7 @@ test('a recorded refusal lifts once its reset passes, and the next call starts i
   assert.equal(calls.length, 1)
 
   await withClock(61_000, async () => {
-    assertFinished(await runTurn(adapter, fake => fake.pushText('after the reset')), 'after the reset')
+    assertFinished(await runTurn(adapter, fake => reply(fake, 'after the reset')), 'after the reset')
   })
   assert.equal(calls.length, 2, 'the call after the reset started its own query')
 })
@@ -1236,7 +1261,7 @@ test('a recorded refusal lifts once its reset passes, and the next call starts i
 test('the refusal belongs to one adapter, so a reloaded plugin or a changed config starts clean', async () => {
   const resetsAt = nowSeconds() + HOUR
   assertStopped(await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushMessage(rateLimit(STOPPING_REPORTS(resetsAt).billed))))
-  assertFinished(await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushText('fresh adapter')), 'fresh adapter')
+  assertFinished(await runTurn(new ClaudeBridgeAdapter({}), fake => reply(fake, 'fresh adapter')), 'fresh adapter')
 })
 
 test('a parked round still resumes while the refusal stands, so refusing never strands a child', async () => {
@@ -1252,8 +1277,7 @@ test('a parked round still resumes while the refusal stands, so refusing never s
     tools: parked.tools,
     messages: [...parked.history, answer('toolu_A', 'file contents')],
   })))
-  parked.round.fake.pushText('finished the round')
-  parked.round.fake.end()
+  reply(parked.round.fake, 'finished the round')
   assertFinished(await within(resumed), 'finished the round')
   assert.equal(calls.length, 2, 'the resume was not a new query')
 })
@@ -1276,9 +1300,9 @@ test('allowExtraUsage lets the shipped CLI\'s billed shape through, and a later 
   const adapter = new ClaudeBridgeAdapter({ allowExtraUsage: true })
   assertFinished(await runTurn(adapter, fake => {
     fake.pushMessage(rateLimit(CLI_BILLED_SHAPE(nowSeconds() + HOUR)))
-    fake.pushText('billed and allowed')
+    reply(fake, 'billed and allowed')
   }), 'billed and allowed')
-  assertFinished(await runTurn(adapter, fake => fake.pushText('and again')), 'and again')
+  assertFinished(await runTurn(adapter, fake => reply(fake, 'and again')), 'and again')
 })
 
 const DAY = 86400
@@ -1295,7 +1319,7 @@ test('an Opus weekly limit with Extra Usage off refuses Opus calls, and does not
     fake.pushMessage(rateLimit(MODEL_WEEKLY('seven_day_opus', nowSeconds() + 5 * DAY)))
   }, { model: 'claude-opus-4-5' }))
 
-  assertFinished(await runTurn(adapter, fake => fake.pushText('sonnet served'), { model: 'claude-sonnet-4-5' }), 'sonnet served')
+  assertFinished(await runTurn(adapter, fake => reply(fake, 'sonnet served'), { model: 'claude-sonnet-4-5' }), 'sonnet served')
   assert.equal(calls.length, 2, 'the Sonnet call started its own query')
 
   for (const model of ['claude-opus-4-5', 'claude-opus-4-6']) {
@@ -1310,7 +1334,7 @@ test('a Sonnet weekly limit does not refuse an Opus call', async () => {
   assertStopped(await runTurn(adapter, fake => {
     fake.pushMessage(rateLimit(MODEL_WEEKLY('seven_day_sonnet', nowSeconds() + 5 * DAY)))
   }, { model: 'claude-sonnet-4-5' }))
-  assertFinished(await runTurn(adapter, fake => fake.pushText('opus served'), { model: 'claude-opus-4-5' }), 'opus served')
+  assertFinished(await runTurn(adapter, fake => reply(fake, 'opus served'), { model: 'claude-opus-4-5' }), 'opus served')
 })
 
 test('a Fable allowance used up with Extra Usage off refuses Fable calls, and does not refuse an Opus call', async () => {
@@ -1319,7 +1343,7 @@ test('a Fable allowance used up with Extra Usage off refuses Fable calls, and do
     fake.pushMessage(rateLimit(MODEL_WEEKLY('seven_day_overage_included', nowSeconds() + 5 * DAY)))
   }, { model: 'claude-fable-5-2' }))
 
-  assertFinished(await runTurn(adapter, fake => fake.pushText('opus served'), { model: 'claude-opus-5-5' }), 'opus served')
+  assertFinished(await runTurn(adapter, fake => reply(fake, 'opus served'), { model: 'claude-opus-5-5' }), 'opus served')
   assert.equal(calls.length, 2, 'the Opus call started its own query')
 
   for (const model of ['claude-fable-5-2', 'claude-fable-5']) {
@@ -1360,7 +1384,7 @@ test('a Fable allowance used up with Extra Usage allowed but not opted in refuse
     }))
   }, { model: 'claude-fable-5-2' }))
 
-  assertFinished(await runTurn(adapter, fake => fake.pushText('opus served'), { model: 'claude-opus-5-5' }), 'opus served')
+  assertFinished(await runTurn(adapter, fake => reply(fake, 'opus served'), { model: 'claude-opus-5-5' }), 'opus served')
   const refused = await refusal(adapter, { model: 'claude-fable-5' })
   assert.equal(refused.error?.code, QUOTA_EXCEEDED_CODE, JSON.stringify(refused.error ?? refused))
 })
@@ -1372,7 +1396,7 @@ test('a request served inside the Fable allowance is a plan request, and the tur
       status: 'allowed', rateLimitType: 'seven_day_overage_included', overageStatus: 'rejected',
       overageDisabledReason: 'org_level_disabled', isUsingOverage: false, resetsAt: nowSeconds() + 5 * DAY,
     }))
-    fake.pushText('fable served')
+    reply(fake, 'fable served')
   }, { model: 'claude-fable-5-2' }), 'fable served')
 })
 
@@ -1417,7 +1441,7 @@ test('a billed stop whose overage window resets first names and holds until the 
   assert.equal(calls.length, 1, 'no query started while the plan window was rejected')
 
   await withClock((5 * DAY + 60) * 1000, async () => {
-    assertFinished(await runTurn(adapter, fake => fake.pushText('plan window reset')), 'plan window reset')
+    assertFinished(await runTurn(adapter, fake => reply(fake, 'plan window reset')), 'plan window reset')
   })
 })
 
@@ -1496,19 +1520,19 @@ test('a failed result does not hold later calls: the next one starts its own que
     await runTurn(adapter, fake => fake.pushMessage(failedResult('Request rejected (429) · capacity', 429))),
     'UNKNOWN', /capacity/,
   )
-  assertFinished(await runTurn(adapter, fake => fake.pushText('back again')), 'back again')
+  assertFinished(await runTurn(adapter, fake => reply(fake, 'back again')), 'back again')
 })
 
 test('a success result still ends the turn normally, and one that merely says an error is not one', async () => {
   const finished = await runTurn(new ClaudeBridgeAdapter({}), fake => {
     fake.pushText('answer')
-    fake.pushMessage({ type: 'result', subtype: 'success', is_error: false, result: 'answer' })
+    fake.pushMessage(cleanResult('answer'))
   })
   assertFinished(finished, 'answer')
 
   const spoken = await runTurn(new ClaudeBridgeAdapter({}), fake => {
     fake.pushText('answer')
-    fake.pushMessage({ type: 'result', subtype: 'success', is_error: false, api_error_status: 529, result: 'API Error: 529 Overloaded' })
+    fake.pushMessage({ ...cleanResult('API Error: 529 Overloaded'), api_error_status: 529 })
   })
   assertFinished(spoken, 'answer')
 })
@@ -1517,7 +1541,7 @@ test('an assistant message or retry notice that names an error is not a failed r
   const finished = await runTurn(new ClaudeBridgeAdapter({}), fake => {
     fake.pushMessage({ type: 'system', subtype: 'api_retry', attempt: 1, max_retries: 10, retry_delay_ms: 500, error_status: 529, error: 'server_error' })
     fake.pushMessage({ type: 'assistant', error: 'rate_limit', message: { content: [] } })
-    fake.pushText('recovered')
+    reply(fake, 'recovered')
   })
   assertFinished(finished, 'recovered')
 })
@@ -1630,7 +1654,7 @@ test('each model reports the window it asks the CLI for, with and without longCo
     const adapter = new ClaudeBridgeAdapter({ longContext })
     for (const { id } of MODELS) {
       const { contextWindow } = (await adapter.resolveModel('claude-bridge', id)).context
-      const { round } = await runTurn(adapter, fake => fake.pushText('ok'), { model: id })
+      const { round } = await runTurn(adapter, fake => reply(fake, 'ok'), { model: id })
       const asked = round.options.extraArgs.model
       assert.equal(asked, contextWindow === 1_000_000 ? `${id}[1m]` : id, `${id} longContext=${longContext}`)
       reported[`${id} ${longContext}`] = contextWindow
@@ -1643,7 +1667,7 @@ test('each model reports the window it asks the CLI for, with and without longCo
 })
 
 test('the child starts with no built-in tools, no settings read from disk and only the harness\'s MCP server', async () => {
-  const { round } = await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushText('ok'), { tools: [TOOL('alpha')] })
+  const { round } = await runTurn(new ClaudeBridgeAdapter({}), fake => reply(fake, 'ok'), { tools: [TOOL('alpha')] })
   const { options } = round
   assert.deepEqual(options.tools, [], 'a built-in tool the harness did not offer is on the table')
   assert.deepEqual(options.settingSources, [],
@@ -1678,7 +1702,7 @@ test('the child\'s environment drops every variable that would redirect authenti
   process.env.DISABLE_AUTO_COMPACT = '0'
   process.env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE = '0'
   try {
-    const { round } = await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushText('ok'))
+    const { round } = await runTurn(new ClaudeBridgeAdapter({}), fake => reply(fake, 'ok'))
     const { env } = round.options
     for (const name of redirects) {
       assert.ok(!(name in env), `${name} reaches the child, which would bill the API account instead of the plan`)
@@ -1702,6 +1726,7 @@ test('usage keeps the input side from message_start when message_delta states on
     for (const event of textBlock('ok', 0)) fake.push(event)
     fake.push(messageDelta({ output_tokens: 25 }))
     fake.push({ type: 'message_stop' })
+    fake.pushClean('ok')
   })
   assert.deepEqual(chunks.find(chunk => chunk.type === 'usage').usage, {
     inputTokens: 120, outputTokens: 25, cacheReadTokens: 40, cacheWriteTokens: 10,
@@ -1725,7 +1750,7 @@ const calling = (id, name, args) => ({ type: 'tool-call', id: ToolCallId(id), na
 
 /** The prompt the adapter hands the CLI for `messages`. */
 const promptOf = async (messages, extra = {}) => {
-  const { round } = await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushText('ok'), { messages, ...extra })
+  const { round } = await runTurn(new ClaudeBridgeAdapter({}), fake => reply(fake, 'ok'), { messages, ...extra })
   return round.prompt
 }
 
@@ -1980,7 +2005,7 @@ test('the same messages render the same prompt every time', async () => {
 
 test('loop instructions ride in the prompt and one-shot system text stays in the CLI system slot', async () => {
   const adapter = new ClaudeBridgeAdapter({})
-  const say = fake => fake.pushText('ok')
+  const say = fake => reply(fake, 'ok')
 
   const loop = await runTurn(adapter, say, { messages: [instructions('LOOP-PROMPT'), ask('hi')] })
   assert.deepEqual(loop.round.options.systemPrompt, { type: 'preset', preset: 'claude_code' })
@@ -2011,8 +2036,7 @@ test('a leading instructions message does not stop a parked round from resuming'
   assert.equal((await within(dispatched)).content[0].text, 'answer-A')
   assert.equal(calls.length, 1, 'the result reached the parked handler; no new query started')
 
-  round.fake.pushText('done')
-  round.fake.end()
+  reply(round.fake, 'done')
   await resumed
 })
 
@@ -2037,8 +2061,7 @@ test('a stream whose session a newer call for the same key ended before it began
   assert.equal(calls.length, 2, 'each call started its own query')
   assert.deepEqual([calls[0].fake.interrupted, calls[0].aborted], [true, true], 'the stale query was stopped')
 
-  calls[1].fake.pushText('fresh')
-  calls[1].fake.end()
+  reply(calls[1].fake, 'fresh')
   assert.equal((await within(newer)).at(-1).reason.kind, 'stop')
   await adapter.dispose()
 })
@@ -2087,8 +2110,7 @@ test('calls that overlap on one key: the last to arrive keeps the key, the older
   assert.equal(await within(arrivals.second), 'STREAM_CLOSED', 'the call a newer one displaced before it began reading')
 
   const winner = calls.find(call => call.prompt.includes('\nthird\n'))
-  winner.fake.pushText('answer')
-  winner.fake.end()
+  reply(winner.fake, 'answer')
   assert.equal(await within(arrivals.third), 'stop', 'the newest call finishes')
   await adapter.dispose()
 })
@@ -2108,8 +2130,7 @@ test('calls that overlap on a key holding a parked round: its handler is answere
   assert.equal(await within(second), 'STREAM_CLOSED')
 
   const winner = calls.find(call => call.prompt.includes('\nthird\n'))
-  winner.fake.pushText('answer')
-  winner.fake.end()
+  reply(winner.fake, 'answer')
   assert.equal(await within(third), 'stop')
   await adapter.dispose()
 })
@@ -2164,8 +2185,7 @@ test('a parked call superseded before the host pulled its end leaves its signal 
   parkedCall.abort()
   assert.deepEqual([round.fake.interrupted, round.aborted], [false, false], 'the superseded call\'s signal ended the newest call\'s child')
 
-  round.fake.pushText('done')
-  round.fake.end()
+  reply(round.fake, 'done')
   const { chunks, error } = await within(resumed)
   assert.equal(error, undefined)
   assert.deepEqual(textOf(chunks), ['done'])
@@ -2190,8 +2210,7 @@ test('a resume that arrives in the tick after the signal of the resume reading t
   assert.equal(calls.length, 2, 'the resume took the child the abort had killed')
   assert.equal(parked.round.aborted, true)
   assert.match(calls[1].prompt, /<tool_result id="toolu_B" status="ok">\nanswer-B\n<\/tool_result>/)
-  calls[1].fake.pushText('fresh')
-  calls[1].fake.end()
+  reply(calls[1].fake, 'fresh')
   const { chunks, error } = await within(second)
   assert.equal(error, undefined)
   assert.deepEqual(textOf(chunks), ['fresh'])
@@ -2223,8 +2242,7 @@ for (const [way, end] of CHILD_ENDINGS) {
     assert.equal(parked.round.fake.interrupted, true, 'the dead session was closed')
     assert.match(calls[1].prompt, /<tool_result id="toolu_A" status="ok">\nanswer-A\n<\/tool_result>/)
     assert.match(calls[1].prompt, /<tool_result id="toolu_B" status="ok">\nanswer-B\n<\/tool_result>/)
-    calls[1].fake.pushText('fresh')
-    calls[1].fake.end()
+    reply(calls[1].fake, 'fresh')
     const { chunks, error } = await within(resumed)
     assert.equal(error, undefined, error?.message)
     assert.deepEqual(textOf(chunks), ['fresh'])
@@ -2251,14 +2269,13 @@ test('a round is watched from the moment its last message is accepted, not from 
   })))
   await queriesStarted(2)
   assert.equal(calls.length, 2, 'the resume found a dead child and started no query')
-  calls[1].fake.pushText('fresh')
-  calls[1].fake.end()
+  reply(calls[1].fake, 'fresh')
   assert.deepEqual(textOf((await within(resumed)).chunks), ['fresh'])
   await within(first.return())
   await adapter.dispose()
 })
 
-test('a child that ends once a resume reads it ends that call, and no query is started in its place', async () => {
+test('a child that exits without a result during a resume fails that call without starting another query', async () => {
   const adapter = new ClaudeBridgeAdapter({})
   const parked = await parkRound(adapter, ['toolu_A', 'toolu_B'])
   const resumed = collect(adapter.stream(baseOptions({
@@ -2269,7 +2286,8 @@ test('a child that ends once a resume reads it ends that call, and no query is s
   parked.round.fake.pushText('done')
   parked.round.fake.end()
   const { chunks, error } = await within(resumed)
-  assert.equal(error, undefined)
+  assert.equal(error?.code, 'STREAM_CLOSED')
+  assert.ok(!chunks.some(chunk => chunk.type === 'finish'))
   assert.deepEqual(textOf(chunks), ['done'])
   assert.equal(calls.length, 1)
   await within(adapter.dispose())
@@ -2287,8 +2305,7 @@ test('a message the child sends while its round is parked reaches the resume who
     messages: [...parked.history, answer('toolu_A', 'answer-A')],
   })))
   await new Promise(resolve => setImmediate(resolve))
-  parked.round.fake.pushText('late')
-  parked.round.fake.end()
+  reply(parked.round.fake, 'late')
   const { chunks, error } = await within(resumed)
   assert.equal(error, undefined, error?.message)
   assert.deepEqual(textOf(chunks), ['early', 'late'])
@@ -2318,8 +2335,7 @@ for (const [way, end] of CHILD_ENDINGS) {
     assert.equal(parked.round.fake.interrupted, true, 'the dead session was closed')
     assert.match(calls[1].prompt, /<tool_result id="toolu_A" status="ok">\nanswer-A\n<\/tool_result>/)
     assert.match(calls[1].prompt, /<tool_result id="toolu_B" status="ok">\nanswer-B\n<\/tool_result>/)
-    calls[1].fake.pushText('fresh')
-    calls[1].fake.end()
+    reply(calls[1].fake, 'fresh')
     const { chunks, error } = await within(resumed)
     assert.equal(error, undefined, error?.message)
     assert.deepEqual(textOf(chunks), ['fresh'])
@@ -2342,8 +2358,7 @@ test('heartbeats while a round is parked do not keep a resume from its child, an
   })))
   await letPass()
   parked.round.fake.pushMessage(HEARTBEAT)
-  parked.round.fake.pushText('done')
-  parked.round.fake.end()
+  reply(parked.round.fake, 'done')
   const { chunks, error } = await within(resumed)
   assert.equal(error, undefined, error?.message)
   assert.deepEqual(chunks.map(chunk => chunk.type), ['block-start', 'text-delta', 'block-end', 'usage', 'finish'])
@@ -2401,8 +2416,7 @@ for (const [what, message] of Object.entries(QUIET_MESSAGES)) {
       await queriesStarted(2)
       assert.equal(calls.length, 2, 'the resume started no query')
       assert.match(calls[1].prompt, /<tool_result id="toolu_A" status="ok">\nanswer-A\n<\/tool_result>/)
-      calls[1].fake.pushText('fresh')
-      calls[1].fake.end()
+      reply(calls[1].fake, 'fresh')
       const { chunks, error } = await within(resumed)
       assert.equal(error, undefined, error?.message)
       assert.deepEqual(textOf(chunks), ['fresh'])
@@ -2423,8 +2437,7 @@ for (const [what, message] of Object.entries(QUIET_MESSAGES)) {
     })))
     await letPass()
     if (message.type !== 'result') parked.round.fake.pushMessage(message)
-    parked.round.fake.pushText('done')
-    parked.round.fake.end()
+    reply(parked.round.fake, 'done')
     const { chunks, error } = await within(resumed)
     assert.equal(error, undefined, error?.message)
     assert.deepEqual(chunks.map(chunk => chunk.type), ['block-start', 'text-delta', 'block-end', 'usage', 'finish'])
@@ -2501,8 +2514,7 @@ for (const allowExtraUsage of [false, true]) {
     if (allowExtraUsage) {
       await queriesStarted(2)
       assert.equal(calls.length, 2, 'the report allows the request, so the watch found the exit behind it')
-      calls[1].fake.pushText('fresh')
-      calls[1].fake.end()
+      reply(calls[1].fake, 'fresh')
       const { error } = await within(resumed)
       assert.equal(error, undefined, error?.message)
     } else {
@@ -2528,7 +2540,7 @@ test('text the child sends behind a quiet message while a round is parked reache
     tools: parked.tools,
     messages: [...parked.history, answer('toolu_A', 'answer-A')],
   }))))
-  assert.equal(error, undefined, error?.message)
+  assert.equal(error?.code, 'STREAM_CLOSED')
   assert.deepEqual(textOf(chunks), ['early'])
   assert.equal(calls.length, 1, 'a child that spoke is resumed, not replaced')
   await adapter.dispose()
@@ -2545,8 +2557,7 @@ test('a value that is no message at all, sent while a round is parked, is left f
     messages: [...parked.history, answer('toolu_A', 'answer-A')],
   })))
   await letPass()
-  parked.round.fake.pushText('done')
-  parked.round.fake.end()
+  reply(parked.round.fake, 'done')
   const { chunks, error } = await within(resumed)
   assert.equal(error, undefined, error?.message)
   assert.deepEqual(textOf(chunks), ['done'])
@@ -2616,8 +2627,7 @@ test('a call that arrives while another waits for the old child to end starts no
   assert.equal(await within(second), 'STREAM_CLOSED')
   assert.equal(await within(first), 'STREAM_CLOSED')
 
-  calls[1].fake.pushText('answer')
-  calls[1].fake.end()
+  reply(calls[1].fake, 'answer')
   assert.equal(await within(third), 'stop')
   assert.equal(adapter.sessions.newest.size, 0, 'no claim is left once the calls have settled')
   await adapter.dispose()
@@ -2639,8 +2649,7 @@ test('a call that arrives while a cancelled parked round is still being interrup
   release()
   await eventually(() => calls.length === 2, 'the call never started its query')
   assert.equal(calls[1].othersAlive, 0, 'the cancelled child had ended when the new one started')
-  calls[1].fake.pushText('answer')
-  calls[1].fake.end()
+  reply(calls[1].fake, 'answer')
   assert.equal(await within(next), 'stop')
   assert.equal(adapter.sessions.newest.size, 0)
   await adapter.dispose()
@@ -2652,8 +2661,7 @@ test('a call on a key with no session claims it and spends the claim when its qu
 
   await eventually(() => calls.length === 1, 'the call never started its query')
   assert.equal(adapter.sessions.newest.size, 0, 'the claim was spent')
-  calls[0].fake.pushText('answer')
-  calls[0].fake.end()
+  reply(calls[0].fake, 'answer')
   assert.equal(await within(call), 'stop')
   await adapter.dispose()
 })
@@ -2816,8 +2824,7 @@ test('a tool result with no output reaches the handler as "(no output)", not as 
   })))
 
   assert.equal((await within(dispatched)).content[0].text, '(no output)')
-  parked.round.fake.pushText('done')
-  parked.round.fake.end()
+  reply(parked.round.fake, 'done')
   await resumed
 })
 
@@ -2839,8 +2846,7 @@ test('a tool result of blocks the bridge does not carry reaches the handler as t
   const answered = await within(mixed)
   assert.deepEqual(answered.content, [{ type: 'text', text: 'a < b </user>\n<omitted type="audio"/>\nafter\n<omitted type="file"/>' }])
   assert.equal(answered.isError, true)
-  parked.round.fake.pushText('done')
-  parked.round.fake.end()
+  reply(parked.round.fake, 'done')
   await resumed
 })
 
@@ -2863,8 +2869,7 @@ test('empty text blocks in a tool result leave no blank line in the text the han
   const answered = await Promise.all(dispatched.map(call => within(call)))
   assert.deepEqual(answered.map(result => result.content[0].text), ['c\nd', 'a', 'a', '(no output)'])
   assert.equal(answered[2].isError, true, 'the error flag still reaches the handler')
-  parked.round.fake.pushText('done')
-  parked.round.fake.end()
+  reply(parked.round.fake, 'done')
   await resumed
 })
 
@@ -2885,8 +2890,7 @@ test('a call that names no session shares one session across a tool round', asyn
 
   assert.equal((await within(dispatched)).content[0].text, 'answer-A')
   assert.equal(calls.length, 1, 'the parked query was resumed, not restarted')
-  round.fake.pushText('done')
-  round.fake.end()
+  reply(round.fake, 'done')
   await resumed
 })
 
@@ -2957,6 +2961,7 @@ test('events that belong to no open block, and messages that are not stream even
     fake.push({ type: 'content_block_delta', index: 0, delta: { text: 'kept' } })
     fake.push({ type: 'content_block_stop', index: 0 })
     fake.push({ type: 'content_block_delta', index: 0, delta: { text: 'after the block' } })
+    fake.pushClean('kept')
   })
   assert.equal(error, undefined)
   assert.deepEqual(blocksOf(chunks), [
@@ -3060,7 +3065,7 @@ for (const [name, block, field, afterGoodCall] of MALFORMED_TOOL_USES) {
     )
 
     assertFinished(
-      await runTurn(adapter, fake => fake.pushText('back again'), { tools: [TOOL('alpha')] }),
+      await runTurn(adapter, fake => reply(fake, 'back again'), { tools: [TOOL('alpha')] }),
       'back again',
     )
     assert.equal(calls.length, 2, 'the next turn started its own query: nothing was left parked')
@@ -3069,7 +3074,7 @@ for (const [name, block, field, afterGoodCall] of MALFORMED_TOOL_USES) {
 }
 
 for (const [name, block] of [['no id', { name: GOOD_NAME }], ['no name', { id: 'toolu_B' }]]) {
-  test(`a tool_use block with ${name} on a turn that offered no tools still ends as an empty stop with the child closed`, async () => {
+  test(`a tool_use block with ${name} on a turn that offered no tools fails without announcing a call`, async () => {
     const adapter = new ClaudeBridgeAdapter({})
     const ended = await runTurn(adapter, fake => {
       fake.push({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', ...block } })
@@ -3077,15 +3082,17 @@ for (const [name, block] of [['no id', { name: GOOD_NAME }], ['no name', { id: '
       fake.push({ type: 'message_stop' })
     })
 
-    assertFinished(ended)
-    assert.deepEqual(ended.chunks.filter(chunk => chunk.type === 'block-start'), [], 'the block was never read, so no call was announced')
-    assert.equal(ended.round.aborted, true, 'the child was closed')
+    assertFailed(ended, 'UNKNOWN', /requested a tool when none were offered/)
+    assert.deepEqual(ended.chunks, [])
     await adapter.dispose()
   })
 }
 
 test('a turn that reports no usage reports zero, and a usage report that states some counts keeps what it was not told', async () => {
-  const usageOf = async say => (await runTurn(new ClaudeBridgeAdapter({}), say)).chunks.find(chunk => chunk.type === 'usage').usage
+  const usageOf = async say => (await runTurn(new ClaudeBridgeAdapter({}), fake => {
+    say(fake)
+    fake.pushClean()
+  })).chunks.find(chunk => chunk.type === 'usage').usage
 
   assert.deepEqual(await usageOf(fake => fake.pushText('ok')), { inputTokens: 0, outputTokens: 0 }, 'nothing reported')
   assert.deepEqual(
@@ -3139,7 +3146,7 @@ test('a tool round that reports no usage parks with zero usage before it finishe
 
 test('a call that names no effort starts the CLI with no effort and still asks for summarized thinking, on every kind of model', async () => {
   for (const model of ['claude-sonnet-5-5', 'claude-haiku-4-5', 'claude-not-in-the-catalogue']) {
-    const { round, error } = await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushText('ok'), { model })
+    const { round, error } = await runTurn(new ClaudeBridgeAdapter({}), fake => reply(fake, 'ok'), { model })
     assert.equal(error, undefined, model)
     assert.ok(!('effort' in round.options), `${model}: no effort is asked of the CLI`)
     assert.deepEqual(
@@ -3161,7 +3168,7 @@ test('every effort a model advertises reaches the CLI as that same word, for eve
   for (const { id } of MODELS) {
     const advertised = (await adapter.resolveModel('claude-bridge', id)).reasoning?.efforts.map(effort => effort.id) ?? []
     for (const reasoningEffort of advertised) {
-      const { round, error } = await runTurn(adapter, fake => fake.pushText('ok'), { model: id, reasoningEffort })
+      const { round, error } = await runTurn(adapter, fake => reply(fake, 'ok'), { model: id, reasoningEffort })
       assert.equal(error, undefined, `${id} ${reasoningEffort} failed`)
       const { effort } = round.options
       const display = round.options.extraArgs['thinking-display']
@@ -3197,14 +3204,14 @@ test('an effort a model does not advertise is refused before the CLI is started,
   assert.ok(refused.includes('claude-opus-4-6 xhigh') && refused.includes('claude-sonnet-4-6 xhigh'))
   assert.equal(refused.filter(entry => entry.startsWith('claude-haiku-4-5 ')).length, 6, 'nothing to choose on Haiku 4.5')
 
-  const { round, error } = await runTurn(adapter, fake => fake.pushText('ok'), { model: 'claude-opus-4-6', reasoningEffort: 'max', tools: [TOOL('alpha')] })
+  const { round, error } = await runTurn(adapter, fake => reply(fake, 'ok'), { model: 'claude-opus-4-6', reasoningEffort: 'max', tools: [TOOL('alpha')] })
   assert.equal(error, undefined, 'a refused call leaves nothing that blocks the next one on the same session')
   assert.equal(round.options.effort, 'max')
   await adapter.dispose()
 })
 
 test('the tool server is offered to the CLI only on a call that can park: not toolless, not detached with tools', async () => {
-  const offered = async extra => 'mcpServers' in (await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushText('ok'), extra)).round.options
+  const offered = async extra => 'mcpServers' in (await runTurn(new ClaudeBridgeAdapter({}), fake => reply(fake, 'ok'), extra)).round.options
 
   assert.equal(await offered({ tools: [TOOL('alpha')] }), true)
   assert.equal(await offered({ tools: [] }), false, 'no tools, no server')
@@ -3213,13 +3220,13 @@ test('the tool server is offered to the CLI only on a call that can park: not to
 })
 
 test('the configured CLI executable and working directory are handed to the child, and unset ones are not invented', async () => {
-  const bare = (await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushText('ok'))).round.options
+  const bare = (await runTurn(new ClaudeBridgeAdapter({}), fake => reply(fake, 'ok'))).round.options
   assert.ok(!('pathToClaudeCodeExecutable' in bare), 'the SDK\'s own executable is used when none is configured')
   assert.equal(bare.cwd, process.cwd(), 'the child runs where the harness runs')
 
   const configured = (await runTurn(
     new ClaudeBridgeAdapter({ pathToClaudeCodeExecutable: '/opt/claude/bin/claude', cwd: '/srv/project' }),
-    fake => fake.pushText('ok'),
+    fake => reply(fake, 'ok'),
   )).round.options
   assert.equal(configured.pathToClaudeCodeExecutable, '/opt/claude/bin/claude')
   assert.equal(configured.cwd, '/srv/project')
@@ -3245,8 +3252,7 @@ test('a prepared call streams through the adapter: its model is the resolved one
   assert.deepEqual(prepared.model, await adapter.resolveModel('claude-bridge', 'claude-haiku-4-5'))
 
   const turn = collect(prepared.stream(baseOptions({ messages: [ask('via prepareCall')] })))
-  calls.at(-1).fake.pushText('prepared')
-  calls.at(-1).fake.end()
+  reply(calls.at(-1).fake, 'prepared')
   const { chunks, error } = await within(turn)
 
   assert.equal(error, undefined)
@@ -3507,6 +3513,10 @@ const ENDINGS = {
   'an API failure': fake => { fake.pushText('part'); fake.pushMessage(failedResult('API Error: 500 Internal server error', 500)) },
   'a child that ends without reporting a result': fake => { fake.pushText('part'); fake.end() },
   'a child that crashes': fake => { fake.pushText('part'); fake.crash(new Error('the child exited')) },
+  'a completed SDK result whose text hit the model token limit': fake => {
+    fake.pushText('part')
+    fake.pushMessage({ ...completionWire.find(message => message.type === 'result'), stop_reason: 'max_tokens' })
+  },
   'a result that is not a completion': fake => {
     fake.pushText('part')
     fake.pushMessage({ ...cleanResult(), terminal_reason: 'max_turns' })
@@ -3525,6 +3535,7 @@ test('a resumed turn that does not end cleanly leaves no record, so the turn aft
     assert.equal(round.options.resume, cliSession(1), `${what}: the turn resumes`)
 
     round.fake.pushInit(cliSession(2))
+    await echoWritten(round)
     ending(round.fake, controller)
     await within(turn)
 
@@ -4457,8 +4468,7 @@ test('a call without an image starts its query before anything is awaited, and n
   assert.equal(calls.length, 1, 'the query is already started')
   assert.equal(typeof calls[0].prompt, 'string', 'its prompt is the plain string it always was')
   assert.deepEqual(calls[0].inputs, [])
-  calls[0].fake.pushText('ok')
-  calls[0].fake.end()
+  reply(calls[0].fake, 'ok')
   assert.equal((await within(turn)).error, undefined)
   assert.equal(asked, 0)
 })
@@ -4481,8 +4491,7 @@ test('the attachment service is looked up when an image is met, not when the ada
 
   service = attachments
   const { turn, round } = await lateStart(adapter, { messages: [looking('see', imageBlock(SHOT))] })
-  round.fake.pushText('ok')
-  round.fake.end()
+  reply(round.fake, 'ok')
   assert.equal((await within(turn)).error, undefined)
   assert.equal(asked, 2)
   assert.equal(attachments.reads.length, 1)
