@@ -1047,9 +1047,38 @@ for (const { label, result = 'end_turn', delta = 'end_turn', terminal = 'complet
     const assembler = new BlockAssembler()
     for (const chunk of chunks) assembler.push(chunk)
     assert.deepEqual(assembler.blocks(), [{ type: 'text', text: completionText }])
+    assert.deepEqual(finishKinds(chunks), finish === undefined ? [] : [finish])
     assert.deepEqual({ finish: error === undefined ? assembler.finish.kind : undefined, failure: error?.code }, { finish, failure })
   })
 }
+
+const finishKinds = chunks => chunks.filter(chunk => chunk.type === 'finish').map(chunk => chunk.reason.kind)
+
+test('a token limit after streamed tool arguments drops the call and leaves no parked record', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const { turn, round } = startTurn(adapter, { tools: TOOLS })
+  const wire = load('tool').filter(line => line.kind === 'sdk').map(line => line.message)
+  const firstMessage = wire.slice(0, wire.findIndex(message => message.event?.type === 'message_stop') + 1)
+  const lastArguments = firstMessage.findLast(message => message.event?.delta?.partial_json)
+  for (const message of firstMessage) {
+    if (message === lastArguments) {
+      const { event } = message
+      round.fake.pushMessage({ ...message, event: { ...event, delta: { ...event.delta, partial_json: event.delta.partial_json.slice(0, -1) } } })
+    } else if (message.event?.type === 'message_delta') {
+      const { event } = message
+      round.fake.pushMessage({ ...message, event: { ...event, delta: { ...event.delta, stop_reason: 'max_tokens' } } })
+    } else round.fake.pushMessage(message)
+  }
+  const { chunks, error } = await within(turn)
+  const assembler = new BlockAssembler()
+  for (const chunk of chunks) assembler.push(chunk)
+  assert.equal(error, undefined)
+  assert.ok(chunks.some(announcesToolCall), 'the assembler received the streamed call')
+  assert.deepEqual({ finishes: finishKinds(chunks), blocks: assembler.blocks(), closed: round.aborted }, { finishes: ['max-tokens'], blocks: [], closed: true })
+  await cleanTurn(adapter, {}, cliSession(2))
+  assert.equal(lines.at(-1), LOG('fresh', 'no-record'))
+  await adapter.dispose()
+})
 
 /** What a turn that was stopped must show: a quota-coded failure, no retry, no more output, the child closed. */
 const assertStopped = ({ chunks, error, round }) => {
@@ -2481,6 +2510,39 @@ test('a failed result the child sends while a round is parked is the resume\'s t
   await adapter.dispose()
 })
 
+for (const [stop, finishes, failure] of [['max_tokens', ['max-tokens'], undefined], ['pause_turn', [], 'UNKNOWN']]) {
+  test(`a ${stop} result before EOF is the resume's to report, even while parked`, async () => {
+    for (const whileParked of [true, false]) {
+      calls.length = 0
+      const adapter = new ClaudeBridgeAdapter({})
+      const parked = await parkRound(adapter, ['toolu_A'])
+      try {
+        const handler = callTool(parked.client, 'alpha', 'toolu_A')
+        const end = () => {
+          parked.round.fake.pushMessage({ ...completionWire.find(message => message.type === 'result'), stop_reason: stop })
+          parked.round.fake.end()
+        }
+        if (whileParked) {
+          end()
+          await letPass()
+        }
+        const resumed = collect(adapter.stream(baseOptions({
+          tools: parked.tools,
+          messages: [...parked.history, answer('toolu_A', 'answer-A')],
+        })))
+        if (!whileParked) end()
+        assert.equal((await within(handler)).content[0].text, 'answer-A', `delivered with result while parked: ${whileParked}`)
+        const { chunks, error } = await within(resumed)
+        assert.deepEqual({ finishes: finishKinds(chunks), failure: error?.code, text: textOf(chunks) }, { finishes, failure, text: [] })
+        assert.equal(calls.length, 1)
+      } finally {
+        await adapter.dispose()
+        await parked.client.close()
+      }
+    }
+  })
+}
+
 test('an out-of-extra-usage result the child sends while a round is parked is the resume\'s to report when the child exits behind it', async () => {
   const adapter = new ClaudeBridgeAdapter({})
   const parked = await parkRound(adapter, ['toolu_A'])
@@ -2603,6 +2665,32 @@ const holdInterrupt = fake => {
     await answered
   }
   return release
+}
+
+for (const [ending, end] of [
+  ['EOF', fake => fake.end()],
+  ['an incomplete SDK result', fake => fake.pushMessage({ ...completionWire.find(message => message.type === 'result'), stop_reason: 'pause_turn' })],
+  ['an unoffered tool', fake => fake.pushTextThenToolCall('before ', { id: 'toolu_X', name: 'alpha' })],
+]) {
+  test(`host cancellation during teardown after ${ending} wins over the incomplete reply`, async () => {
+    const adapter = new ClaudeBridgeAdapter({})
+    const controller = new AbortController()
+    const { turn, round } = startTurn(adapter, { signal: controller.signal })
+    const release = holdInterrupt(round.fake)
+    try {
+      end(round.fake)
+      await letPass()
+      assert.equal(round.fake.interrupted, true, 'the bridge is waiting for the child to acknowledge shutdown')
+      controller.abort(new Error('user stop'))
+    } finally {
+      release()
+    }
+    const { chunks, error } = await within(turn)
+    assert.equal(error, controller.signal.reason)
+    assert.deepEqual(finishKinds(chunks), [])
+    assert.equal(round.aborted, true)
+    await adapter.dispose()
+  })
 }
 
 test('a call that arrives while another waits for the old child to end starts no query until that child is aborted', async () => {

@@ -79,7 +79,7 @@ When a record is dropped, the reply already streaming still reaches the caller, 
 
 ### Closing the query
 
-A clean result (`success`, no error, completed) closes the query, so nothing idles between turns. The record stays, marked idle, and the next user message resumes the CLI session. A turn that ends any other way, short of parking on a tool round (an abort, an error, a dead child), drops the record.
+A clean result (`success`, no error, `completed`, and a normal stop) closes the query, so nothing idles between turns. The record stays, marked idle, and the next user message resumes the CLI session. A turn that ends any other way, short of parking on a tool round, drops the record. That includes token limits, aborts, errors, and early child exits.
 
 The records live in memory. Reloading the plugin or restarting dsh clears them, and the next call is fresh.
 

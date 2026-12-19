@@ -8,9 +8,9 @@ The Claude Code session survives the process. The CLI writes it to disk, and a n
 
 ## Decision
 
-A clean result closes the query. A result is clean when its subtype is `success`, it is not an error, and its terminal reason is `completed`. The record stays and is marked idle. The next user message starts a new query that resumes the CLI session and carries only the new entries.
+A clean result closes the query. A result is clean when its subtype is `success`, it is not an error, its terminal reason is `completed`, and the bridge reports a normal stop. The record stays and is marked idle. The next user message starts a new query that resumes the CLI session and carries only the new entries.
 
-Any other end drops the record: an abort, an error result, a dead child, an entry the CLI never took. A turn that parks on a tool round keeps its query, because the tool handler is waiting for the result.
+Any other end drops the record: token truncation, an abort, an error result, a dead child, an entry the CLI never took. A turn that parks on a tool round keeps its query, because the tool handler is waiting for the result.
 
 If a resume finds no session on disk, the bridge starts a fresh query before any output reaches the caller, and logs `miss-fallback`.
 

@@ -220,7 +220,11 @@ interface Refusal {
   readonly hold?: { readonly refusal: string; readonly resetMs: number | undefined; readonly family: string | undefined }
 }
 
-type Verdict = { readonly kind: 'refuse'; readonly refusal: Refusal } | { readonly kind: 'ignore' } | { readonly kind: 'read' }
+type Verdict =
+  | { readonly kind: 'refuse'; readonly refusal: Refusal }
+  | { readonly kind: 'result'; readonly reason: FinishReason | undefined }
+  | { readonly kind: 'ignore' }
+  | { readonly kind: 'read' }
 
 const IGNORE: Verdict = { kind: 'ignore' }
 const READ: Verdict = { kind: 'read' }
@@ -241,22 +245,23 @@ const refusalOf = (message: Record<string, unknown>, allowExtraUsage: boolean): 
     : { error: new LlmError(failure.message, failure.code, failure.status === undefined ? undefined : { status: failure.status }) }
 }
 
-const judge = (message: unknown, allowExtraUsage: boolean): Verdict => {
-  if (typeof message !== 'object' || message === null) return READ
-  const record = message as Record<string, unknown>
-  const refusal = refusalOf(record, allowExtraUsage)
-  if (refusal !== undefined) return { kind: 'refuse', refusal }
-  return record['type'] === 'stream_event' ? READ : IGNORE
-}
-
-const completionReason = (result: Record<string, unknown>, lastMessageStop: unknown): FinishReason => {
+const completionReason = (result: Record<string, unknown>, lastMessageStop: unknown): FinishReason | undefined => {
   const terminal = result['terminal_reason']
   if (result['subtype'] === 'success' && result['is_error'] === false && (terminal === undefined || terminal === 'completed')) {
     const stop = result['stop_reason'] ?? lastMessageStop
     if (stop === 'max_tokens') return { kind: 'max-tokens' }
     if (stop === 'end_turn' || stop === 'stop_sequence' || (stop === undefined && terminal === 'completed')) return { kind: 'stop' }
   }
-  throw new LlmError('Claude Code ended without a completed response', 'UNKNOWN')
+  return undefined
+}
+
+const judge = (message: unknown, allowExtraUsage: boolean, lastMessageStop?: unknown): Verdict => {
+  if (typeof message !== 'object' || message === null) return READ
+  const record = message as Record<string, unknown>
+  const refusal = refusalOf(record, allowExtraUsage)
+  if (refusal !== undefined) return { kind: 'refuse', refusal }
+  if (record['type'] === 'result') return { kind: 'result', reason: completionReason(record, lastMessageStop) }
+  return record['type'] === 'stream_event' ? READ : IGNORE
 }
 
 const closedStream = (): LlmError => new LlmError('the CLI query was already closed', 'STREAM_CLOSED')
@@ -542,7 +547,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     const record = turn?.record
     let streamed = false
     let lastMessageStop: unknown
-    let reason: FinishReason
+    let outcome: FinishReason | LlmError
     let clean = false
     const onAbort = (): void => {
       if (session.holds(reading)) session.kill()
@@ -559,20 +564,24 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
           throw session.holds(reading) ? error : closedStream()
         }
         if (step === undefined || !session.accept(reading)) throw closedStream()
-        if (step.done === true) throw new LlmError('the CLI query ended before reporting a result', 'STREAM_CLOSED')
+        if (step.done === true) {
+          outcome = new LlmError('the CLI query ended before reporting a result', 'STREAM_CLOSED')
+          break
+        }
         const message = step.value as Record<string, unknown>
 
         if (record !== undefined) this.noteMessage(record, message)
         if (turn?.resumed === true && !streamed && isResumeMiss(message)) throw new ResumeMiss()
-        const verdict = judge(message, this.config.allowExtraUsage === true)
+        const verdict = judge(message, this.config.allowExtraUsage === true, lastMessageStop)
         if (verdict.kind === 'refuse') {
           const { error, hold } = verdict.refusal
           if (hold !== undefined) this.holdUntil(hold.refusal, hold.resetMs, hold.family)
           throw error
         }
-        if (message['type'] === 'result') {
-          reason = completionReason(message, lastMessageStop)
-          clean = reason.kind === 'stop' && record !== undefined && this.closeTakeChecks(key, record) && cleanResult(message)
+        if (verdict.kind === 'result') {
+          const { reason } = verdict
+          outcome = reason ?? new LlmError('Claude Code ended without a completed response', 'UNKNOWN')
+          clean = reason?.kind === 'stop' && record !== undefined && this.closeTakeChecks(key, record) && cleanResult(message)
           break
         }
         if (verdict.kind === 'ignore') continue
@@ -676,14 +685,22 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         }
 
         if (event['type'] === 'message_stop' && round.sawToolCall) {
-          if (record === undefined) throw new LlmError('Claude Code requested a tool when none were offered', 'UNKNOWN')
+          if (lastMessageStop === 'max_tokens') {
+            outcome = { kind: 'max-tokens' }
+            break
+          }
+          if (record === undefined) {
+            outcome = new LlmError('Claude Code requested a tool when none were offered', 'UNKNOWN')
+            break
+          }
           const usage = round.usage ?? { inputTokens: 0, outputTokens: 0 }
           if (this.closeTakeChecks(key, record)) {
             record.seen.push(...seenOf(assistantEntries(round.surfaced)))
             record.state = { kind: 'parked', calls: [...round.announced] }
             session.watchParked(skipped => {
               session.noteAnswered(answeredCalls(skipped))
-              return judge(skipped, this.config.allowExtraUsage === true).kind === 'ignore'
+              const pending = judge(skipped, this.config.allowExtraUsage === true)
+              return pending.kind === 'ignore' || (pending.kind === 'result' && pending.reason?.kind === 'stop')
             })
           }
           round.clear()
@@ -715,13 +732,14 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     let committed = false
     try {
       options.signal?.throwIfAborted()
+      if (outcome instanceof LlmError) throw outcome
       yield { type: 'usage', usage: round.usage ?? { inputTokens: 0, outputTokens: 0 } }
       if (closing !== undefined) {
         closing.seen.push(...seenOf(assistantEntries(round.surfaced)))
         closing.state = { kind: 'idle' }
         committed = true
       }
-      yield { type: 'finish', reason }
+      yield { type: 'finish', reason: outcome }
     } finally {
       if (closing !== undefined && !committed) this.forget(key, closing)
     }
