@@ -113,7 +113,7 @@ const HOUR_MS = 3_600_000
 const RELEASE_ROUNDS = 8
 const CRASH = new Error('the child crashed')
 
-const recorded = (type, subtype) => load('tool').find(line => line.kind === 'sdk' && line.message.type === type && line.message.subtype === subtype).message
+const recorded = (type, subtype) => load('tool').find(line => line.kind === 'sdk' && line.message.type === type && line.message.subtype === subtype && line.message.isReplay !== true).message
 
 /**
  * What a parked child can say that the reader skips, as the CLI recorded it; the oracle takes these, and only these,

@@ -2,10 +2,11 @@
  * Turns the raw recordings from record-sdk-stream.mjs into the fixtures committed under tests/fixtures.
  *
  * What stays is the wire shape: every field, its type and the order of the messages. What goes is anything that
- * names the account or the machine: session ids, uuids, request and message ids, timestamps, the plan window's
- * reset times and utilization, the thinking signature, the working directory and any path under the home
- * directory. Identifiers become numbered placeholders, one number per distinct value, so two messages that
- * shared an id still share one. Token counts and costs stay.
+ * names the account or the machine: session ids, uuids, request and message ids, timestamps, the plan windows'
+ * reset times and utilization, the usage-scope ids, the wall-clock time a request was sent, the thinking
+ * signature, the working directory and any path under the home directory. Identifiers become numbered
+ * placeholders, one number per distinct value, so two messages that shared an id still share one. Token counts
+ * and costs stay.
  *
  * It scans every output for anything that looks like a leak before it writes any: on a hit it writes nothing,
  * names the pattern and the scenario (never the matched text) and exits 1. tests/replay.test.mjs runs the same
@@ -23,6 +24,7 @@ const FIXTURE_HOME = '/home/fixture'
 const FIXTURE_CWD = '/tmp/fixture-cwd'
 const FIXTURE_TIME = '2000-01-01T00:00:00.000Z'
 const FIXTURE_EPOCH_SECONDS = 4_102_444_800
+const FIXTURE_EPOCH_MILLISECONDS = FIXTURE_EPOCH_SECONDS * 1000
 
 const SDK_PACKAGE = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'node_modules/@anthropic-ai/claude-agent-sdk/package.json'), 'utf8'))
 
@@ -35,8 +37,12 @@ const replaced = {
   messaging_socket_path: '/tmp/cc-socks/fixture.sock',
   resetsAt: FIXTURE_EPOCH_SECONDS,
   overageResetsAt: FIXTURE_EPOCH_SECONDS,
+  resets_at: FIXTURE_EPOCH_SECONDS,
+  request_sent_wall_ms: FIXTURE_EPOCH_MILLISECONDS,
   utilization: 0.25,
 }
+
+const isRecord = value => typeof value === 'object' && value !== null && !Array.isArray(value)
 
 const sanitizerFor = paths => {
   const seen = new Map()
@@ -59,8 +65,15 @@ const sanitizerFor = paths => {
     }
     return out.replace(ISO_TIME, FIXTURE_TIME)
   }
+  const scopeId = id => placeholder('scope', id, n => `scope_fixture_${n}`)
   const walk = (value, key) => {
     if (key !== undefined && Object.hasOwn(replaced, key) && typeof value === typeof replaced[key]) return replaced[key]
+    if (key === 'usageScopes' && isRecord(value)) {
+      return Object.fromEntries(Object.entries(value).map(([group, scopes]) => [
+        text(group),
+        isRecord(scopes) ? Object.fromEntries(Object.entries(scopes).map(([id, inner]) => [scopeId(id), walk(inner)])) : walk(scopes),
+      ]))
+    }
     if (typeof value === 'string') return text(value)
     if (Array.isArray(value)) return value.map(item => walk(item))
     if (typeof value === 'object' && value !== null) {
@@ -93,6 +106,24 @@ const escaped = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 // everything, and the home-directory and /Users|/home patterns still catch the path form.
 export const WIRE_WORD_ACCOUNT_NAMES = new Set(['user', 'claude', 'assistant', 'system'])
 
+// A 10-digit (seconds) or 13-digit (milliseconds) integer is a real epoch time unless it is one of the two fixture
+// values. A digit or a decimal point before it rules out the fractional digits of a cost.
+const NOT_FIXTURE_EPOCH = new RegExp(`(?<![\\d.])(?!(?:${FIXTURE_EPOCH_MILLISECONDS}|${FIXTURE_EPOCH_SECONDS})(?!\\d))\\d{10}(?:\\d{3})?(?!\\d)`)
+
+const scopeIdsIn = (value, ids = []) => {
+  if (Array.isArray(value)) value.forEach(item => scopeIdsIn(item, ids))
+  else if (isRecord(value)) {
+    for (const [name, inner] of Object.entries(value)) {
+      if (name === 'usageScopes' && isRecord(inner)) ids.push(...Object.values(inner).filter(isRecord).flatMap(group => Object.keys(group)))
+      scopeIdsIn(inner, ids)
+    }
+  }
+  return ids
+}
+
+// A regex cannot follow the nesting to every id in every group, so this reads each line as the record it is.
+const RAW_SCOPE_ID = { test: body => body.split('\n').some(line => line.startsWith('{') && scopeIdsIn(JSON.parse(line)).some(id => !/^scope_fixture_\d+$/.test(id))) }
+
 /** What must not survive in a fixture, as [what it is, pattern] pairs; `home` is the home directory of the machine that recorded. */
 export const leakPatterns = home => [
   ['the home directory', new RegExp(escaped(home), 'i')],
@@ -105,6 +136,8 @@ export const leakPatterns = home => [
   ['a uuid that is not a placeholder', /\b(?!00000000-0000-4000-8000-)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i],
   ['a prefixed id that is not a placeholder', /\b(?:toolu|msg|req)_(?!fixture_)[A-Za-z0-9]{16,}\b/],
   ['a timestamp that is not the fixture time', /\b(?!2000-01-01T00:00:00\.000Z)\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/],
+  ['an epoch time that is not the fixture time', NOT_FIXTURE_EPOCH],
+  ['a usage-scope id that is not a placeholder', RAW_SCOPE_ID],
 ]
 
 const main = (rawDir, outDir, recordedCwd) => {

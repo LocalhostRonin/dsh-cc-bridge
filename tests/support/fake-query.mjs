@@ -136,7 +136,7 @@ export class FakeQuery {
   pushReplay(uuid, text) {
     this.pushMessage({
       type: 'user', message: { role: 'user', content: [{ type: 'text', text }] },
-      parent_tool_use_id: null, session_id: SESSION_ID, uuid, isReplay: true,
+      parent_tool_use_id: null, session_id: SESSION_ID, uuid, timestamp: '2000-01-01T00:00:00.000Z', isReplay: true,
     })
   }
 

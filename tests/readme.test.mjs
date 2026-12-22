@@ -179,7 +179,7 @@ test('a model the document names and MODELS does not list is reported', () => {
 })
 
 test('a model in the wrong tier is reported', () => {
-  const problems = tierProblems(mutatedConfiguration(['Fable 5.2, Fable 5, Opus 5.5', 'Fable 5.2, Opus 5.5'], ['# Haiku 4.5 stays at 200K.', '# Fable 5 and Haiku 4.5 stay at 200K.']))
+  const problems = tierProblems(mutatedConfiguration(['Fable 5.2, Fable 5, Opus 5.6', 'Fable 5.2, Opus 5.6'], ['# Haiku 4.5 stays at 200K.', '# Fable 5 and Haiku 4.5 stay at 200K.']))
   assert.deepEqual(problems, ['Fable 5 is none in the document; MODELS says default'])
 })
 

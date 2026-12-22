@@ -1,6 +1,22 @@
 import type { LlmModelReasoningInfo, ModelModality } from '@deepseek-ai/dsh-llm';
 type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export declare const MODELS: readonly [{
+    readonly id: "claude-opus-5-6";
+    readonly name: "Claude Opus 5.6";
+    readonly contextWindow: 200000;
+    readonly longContext: "default";
+    readonly resolution: "high";
+    readonly efforts: readonly Effort[];
+    readonly defaultEffort: "medium";
+}, {
+    readonly id: "claude-sonnet-5-6";
+    readonly name: "Claude Sonnet 5.6";
+    readonly contextWindow: 200000;
+    readonly longContext: "default";
+    readonly resolution: "high";
+    readonly efforts: readonly Effort[];
+    readonly defaultEffort: "medium";
+}, {
     readonly id: "claude-fable-5-2";
     readonly name: "Claude Fable 5.2";
     readonly contextWindow: 200000;

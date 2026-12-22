@@ -32,7 +32,7 @@ Node 22.19 or later in the 22 line, or else Node 24 and up, is required; plus ds
 3. **Restart dsh.** A plugin adds one route, `claude-bridge`, while disabling nothing: it resides alongside anything else that handles models.
 4. **Pick a model.** In dsh's model picker, choose one from the *Claude (subscription, via Claude Code)* group. In agent settings, the same model is written as `claude-bridge/claude-sonnet-5-5`; the [model list](docs/configuration.md#models) has every id.
 
-The CLI that the bridge runs is the one bundled with the Agent SDK (Claude Code 2.1.336), rather than the `claude` installed on your `PATH`. Recorded test fixtures show it serving the 5.5 models. Set `pathToClaudeCodeExecutable` only when you want an alternative binary.
+The CLI that the bridge runs is the one bundled with the Agent SDK (Claude Code 2.1.354), rather than the `claude` installed on your `PATH`. Recorded test fixtures show it serving the 5.5 models. Claude Code 2.1.354 is the first build that knows Opus 5.6 and Sonnet 5.6. Set `pathToClaudeCodeExecutable` only when you want an alternative binary.
 
 Tested with dsh 0.2.1-rc.2, 0.2.2-rc.5, 0.2.3-alpha.4 and 0.3.0-rc.2 on Claude Haiku 5.5 (commit a454c7a).
 

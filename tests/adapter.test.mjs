@@ -3265,7 +3265,7 @@ test('every effort a model advertises reaches the CLI as that same word, for eve
     }
   }
   assert.deepEqual(wrong, [])
-  assert.equal(sent, 53, 'nine models with five levels, two with four, and one with none')
+  assert.equal(sent, 63, 'eleven models with five levels, two with four, and one with none')
 })
 
 test('an effort a model does not advertise is refused before the CLI is started, never sent as another level or left off', async () => {
@@ -3288,7 +3288,7 @@ test('an effort a model does not advertise is refused before the CLI is started,
       refused.push(`${id} ${reasoningEffort}`)
     }
   }
-  assert.equal(refused.filter(entry => entry.endsWith(' minimal')).length, 13, 'minimal is not an Anthropic level, on any model')
+  assert.equal(refused.filter(entry => entry.endsWith(' minimal')).length, 15, 'minimal is not an Anthropic level, on any of the fourteen models or on one the catalogue does not list')
   assert.ok(refused.includes('claude-opus-4-6 xhigh') && refused.includes('claude-sonnet-4-6 xhigh'))
   assert.equal(refused.filter(entry => entry.startsWith('claude-haiku-4-5 ')).length, 6, 'nothing to choose on Haiku 4.5')
 

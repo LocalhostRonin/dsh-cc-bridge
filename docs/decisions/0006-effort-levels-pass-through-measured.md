@@ -8,7 +8,7 @@ Anthropic's documentation and the CLI's behaviour disagree on defaults.
 
 ## Decision
 
-Each model advertises exactly the levels the CLI sends under the names the user chose, measured on the wire of the pinned CLI (2.1.336). Every model was asked for each of the five levels, and the effort in the request that reached the API was read back. The default effort is the level the CLI uses when none is named.
+Each model advertises exactly the levels the CLI sends under the names the user chose, measured on the wire of the pinned CLI (2.1.354). Every model was asked for each of the five levels, and the effort in the request that reached the API was read back. The default effort is the level the CLI uses when none is named. The table was first measured on 2.1.336 and measured again when the pin moved to 2.1.354; the twelve earlier models read the same, and the two 5.6 models were added from that run.
 
 The bridge renames and maps nothing. A level reaches the CLI as the word chosen. A level the model does not offer, and any level on a model the bridge does not list, is refused with `UNSUPPORTED_REASONING_EFFORT` before the CLI starts, rather than being sent as another level or dropped.
 

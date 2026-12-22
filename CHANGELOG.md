@@ -4,6 +4,16 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## Unreleased
 
+### Added
+
+- Claude Opus 5.6 and Claude Sonnet 5.6 in the model list. Both get the one-million-token window with no setting, the 2000 px image edge and all five effort levels, `medium` by default. On a subscription login with usage credits off, each level reached the API as named, the default was `medium`, and `[1m]` was served with a 1M window.
+
+### Changed
+
+- The bundled Agent SDK and Claude Code CLI moved to SDK 0.3.354 and CLI 2.1.354, the first build that knows the 5.6 models. A different build set with `pathToClaudeCodeExecutable` should be 2.1.354 or newer: 2.1.336 has no entry for either model.
+- Effort levels and defaults were measured again on CLI 2.1.354. The twelve earlier models are unchanged.
+- The recorded SDK streams the replay tests use were recorded again on CLI 2.1.354. They now include a replayed copy of the first user message and a `command_lifecycle` message, which the bridge ignores. The recording sanitizer now also replaces the usage-scope ids, the scope reset times and the wall-clock time a request was sent, and its leak scan fails on any epoch time that is not the fixture time.
+
 ## 0.3.1 - 2026-12-17
 
 ### Added

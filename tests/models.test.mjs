@@ -8,7 +8,7 @@ import { MODELS, offeredEffort, cliModelId, contextWindowFor, imageTierFor, inpu
 
 test('the current Claude models are listed', () => {
   const ids = MODELS.map(entry => entry.id)
-  for (const id of ['claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5']) {
+  for (const id of ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5']) {
     assert.ok(ids.includes(id), `${id} is missing from MODELS`)
   }
 })
@@ -19,12 +19,14 @@ test('the current Claude models are listed', () => {
  * in this repo's commit 1e480ab, which has no row there. claude-fable-5 is the Pro, credits-on cells of that table
  * and one live request on a subscription login on 2026-12-10: `claude-fable-5[1m]` was served with contextWindow
  * 1000000. With Pro credits off the CLI refuses the model itself ("Fable 5 requires usage credits"), whatever the
- * id asked for, so there is no window for the bridge to pick differently.
+ * id asked for, so there is no window for the bridge to pick differently. claude-opus-5-6 and claude-sonnet-5-6:
+ * one `[1m]` request each on a subscription login with usage credits off, on 2026-12-22 (CLI 2.1.354), served with
+ * contextWindow 1000000.
  *
  * `[1m]` serves 1M with Extra Usage off on every plan measured:
  */
 const ONE_M_BY_DEFAULT = [
-  'claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5', 'claude-sonnet-5',
+  'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5', 'claude-sonnet-5',
   'claude-opus-4-8', 'claude-opus-4-7', 'claude-fable-5',
 ]
 /** `[1m]` is rejected on a plan or credit state, so it is asked for on opt-in only. */
@@ -63,15 +65,18 @@ test('a model the catalogue does not know keeps its bare id and 200K', () => {
 })
 
 /**
- * Measured on the wire of Claude Code CLI 2.1.336 (Agent SDK 0.3.336): every model asked for each of the five
- * levels, and the `output_config.effort` of the request that reached the API read back, all HTTP 200.
+ * Measured on the wire of Claude Code CLI 2.1.354 (Agent SDK 0.3.354): every model asked for no level and each of
+ * the five levels, and the `output_config.effort` of the request that reached the API read back, all HTTP 200.
  * `offered` are the levels the CLI sends as named; `none` is what it sends when no level is named. The CLI
  * sends `high` for `xhigh` on Opus 4.6 and Sonnet 4.6 and drops the effort for Haiku 4.5. A CLI whose
  * defaults or levels change needs this table measured again; the docs disagree with it on defaults only.
+ * The twelve models that CLI 2.1.336 was measured on read the same on 2.1.354.
  */
 const ALL_FIVE = ['low', 'medium', 'high', 'xhigh', 'max']
 const WITHOUT_XHIGH = ['low', 'medium', 'high', 'max']
-const MEASURED_ON_CLI_2_1_336 = {
+const MEASURED_ON_CLI_2_1_354 = {
+  'claude-opus-5-6': { offered: ALL_FIVE, none: 'medium' },
+  'claude-sonnet-5-6': { offered: ALL_FIVE, none: 'medium' },
   'claude-fable-5-2': { offered: ALL_FIVE, none: 'medium' },
   'claude-opus-5-5': { offered: ALL_FIVE, none: 'medium' },
   'claude-sonnet-5-5': { offered: ALL_FIVE, none: 'medium' },
@@ -87,11 +92,11 @@ const MEASURED_ON_CLI_2_1_336 = {
 }
 
 test('every catalogue model has exactly one measured effort row', () => {
-  assert.deepEqual(Object.keys(MEASURED_ON_CLI_2_1_336).sort(), MODELS.map(entry => entry.id).sort())
+  assert.deepEqual(Object.keys(MEASURED_ON_CLI_2_1_354).sort(), MODELS.map(entry => entry.id).sort())
 })
 
 test('each model advertises the levels the CLI sends as named, in Anthropic\'s words, with the default the CLI uses', () => {
-  for (const [id, { offered, none }] of Object.entries(MEASURED_ON_CLI_2_1_336)) {
+  for (const [id, { offered, none }] of Object.entries(MEASURED_ON_CLI_2_1_354)) {
     const reasoning = reasoningFor(id)
     if (offered.length === 0) {
       assert.equal(reasoning, undefined, `${id}: the harness rejects an empty list, and the CLI sends no effort to choose`)
@@ -111,7 +116,7 @@ test('a model the catalogue does not know advertises no effort', () => {
 
 test('the CLI is given the level as named when the model advertises it, and never another level for one it does not', () => {
   const asked = [...ALL_FIVE, 'minimal', 'turbo', '']
-  for (const [id, { offered }] of Object.entries(MEASURED_ON_CLI_2_1_336)) {
+  for (const [id, { offered }] of Object.entries(MEASURED_ON_CLI_2_1_354)) {
     for (const level of asked) {
       assert.equal(offeredEffort(id, level), offered.includes(level) ? level : undefined, `${id} ${JSON.stringify(level)}`)
     }
@@ -123,7 +128,7 @@ test('the CLI is given the level as named when the model advertises it, and neve
 
 /**
  * Anthropic's vision doc: Claude 4.7 and later take 2,576 px (4,784 visual tokens) and every other model 1,568 px
- * (1,568 tokens). The bundled CLI 2.1.336 re-processes any image above 2,000 px, so the high tier asks for 2,000.
+ * (1,568 tokens). The bundled CLI 2.1.354, like 2.1.336, re-processes any image above 2,000 px, so the high tier asks for 2,000.
  */
 const STANDARD_RESOLUTION = ['claude-opus-4-6', 'claude-sonnet-4-6', 'claude-haiku-4-5']
 

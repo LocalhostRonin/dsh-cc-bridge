@@ -282,11 +282,62 @@ test('the scan still catches a real account name and the home path of a wire-wor
   }
 })
 
+const BUNDLED_CLI = JSON.parse(readFileSync(join(ROOT, 'node_modules/@anthropic-ai/claude-agent-sdk/package.json'), 'utf8')).claudeCodeVersion
+const initLine = extra => ({ kind: 'sdk', at: 0, message: { type: 'system', subtype: 'init', claude_code_version: BUNDLED_CLI, ...extra } })
+const sanitize = (raw, out) => spawnSync(process.execPath, [SANITIZER, raw, out, ROOT], { encoding: 'utf8' })
+
+test('the scan catches every non-fixture epoch value and every raw usage-scope id, and passes the fixture values', async () => {
+  const { leakPatterns } = await import('../scripts/sanitize-sdk-stream.mjs')
+  const caught = text => leakPatterns('/home/alice').filter(([, pattern]) => pattern.test(text)).map(([what]) => what)
+  const EPOCH = ['an epoch time that is not the fixture time']
+  const SCOPE = ['a usage-scope id that is not a placeholder']
+  for (const text of ['"resets_at":1770000000', '"resets_at":2000000000', '"resets_at":1770000000.5', '"request_sent_wall_ms":1770000200123', '"request_sent_wall_ms":2000000000000', '"request_sent_wall_ms":4102444800123']) {
+    assert.deepEqual(caught(text), EPOCH, text)
+  }
+  assert.deepEqual(caught('"resets_at":4102444800,"request_sent_wall_ms":4102444800000,"total_cost_usd":0.0017770001'), [])
+
+  const scopeLine = usageScopes => JSON.stringify({ kind: 'sdk', message: { type: 'rate_limit_event', rate_limit_info: { usageScopes } } })
+  const entry = { utilization: 0.25, at_limit: false }
+  const raw = '9f3a61c0d2b4'
+  for (const usageScopes of [{ others: { [raw]: entry } }, { others: { scope_fixture_1: entry, [raw]: entry } }, { others: { [raw]: entry, scope_fixture_1: entry } }, { others: { scope_fixture_1: entry }, models: { [raw]: entry } }]) {
+    assert.deepEqual(caught(scopeLine(usageScopes)), SCOPE, JSON.stringify(usageScopes))
+  }
+  assert.deepEqual(caught(scopeLine({ others: { scope_fixture_1: entry, scope_fixture_2: entry }, models: { scope_fixture_3: entry } })), [])
+})
+
+test('the sanitizer replaces reset times, usage-scope ids and the request wall-clock time, keeping type and sharing one id between messages', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-bridge-sanitizer-'))
+  const scope = { utilization: 0.61, resets_at: 1770000000, at_limit: false }
+  const rateLimit = usageScopes => ({ kind: 'sdk', at: 1, message: { type: 'rate_limit_event', rate_limit_info: { status: 'allowed', resetsAt: 1770000100, unifiedWindows: { seven_day: { utilization: 0.61, resetsAt: 1770000100, status: 'allowed' } }, usageScopes } } })
+  const recorded = [
+    initLine(),
+    rateLimit({ others: { '9f3a61c0d2b4': scope, c1d2e3f4a5b6: scope }, models: { '7e8d9c0b1a2f': scope } }),
+    rateLimit({ others: { '9f3a61c0d2b4': scope } }),
+    { kind: 'sdk', at: 2, message: { type: 'result', subtype: 'success', request_sent_wall_ms: 1770000200123 } },
+  ]
+  const placeholderScope = { utilization: 0.25, resets_at: 4102444800, at_limit: false }
+  try {
+    const raw = join(dir, 'raw')
+    mkdirSync(raw)
+    writeFileSync(join(raw, 'a-limits.raw.jsonl'), `${recorded.map(line => JSON.stringify(line)).join('\n')}\n`)
+    const run = sanitize(raw, join(dir, 'out'))
+    assert.equal(run.status, 0, run.stderr)
+    const body = readFileSync(join(dir, 'out', 'a-limits.jsonl'), 'utf8')
+    const [, , first, second, result] = body.trim().split('\n').map(line => JSON.parse(line).message)
+    assert.deepEqual(first.rate_limit_info.usageScopes, { others: { scope_fixture_1: placeholderScope, scope_fixture_2: placeholderScope }, models: { scope_fixture_3: placeholderScope } })
+    assert.deepEqual(second.rate_limit_info.usageScopes, { others: { scope_fixture_1: placeholderScope } })
+    assert.equal(first.rate_limit_info.resetsAt, 4102444800)
+    assert.equal(first.rate_limit_info.unifiedWindows.seven_day.resetsAt, 4102444800)
+    assert.equal(result.request_sent_wall_ms, 4102444800000)
+    for (const raw of ['9f3a61c0d2b4', 'c1d2e3f4a5b6', '7e8d9c0b1a2f', '17700001', '1770000000']) assert.ok(!body.includes(raw), `the output still holds ${raw}`)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('the sanitizer writes nothing and exits 1 when any scenario leaks, and names it without echoing it', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-bridge-sanitizer-'))
-  const cli = JSON.parse(readFileSync(join(ROOT, 'node_modules/@anthropic-ai/claude-agent-sdk/package.json'), 'utf8')).claudeCodeVersion
-  const recording = text => `${JSON.stringify({ kind: 'sdk', at: 0, message: { type: 'system', subtype: 'init', claude_code_version: cli, note: text } })}\n`
-  const sanitize = (raw, out) => spawnSync(process.execPath, [SANITIZER, raw, out, ROOT], { encoding: 'utf8' })
+  const recording = text => `${JSON.stringify(initLine({ note: text }))}\n`
   try {
     const raw = join(dir, 'raw')
     mkdirSync(raw)

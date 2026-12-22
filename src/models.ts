@@ -23,6 +23,8 @@ type Model = {
 )
 
 export const MODELS = [
+  { id: 'claude-opus-5-6', name: 'Claude Opus 5.6', contextWindow: 200_000, longContext: 'default', resolution: 'high', efforts: LOW_TO_MAX, defaultEffort: 'medium' },
+  { id: 'claude-sonnet-5-6', name: 'Claude Sonnet 5.6', contextWindow: 200_000, longContext: 'default', resolution: 'high', efforts: LOW_TO_MAX, defaultEffort: 'medium' },
   { id: 'claude-fable-5-2', name: 'Claude Fable 5.2', contextWindow: 200_000, longContext: 'default', resolution: 'high', efforts: LOW_TO_MAX, defaultEffort: 'medium' },
   { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', contextWindow: 200_000, longContext: 'default', resolution: 'high', efforts: LOW_TO_MAX, defaultEffort: 'medium' },
   { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', contextWindow: 200_000, longContext: 'default', resolution: 'high', efforts: LOW_TO_MAX, defaultEffort: 'medium' },
