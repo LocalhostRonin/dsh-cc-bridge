@@ -1,6 +1,6 @@
 {
   "name": "dsh-cc-bridge",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Use a Claude Pro or Max subscription as a DeepSeek Harness model provider, by driving the Claude Code CLI through the Agent SDK.",
   "keywords": [
     "dsh-plugin",
