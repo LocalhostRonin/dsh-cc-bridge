@@ -1,7 +1,7 @@
 name: publish
 
-# A release is a pushed tag vX.Y.Z. This job stages the package on npm through trusted publishing (OIDC) and publishes nothing:
-# a maintainer approves the staged package on npmjs.com with 2FA. No npm credential is stored anywhere. See "Releasing" in docs/development.md.
+# A release is a pushed tag vX.Y.Z. It publishes that version on npm through trusted publishing (OIDC) with no approval afterwards,
+# so the publish job waits for every job of ci.yml. No npm credential is stored anywhere. See "Releasing" in docs/development.md.
 # There is no manual trigger: a manual run can start on a branch, and only a tag names a release.
 on:
   push:
@@ -12,7 +12,12 @@ permissions:
   contents: read
 
 jobs:
-  stage:
+  # ci.yml, run here on the tagged commit. A failed or cancelled job in it skips `publish`, which has no `if:` that would run it anyway.
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: checks
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -30,7 +35,7 @@ jobs:
           node-version: 25.x
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
-      # Staging needs npm 11.15 or later, and the OIDC sign-in 11.5.1; the npm bundled with Node can be older.
+      # The OIDC sign-in needs npm 11.5.1 or later; the npm bundled with Node can be older.
       - run: npm install -g npm@11
       - run: npm --version
       - name: the tag is the version in package.json
@@ -44,4 +49,5 @@ jobs:
           fi
       - run: npm ci
       # npm runs prepack first: lint, check, test and build.
-      - run: npm stage publish
+      # With the flag, npm fails when it cannot attest provenance. Without it, npm attests when it can and publishes anyway when it cannot.
+      - run: npm publish --provenance

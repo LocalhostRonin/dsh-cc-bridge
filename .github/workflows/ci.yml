@@ -1,8 +1,15 @@
 name: ci
 
 on:
+  # Release tags are left to publish.yml, which calls this workflow and publishes only if it passes. A run of its own on the same tag
+  # would share this workflow's concurrency group, and one of the two would cancel the other.
   push:
+    branches:
+      - "**"
+    tags-ignore:
+      - "v*"
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read

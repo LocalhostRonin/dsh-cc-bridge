@@ -28,7 +28,7 @@ These are the scripts in `package.json`.
 - **Coverage.** The floor holds how many lines, branches and functions no test reaches, overall and per file. Totals are not held, so deleting covered code is not a drop. The counts only fall: `coverage:raise` lowers them to what was measured, and `coverage:ratchet` rejects a commit whose floor allows more uncovered code than the revision it is held against. `src/config.ts` is type-only and listed as unmeasured; the ratchet refuses a new unmeasured file.
 - **Docs.** `tests/readme.test.mjs` holds facts the docs state to the code: the long-context tiers and the model table against `src/models.ts`, the child environment variables against `src/adapter.ts`, the image limits against `src/images.ts`, the options against `src/config.ts`, the error codes and the reasons a call goes fresh against `src/`, the npm scripts against `package.json`, every session log line against `describePlan`, and every relative link and heading anchor.
 
-CI (`.github/workflows/ci.yml`) runs lint, check, build, the `lib/` check and the tests on Node 22.19, 24 and 25 on Linux and on Node 25 on macOS. Coverage runs on Linux with Node 24. A separate job runs lint, check, build, the `lib/` check and the tests against the newer dsh-llm versions the bridge was recorded with, 0.2.2-rc.5, 0.2.3-alpha.4 and 0.3.0-rc.2, each with the cordis it was recorded with. Both jobs check out the whole history (`fetch-depth: 0`), because `tests/commit-refs.test.mjs` needs it. `tests/live-compat.test.mjs` holds the workflow, apart from the body of the `verify` job, to a template: the text spelled out in the test, with the matrix rows rendered from `docs/live-compat.json`, one for each passing result the pinned dsh-llm does not cover, with the cordis it recorded. Any other difference fails with a diff, so changing that job, or the workflow around it, means changing the template in the same commit. The comparison is of text, not YAML: a `verify` job whose lines change how YAML reads what follows it is not told apart.
+CI (`.github/workflows/ci.yml`) runs on every branch push, pull request and tag that is not a release tag; on a release tag, [the release workflow](#releasing) calls it. It runs lint, check, build, the `lib/` check and the tests on Node 22.19, 24 and 25 on Linux and on Node 25 on macOS. Coverage runs on Linux with Node 24. A separate job runs lint, check, build, the `lib/` check and the tests against the newer dsh-llm versions the bridge was recorded with, 0.2.2-rc.5, 0.2.3-alpha.4 and 0.3.0-rc.2, each with the cordis it was recorded with. Both jobs check out the whole history (`fetch-depth: 0`), because `tests/commit-refs.test.mjs` needs it. `tests/live-compat.test.mjs` holds the workflow, apart from the body of the `verify` job, to a template: the text spelled out in the test, with the matrix rows rendered from `docs/live-compat.json`, one for each passing result the pinned dsh-llm does not cover, with the cordis it recorded. Any other difference fails with a diff, so changing that job, or the workflow around it, means changing the template in the same commit. The comparison is of text, not YAML: a `verify` job whose lines change how YAML reads what follows it is not told apart.
 
 `devDependencies` stay on the oldest dsh-llm the bridge claims, so `check` there also refuses an API newer than that. The newer versions type `GenerateOptions.purpose` as the names other packages declare, which is none here, so `src/adapter.ts` takes `OptionsWithAnyPurpose`, the same options with any string as the purpose; the lint step on those versions is what holds it.
 
@@ -48,7 +48,7 @@ All tests are in `tests/`, grouped by what they pin:
 | `live-compat.test.mjs` | The live compatibility test, offline: its rule held to `src/continuity.ts`, every invariant shown failing on a mutant trace, its parsers, its driver against a fake dsh, the record, and the guard on what the README may claim. |
 | `live-compat-lifecycle.test.mjs` | The lifecycle fault matrix of the live compatibility test: the whole harness over a fake dsh, interrupted or faulted at one chosen point per row, every row held to the same post-conditions. See [the live compatibility test](#the-live-compatibility-test). |
 | `commit-refs.test.mjs` | Every commit the Markdown files, the test comments and `docs/live-compat.json` cite is an ancestor of HEAD. It needs the git history, so it fails in a shallow clone or an unpacked archive. |
-| `publish-workflow.test.mjs` | The release workflow, offline: it runs on a version tag only, holds no credential, can only stage a package, and refuses a tag that is not the `package.json` version. See [Releasing](#releasing). |
+| `publish-workflow.test.mjs` | The release workflow, offline: it runs on a version tag only, publishes only after every job of `ci.yml`, holds no credential, publishes with provenance, and refuses a tag that is not the `package.json` version. See [Releasing](#releasing). |
 | `readme.test.mjs`, `lint.test.mjs`, `coverage-floor.test.mjs`, `live-smoke.test.mjs`, `index.test.mjs` | Docs against code, the lint rules, the coverage floor, the guard that keeps the live smoke opt-in, and the plugin entry point. |
 
 `tests/support/` holds the fake CLI, a fake attachment service, the wire-contract helpers, and for the live compatibility test the fake dsh and the runner that starts the harness against it in its own process. `tests/fixtures/sdk-stream/` holds the recorded streams.
@@ -119,26 +119,30 @@ The sandbox holds its own dsh install and `DSH_HOME`, `DSH_AGENTS_HOME` and `XDG
 
 ## Releasing
 
-A release is a version tag. `.github/workflows/publish.yml` runs on a pushed tag matching `v*` and signs in to npm with its own OIDC identity, so no long-lived npm token is stored ([trusted publishing](https://docs.npmjs.com/trusted-publishers)). It can only stage the package, with `npm stage publish`. Nothing is public until a maintainer approves the staged package with 2FA ([staged publishing](https://docs.npmjs.com/staged-publishing)). There is no manual trigger, so only a tag starts a release.
+A release is a version tag, and pushing the tag makes that version public: nothing asks for an approval afterwards. `.github/workflows/publish.yml` runs on a pushed tag matching `v*`. It first calls `.github/workflows/ci.yml` on the tagged commit, and its publish job needs that call, so a CI job that fails or is cancelled leaves the publish job skipped. The publish job signs in to npm with the workflow's own OIDC identity, so no long-lived npm token is stored ([trusted publishing](https://docs.npmjs.com/trusted-publishers)), and runs `npm publish --provenance`. There is no manual trigger, so only a tag starts a release.
 
 To release:
 
 1. Raise `version` in `package.json` and `package-lock.json`, and move the `Unreleased` entries of `CHANGELOG.md` under the new version. Do it in a unit that goes through the usual gates.
-2. On `main`, create the tag `vX.Y.Z`, where `X.Y.Z` is that version, and push `main` and the tag.
-3. The workflow stops unless the tag is `v` plus the `package.json` version. Otherwise it runs `npm ci` and `npm stage publish`, and `prepack` runs lint, check, test and build first. If one of them fails, nothing is staged.
-4. A maintainer opens the package's Staged Packages tab on npmjs.com, or runs `npm stage list`, checks the staged version and approves it with 2FA. Approving publishes it.
+2. On `main`, create the tag `vX.Y.Z`, where `X.Y.Z` is that version, and push `main` and the tag. Check the commit before pushing: this push is the last step anyone takes before the version is public.
+3. The workflow runs every CI job. The publish job then stops unless the tag is `v` plus the `package.json` version. Otherwise it runs `npm ci` and `npm publish --provenance`, and `prepack` runs lint, check, test and build first. If any of these fails, nothing is published.
+4. Check that npm shows the new version. A published version number cannot be used again, so a bad release is fixed by releasing the next one.
 
-The workflow stages under the `latest` tag, and npm refuses a prerelease version without an explicit `--tag`, so a prerelease needs the workflow changed first.
+If the publish job fails for a reason outside the commit, such as a missing permission on npm, fix that and use "Re-run failed jobs" on the run: the CI jobs that passed are not run again.
+
+The workflow publishes under the `latest` tag, and npm refuses a prerelease version without an explicit `--tag`, so a prerelease needs the workflow changed first.
 
 Publishing needs a full clone. `prepack` runs the tests, and `tests/commit-refs.test.mjs` fails in a shallow clone, which is why the workflow checks out with `fetch-depth: 0`. The same holds for an `npm pack` or a publish from your own checkout.
 
 The setup on npmjs.com is done once, by a maintainer of the package:
 
 1. Open the package's Settings, then Trusted Publisher, and choose GitHub Actions.
-2. Enter the user `LocalhostRonin`, the repository `dsh-cc-bridge` and the workflow filename `publish.yml`, which is the file name with its extension and not the path. Leave the environment empty. Leave `npm publish` and `npm dist-tag` unticked under allowed actions, so the workflow can only stage.
+2. Enter the user `LocalhostRonin`, the repository `dsh-cc-bridge` and the workflow filename `publish.yml`, which is the file name with its extension and not the path. Leave the environment empty. Under allowed actions, tick `Allow npm publish`, which the workflow needs, and leave `Allow npm dist-tag` unticked; `npm stage publish` is always allowed.
 3. npm does not check these fields when you save them, and a mistake shows only when the workflow runs. They must match the name of the workflow file and the `repository.url` in `package.json`, and `tests/publish-workflow.test.mjs` holds this page to both.
 4. A new configuration expires if its first successful publish does not happen within 2 days, so push the first tag soon after saving it.
-5. Once a release has gone through, open Settings, then Publishing access, choose "Require two-factor authentication and disallow tokens", and revoke any automation token that is left.
+5. Once a release has gone through, open Settings, then Publishing access, choose "Require two-factor authentication and disallow bypass 2fa tokens", and revoke any automation token that is left. This rule does not affect trusted publishing.
+
+To change what an existing entry may do, use its Edit button if it offers the change. npm's documentation says a connection cannot be changed but names only the provider and required fields as fixed, so it does not settle whether allowed actions can be edited. If Edit does not offer the change, delete nothing yet: an entry that is added again expires unless a publish succeeds within 2 days, so replace it only together with a release.
 
 ## The session model
 
