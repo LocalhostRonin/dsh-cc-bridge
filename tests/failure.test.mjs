@@ -45,6 +45,9 @@ const TRANSIENT = [
   ['a 500', failedResult('API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal server error"}}', 500), 'SERVER', 500],
   ['a 503', failedResult('API Error: 503 Service Unavailable', 503), 'SERVER', 503],
   ['a 502 stated only in the text', failedResult('API Error: 502 Bad Gateway', undefined), 'SERVER', 502],
+  // Read from 2.1.354 against a local API: it puts the error code the API sent on the result.
+  ["a gateway's refusal when its spend check failed", failedResult('API Error: Server is temporarily limiting requests (not your usage limit) · spend limit unavailable', 429), 'RATE_LIMIT', 429],
+  ['a 429 whose error code is a ramp limit', failedResult("API Error: Server is temporarily limiting requests (not your usage limit) · This request would exceed the ramp limit for claude-sonnet-5-6.", 429, { api_error_code: 'ramp_limit_exceeded' }), 'RATE_LIMIT', 429],
 ]
 
 const FINAL = [
@@ -86,6 +89,15 @@ const FINAL = [
   ['an execution error', stoppedResult('error_during_execution', ['the child crashed']), 'UNKNOWN', undefined],
   ['a budget stop', stoppedResult('error_max_budget_usd'), 'UNKNOWN', undefined],
   ['structured output retries spent', stoppedResult('error_max_structured_output_retries'), 'UNKNOWN', undefined],
+  // The CLI holds this wording as well as the usage-credits one.
+  ['long context that needs extra usage', failedResult('Extra usage is required for long context requests.', 429), QUOTA_EXCEEDED_CODE, 429],
+  // Read from 2.1.354 against a local API.
+  ['a gateway spend limit', failedResult('API Error: Server is temporarily limiting requests (not your usage limit) · spend limit reached', 429), QUOTA_EXCEEDED_CODE, 429],
+  ['a workspace usage limit the account set', failedResult('API Error: 400 You have reached your specified workspace usage limits.', 400), QUOTA_EXCEEDED_CODE, 400],
+  ['missing credits that only the error code names', failedResult("API Error: Request rejected (429) · This request would exceed your account's rate limit. Please try again later.", 429, { api_error_code: 'credits_required' }), QUOTA_EXCEEDED_CODE, 429],
+  // The API sent each code with a message that names no usage limit.
+  ['a spend limit that only its error code names, as a 429', failedResult("API Error: Server is temporarily limiting requests (not your usage limit) · This request would exceed your account's rate limit. Please try again later.", 429, { api_error_code: 'contract_spend_limit_reached' }), QUOTA_EXCEEDED_CODE, 429],
+  ['a spend limit that only its error code names, as a 400', failedResult("API Error: 400 This request would exceed your account's rate limit. Please try again later.", 400, { api_error_code: 'enforced_spend_limit_reached' }), QUOTA_EXCEEDED_CODE, 400],
   ['a plan limit as 2.1.354 words it', failedResult("You've hit your 5-hour limit · resets 4:25am (UTC)", 429), QUOTA_EXCEEDED_CODE, 429],
 ]
 

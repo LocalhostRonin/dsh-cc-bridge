@@ -19,7 +19,8 @@ export const isRetried = (code: string): boolean => code === RATE_LIMIT_CODE || 
 
 const DETAIL_LIMIT = 400
 
-const QUOTA_WORDS = /\bhit your\b.{0,40}\blimit\b|\busage limit reached\b|\bcredit balance is too low\b|\bout of (?:extra )?usage\b|\brequires usage credits\b|\b(?:usage credits|extra usage) (?:is |are )?required\b|\breached your (?:specified )?(?:workspace )?API usage limits\b/i
+const QUOTA_WORDS = /\bhit your\b.{0,40}\blimit\b|\busage limit reached\b|\bcredit balance is too low\b|\bout of (?:extra )?usage\b|\brequires usage credits\b|\b(?:usage credits|extra usage) (?:is |are )?required\b|\bspend limit reached\b|\breached your (?:specified[\w\s-]*?|(?:workspace )?API )usage limits\b/i
+const LIMIT_CODE = /_spend_limit_reached$|^credits_required$/
 const CONTEXT_WORDS = /\bprompt is too long\b|\breached its context window limit\b/i
 const AUTH_WORDS = /\binvalid api key\b|\boauth token\b|\/login\b|\bnot logged in\b|\bauthentication required\b|\binvalid auth token\b/i
 const OVERLOAD_WORDS = /\boverloaded\b/i
@@ -46,7 +47,8 @@ const statusOf = (result: Record<string, unknown>, text: string): number | undef
 }
 
 const classify = (result: Record<string, unknown>, text: string, status: number | undefined): { code: ResultFailure['code']; lead: string } => {
-  if (status === 402 || isQuotaExceededError(text) || QUOTA_WORDS.test(text)) {
+  const apiCode = result['api_error_code']
+  if (status === 402 || (typeof apiCode === 'string' && LIMIT_CODE.test(apiCode)) || isQuotaExceededError(text) || QUOTA_WORDS.test(text)) {
     return { code: QUOTA_EXCEEDED_CODE, lead: 'Claude Code stopped on a usage or credit limit, and the request was not retried because a retry could bill' }
   }
   if (result['terminal_reason'] === 'prompt_too_long' || CONTEXT_WORDS.test(text) || isContextWindowExceededError(text)) {
