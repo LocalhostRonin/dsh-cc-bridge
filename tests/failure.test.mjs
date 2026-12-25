@@ -26,24 +26,28 @@ const stoppedResult = (subtype, errors = [], extra = {}) => ({
 
 /**
  * Each row is a result as the CLI streams it, the code the harness is given and
- * the status the error carries. dsh-llm picks retries by code alone and the
- * bridge does not retry a result, so a 429 or 5xx takes `UNKNOWN` rather than
- * the retryable `RATE_LIMIT` or `SERVER`. The texts are the CLI's own strings,
- * read from the binary bundled with SDK 0.2.141 and from the installed 2.1.336
- * where a row says so.
+ * the status the error carries. The codes are the ones dsh's own provider gives
+ * the same statuses (429 RATE_LIMIT, 5xx or overload SERVER, 400
+ * INVALID_REQUEST), so that dsh's retry policy, which reads the code alone,
+ * treats a Claude failure as it treats its own. An exhausted plan or credit
+ * stays QUOTA, which that policy does not run again. The texts are the CLI's own
+ * strings, read from the binary bundled with SDK 0.2.141 and from the installed
+ * 2.1.336 where a row says so, or measured from 2.1.354 against a local API.
  */
-const CLASSES = [
-  // Transient capacity: not handed back as a retryable code.
-  ['a 429 rate limit', failedResult('API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}}', 429), 'UNKNOWN', 429],
-  ['a 429 capacity rejection', failedResult('Request rejected (429) · this may be a temporary capacity issue', 429), 'UNKNOWN', 429],
-  ['a 429 that says it is not the usage limit', failedResult('The server is temporarily limiting requests (not your usage limit) · Rate limited', 429), 'UNKNOWN', 429],
-  ['a 429 on a subscriber account, which CLI 2.1.141 never retries', failedResult('API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited', 429), 'UNKNOWN', 429],
-  ['a 529 overload', failedResult('API Error: Repeated 529 Overloaded errors · check status.anthropic.com', 529), 'UNKNOWN', 529],
-  ['an overload with no status field', failedResult('API Error: Repeated 529 Overloaded errors', null), 'UNKNOWN', undefined],
-  ['a 500', failedResult('API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal server error"}}', 500), 'UNKNOWN', 500],
-  ['a 503', failedResult('API Error: 503 Service Unavailable', 503), 'UNKNOWN', 503],
-  ['a 502 stated only in the text', failedResult('API Error: 502 Bad Gateway', undefined), 'UNKNOWN', 502],
+const TRANSIENT = [
+  ['a 429 rate limit', failedResult('API Error: 429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}}', 429), 'RATE_LIMIT', 429],
+  ['a 429 capacity rejection', failedResult('Request rejected (429) · this may be a temporary capacity issue', 429), 'RATE_LIMIT', 429],
+  ['a 429 that says it is not the usage limit', failedResult('The server is temporarily limiting requests (not your usage limit) · Rate limited', 429), 'RATE_LIMIT', 429],
+  ['a 429 after 2.1.354 used up its own retries', failedResult("API Error: Server is temporarily limiting requests (not your usage limit) · This request would exceed your account's rate limit. Please try again later.", 429), 'RATE_LIMIT', 429],
+  ['a 529 overload', failedResult('API Error: Repeated 529 Overloaded errors · check status.anthropic.com', 529), 'SERVER', 529],
+  ['a 529 overload as 2.1.354 words it', failedResult('API Error: 529 Overloaded. This is a server-side issue, usually temporary — try again in a moment.', 529), 'SERVER', 529],
+  ['an overload with no status field', failedResult('API Error: Repeated 529 Overloaded errors', null), 'SERVER', undefined],
+  ['a 500', failedResult('API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal server error"}}', 500), 'SERVER', 500],
+  ['a 503', failedResult('API Error: 503 Service Unavailable', 503), 'SERVER', 503],
+  ['a 502 stated only in the text', failedResult('API Error: 502 Bad Gateway', undefined), 'SERVER', 502],
+]
 
+const FINAL = [
   // A repeat cannot help, or could bill.
   ['an exhausted usage limit', failedResult("You've hit your weekly limit · resets 3pm (UTC)", 429), QUOTA_EXCEEDED_CODE, 429],
   ['an exhausted usage limit under an auth status, where quota is read before auth', failedResult("You've hit your weekly limit · resets 3pm (UTC)", 403), QUOTA_EXCEEDED_CODE, 403],
@@ -69,13 +73,16 @@ const CLASSES = [
   ['authentication required (2.1.336 only)', failedResult('Authentication required · Sign in again to continue', null), 'AUTH', undefined],
   ['an invalid auth token (2.1.336 only)', failedResult('Invalid auth token · Fix external auth token', null), 'AUTH', undefined],
   ['a revoked token', failedResult('OAuth token has been revoked · Please run /login', 403), 'AUTH', 403],
-  ['a rejected request', failedResult('API Error: 400 {"error":{"type":"invalid_request_error","message":"messages.0: bad"}}', 400), 'UNKNOWN', 400],
+  ['a rejected request', failedResult('API Error: 400 {"error":{"type":"invalid_request_error","message":"messages.0: bad"}}', 400), 'INVALID_REQUEST', 400],
   ['a failure with no status and no known wording', failedResult('API Error: Request was aborted.', null), 'UNKNOWN', undefined],
   ['max turns', stoppedResult('error_max_turns', [], { terminal_reason: 'max_turns' }), 'UNKNOWN', undefined],
   ['an execution error', stoppedResult('error_during_execution', ['the child crashed']), 'UNKNOWN', undefined],
   ['a budget stop', stoppedResult('error_max_budget_usd'), 'UNKNOWN', undefined],
   ['structured output retries spent', stoppedResult('error_max_structured_output_retries'), 'UNKNOWN', undefined],
+  ['a plan limit as 2.1.354 words it', failedResult("You've hit your 5-hour limit · resets 4:25am (UTC)", 429), QUOTA_EXCEEDED_CODE, 429],
 ]
+
+const CLASSES = [...TRANSIENT, ...FINAL]
 
 for (const [name, message, code, status] of CLASSES) {
   test(`${name} maps to ${code}`, () => {
@@ -90,24 +97,21 @@ for (const [name, message, code, status] of CLASSES) {
   })
 }
 
-test('no failed result is handed back under a code the default retry policy runs again', () => {
-  for (const [name, message] of CLASSES) {
+test('the default retry policy runs a rate limit or a server failure again, and nothing else', () => {
+  for (const [name, message] of TRANSIENT) {
+    const { code } = errorResultOf(message)
+    assert.ok(RETRYABLE.includes(code), `${name}: ${code} is not retried by default`)
+  }
+  for (const [name, message] of FINAL) {
     const { code } = errorResultOf(message)
     assert.ok(!RETRYABLE.includes(code), `${name}: ${code} is retried by default`)
   }
 })
 
-test('a transient failure says only that the bridge does not retry it, never that the CLI already did', () => {
-  const texts = [
-    [429, 'API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited'],
-    [429, 'API Error: 429 nope'],
-    [500, 'API Error: 500 nope'],
-    [529, 'API Error: Repeated 529 Overloaded errors'],
-  ]
-  for (const [status, text] of texts) {
-    const { message } = errorResultOf(failedResult(text, status))
-    assert.match(message, /the bridge does not retry it/, message)
-    assert.doesNotMatch(message, /own retries|already retried|retries ran out|retries are spent/i, message)
+test('a transient failure says neither that the CLI retried it nor that nothing will, since either can be untrue', () => {
+  for (const [name, message] of TRANSIENT) {
+    const { message: text } = errorResultOf(message)
+    assert.doesNotMatch(text, /own retries|already retried|retries ran out|retries are spent|does not retry|not retried/i, `${name}: ${text}`)
   }
 })
 

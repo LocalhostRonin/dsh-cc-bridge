@@ -2,13 +2,20 @@
 import { CONTEXT_WINDOW_EXCEEDED_CODE, QUOTA_EXCEEDED_CODE, isContextWindowExceededError, isQuotaExceededError } from '@deepseek-ai/dsh-llm'
 
 const AUTH_CODE = 'AUTH'
+const RATE_LIMIT_CODE = 'RATE_LIMIT'
+const SERVER_CODE = 'SERVER'
+const INVALID_REQUEST_CODE = 'INVALID_REQUEST'
 const UNKNOWN_CODE = 'UNKNOWN'
 
 export interface ResultFailure {
-  code: typeof QUOTA_EXCEEDED_CODE | typeof CONTEXT_WINDOW_EXCEEDED_CODE | typeof AUTH_CODE | typeof UNKNOWN_CODE
+  code:
+    | typeof QUOTA_EXCEEDED_CODE | typeof CONTEXT_WINDOW_EXCEEDED_CODE | typeof AUTH_CODE
+    | typeof RATE_LIMIT_CODE | typeof SERVER_CODE | typeof INVALID_REQUEST_CODE | typeof UNKNOWN_CODE
   status?: number
   message: string
 }
+
+export const isRetried = (code: string): boolean => code === RATE_LIMIT_CODE || code === SERVER_CODE
 
 const DETAIL_LIMIT = 400
 
@@ -49,10 +56,13 @@ const classify = (result: Record<string, unknown>, text: string, status: number 
     return { code: AUTH_CODE, lead: 'Claude Code could not authenticate' }
   }
   if (status === 429) {
-    return { code: UNKNOWN_CODE, lead: "Claude's API rate limited the request, and the bridge does not retry it" }
+    return { code: RATE_LIMIT_CODE, lead: "Claude's API rate limited the request" }
+  }
+  if (status === 400) {
+    return { code: INVALID_REQUEST_CODE, lead: "Claude's API rejected the request as invalid" }
   }
   if ((status !== undefined && status >= 500) || OVERLOAD_WORDS.test(text)) {
-    return { code: UNKNOWN_CODE, lead: "Claude's API was overloaded or failing, and the bridge does not retry it" }
+    return { code: SERVER_CODE, lead: "Claude's API was overloaded or failing" }
   }
   const subtype = result['subtype']
   return {

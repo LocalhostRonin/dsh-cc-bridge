@@ -12,12 +12,15 @@ const record = (value: unknown): Record<string, unknown> | undefined =>
     ? value as Record<string, unknown>
     : undefined
 
+const LIMIT_FIELDS = ['rateLimitType', 'overageStatus', 'overageDisabledReason', 'overageResetsAt'] as const
+
 export const classifyRateLimit = (info: unknown): BillingState => {
   const report = record(info)
   if (report === undefined) return 'plan'
   if (report['isUsingOverage'] === true || report['overageInUse'] === true) return 'billed'
   if (report['status'] === 'allowed' && report['rateLimitType'] === 'overage') return 'billed'
   if (report['status'] === 'rejected') {
+    if (LIMIT_FIELDS.every(field => report[field] === undefined)) return 'plan'
     const overage = report['overageStatus']
     return overage === 'allowed' || overage === 'allowed_warning' ? 'would-bill' : 'exhausted'
   }

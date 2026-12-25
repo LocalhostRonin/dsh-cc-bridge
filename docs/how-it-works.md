@@ -40,14 +40,15 @@ A record holds:
 
 - a fingerprint of the things that make a session different: the model id sent to the CLI (with `[1m]` where asked for), the effort, the working directory, dsh's instructions, the `system` option, and the tool list;
 - the entries the session has seen, in the CLI's order, each as a role and a digest of its content (images count by the digest of the bytes sent);
-- what the query is doing: running, idle after a finished turn, or parked on a set of announced calls.
+- what the query is doing: running, idle after a finished turn, parked on a set of announced calls, or taken back after a failure;
+- the last clean reply: its id in the CLI session, and how many entries had been seen by then.
 
 ### Three outcomes
 
 Each call that offers tools ends in one of three modes. The bridge logs the choice and the reason.
 
 - **deliver.** The query is parked, and the new entries are exactly the results for the announced calls (in any order), followed only by user entries. The results go to the waiting handlers. User entries are written to the query's input as one message.
-- **resume.** The last turn finished cleanly, the new entries are all user entries, and the CLI's session id is known. The bridge starts a new query that resumes the CLI session and sends the new entries as one message. The CLI's prefix cache then sees the same conversation again.
+- **resume.** The last turn finished cleanly, the new entries are all user entries, and the CLI's session id is known. The bridge starts a new query that resumes the CLI session and sends the new entries as one message. The CLI's prefix cache then sees the same conversation again. After [a failure dsh runs again](#a-request-dsh-runs-again), it resumes the session at its last clean reply.
 - **fresh.** Anything else. The bridge starts a new query with the whole conversation stated in the prompt. The turn after that continues from it.
 
 ### Why a call goes fresh
@@ -64,7 +65,7 @@ The reason in the log names the first check that failed.
 | `tail-empty` | The history has nothing new since the last turn. |
 | `tail-not-user` | After a finished turn, the new entries include something other than user entries. |
 | `no-session` | The CLI never reported a session id, so there is nothing to resume. |
-| `miss-fallback` | The CLI had no session to resume. The bridge retried fresh, before any output reached the caller. |
+| `miss-fallback` | The CLI had no session to resume, or no longer had the reply to go back to. The bridge retried fresh, before any output reached the caller. |
 | `fingerprint:<fields>` | One of the fingerprint fields changed. The reason names which: `model`, `effort`, `cwd`, `instructions`, `system` or `tools`. |
 | `chain-mismatch:<n>` | The history differs from the record at entry `n`: an edit, a compaction, or a branch. |
 
@@ -79,9 +80,20 @@ When a record is dropped, the reply already streaming still reaches the caller, 
 
 ### Closing the query
 
-A clean result (`success`, no error, `completed`, and a normal stop) closes the query, so nothing idles between turns. The record stays, marked idle, and the next user message resumes the CLI session. A turn that ends any other way, short of parking on a tool round, drops the record. That includes token limits, aborts, errors, and early child exits.
+A clean result (`success`, no error, `completed`, and a normal stop) closes the query, so nothing idles between turns. The record stays, marked idle, and the next user message resumes the CLI session. A turn that ends any other way, short of parking on a tool round or a failure dsh runs again, drops the record. That includes token limits, aborts, other errors, and early child exits.
 
 The records live in memory. Reloading the plugin or restarting dsh clears them, and the next call is fresh.
+
+### A request dsh runs again
+
+dsh's retry policy runs a `RATE_LIMIT` or `SERVER` failure again, with the same history and sometimes more runtime context. By then the Claude Code session holds the failed request: its input, perhaps part of a reply, and an error. Resuming it as it is would give Claude the input twice.
+
+So after such a failure the bridge takes its record back to the last clean reply, and the next call resumes the CLI session at that reply (`--resume-session-at`). Nothing the session holds after it counts. The bridge sends what the history holds after it:
+
+- user entries as one message, as in any resume;
+- if a tool round ran since then, its calls and results too, restated in a `<conversation>` block, because the session no longer counts them. The tools are not run again.
+
+The log shows `mode=resume reason=rewind`. With no clean reply yet, as on the first call of a session, the record is dropped and the next call is fresh. So it is after any other failure, and after an abort.
 
 ### Reading the log
 
@@ -91,7 +103,7 @@ Each call that offers tools logs one line at info level:
 claude-bridge session: mode=resume reason=prefix from=14 session=a1b2c3d4
 ```
 
-`mode` is `fresh`, `deliver` or `resume`. `reason` is `prefix` for the two continuing modes and one of the reasons above for `fresh`. `from` appears only on `deliver` and `resume` and is the number of entries the session had already seen. `session` is the last eight characters of the dsh session id. The line carries no message text and no Claude Code session id. Calls that offer no tools, and calls that name a purpose, do not log.
+`mode` is `fresh`, `deliver` or `resume`. `reason` is `prefix` for the two continuing modes, `rewind` for a resume at the last clean reply, and one of the reasons above for `fresh`. `from` appears only on `deliver` and `resume` and is the number of entries the session had already seen. `session` is the last eight characters of the dsh session id. The line carries no message text and no Claude Code session id. Calls that offer no tools, and calls that name a purpose, do not log.
 
 ## What the model sees
 

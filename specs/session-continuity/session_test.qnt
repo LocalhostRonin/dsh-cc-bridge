@@ -1,6 +1,7 @@
 // Three breaks of the old designs as fixed traces, plus the injected-entry witness.
-// Each module repeats the same traces against one DESIGN. Run: quint test session_test.qnt --main=<old1_test|old2_test|old3_test|new4_test|mut8_test>
+// Each module repeats the same traces against one DESIGN. Run: quint test session_test.qnt --main=<old1_test|old2_test|old3_test|new4_test|mut8_test|new9_test|mut10_test|mut11_test>
 // new4_test also holds the queue-channel traces (ack, no ack, after-turn write, several queued, abort).
+// new9_test holds the retry traces: a failed request the host asks for again.
 
 module old1_test {
   import session(DESIGN = 1).* from "./session"
@@ -324,4 +325,71 @@ module mut8_test {
     .expect(not(RECORD_EXACT) and not(NO_STRAY_TURN) and planNow.mode == Push)
   run m8_unacked_pushes_into_queue = injectedMidTurn.then(finish(0, Set())).then(userMsg)
     .expect(not(NO_STRAY_TURN) and planNow.mode == Push)
+}
+
+module new9_test {
+  import session(DESIGN = 9).* from "./session"
+
+  // the first turn fails: there is no clean reply to rewind to, so the retry starts fresh
+  run firstTurnFails = init.then(userMsg).then(begin).then(failRetryable(true)).then(begin)
+  run first_turn_retry_fresh = firstTurnFails.expect(ALL and s.fl.mode == Fresh and wFailForgot)
+
+  // a clean turn, then a resumed turn whose prompt CC stored before the request failed
+  run resumedTurnFails =
+    init.then(userMsg).then(begin).then(finish(0, Set()))
+      .then(userMsg).then(begin).then(ack(0)).then(failRetryable(false))
+  run retry_rewinds = resumedTurnFails.then(begin).expect(ALL and s.g.last == "rewind")
+  run retry_rewinds_after_partial =
+    init.then(userMsg).then(begin).then(finish(0, Set()))
+      .then(userMsg).then(begin).then(ack(0)).then(failRetryable(true)).then(begin)
+      .expect(ALL and s.g.last == "rewind")
+  // the request failed before CC echoed the prompt
+  run retry_rewinds_unechoed =
+    init.then(userMsg).then(begin).then(finish(0, Set()))
+      .then(userMsg).then(begin).then(failRetryable(false)).then(begin)
+      .expect(ALL and s.g.last == "rewind")
+  // two failures in a row, then success: the next turn is a plain resume of the same session
+  run twice_then_plain_resume =
+    resumedTurnFails.then(begin).then(ack(0)).then(failRetryable(true)).then(begin)
+      .then(ack(0)).then(finish(0, Set())).then(userMsg).then(childExit(1, false)).then(begin)
+      .expect(ALL and s.g.last == "resume" and s.fl.cc == 1)
+  // the host adds runtime context before it asks again
+  run retry_with_injected_context =
+    resumedTurnFails.then(inject).then(begin).expect(ALL and s.g.last == "rewind")
+  // a tool round fails on delivery: the retry rewinds past the call and restates call and result
+  run toolRoundFails =
+    init.then(userMsg).then(begin).then(finish(0, Set()))
+      .then(userMsg).then(begin).then(ack(0)).then(finish(1, Set())).then(hostRunsTools(false))
+      .then(begin).then(failRetryable(false))
+  run tool_round_retry_rewinds = toolRoundFails.then(begin).expect(ALL and s.g.last == "rewind-tools")
+  // compaction between the failure and the retry: the clean prefix is gone
+  run compaction_after_failure_fresh =
+    resumedTurnFails.then(compaction(2)).then(begin).expect(ALL and s.fl.mode == Fresh)
+  // the retry is aborted: the record is untrusted, so the next call starts fresh
+  run aborted_retry_fresh =
+    resumedTurnFails.then(begin).then(abortFlight(true)).then(userMsg).expect(ALL and planNow.mode == Fresh)
+  run restart_after_failure_fresh =
+    resumedTurnFails.then(restart(false)).then(begin).expect(ALL and s.fl.mode == Fresh)
+  run transcript_lost_after_failure =
+    resumedTurnFails.then(transcriptLost(1)).then(begin).expect(ALL and s.g.fired.contains("miss-fallback"))
+}
+
+module mut10_test {
+  import session(DESIGN = 10).* from "./session"
+
+  // a plain resume keeps the failed turn in the CC session, so its prompt arrives twice
+  run m10_plain_resume_duplicates =
+    init.then(userMsg).then(begin).then(finish(0, Set()))
+      .then(userMsg).then(begin).then(ack(0)).then(failRetryable(false)).then(begin)
+      .expect(not(SEEN_MATCHES))
+}
+
+module mut11_test {
+  import session(DESIGN = 11).* from "./session"
+
+  // the CC session is rewound but the record still counts the failed prompt as seen, so it is lost
+  run m11_stale_record_drops_prompt =
+    init.then(userMsg).then(begin).then(finish(0, Set()))
+      .then(userMsg).then(begin).then(ack(0)).then(failRetryable(false)).then(inject).then(begin)
+      .expect(not(SEEN_MATCHES))
 }

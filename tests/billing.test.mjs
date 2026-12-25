@@ -66,8 +66,13 @@ const CLASSIFICATIONS = [
   ['rejected while Extra Usage is at its warning level', { status: 'rejected', overageStatus: 'allowed_warning' }, 'would-bill'],
   ['rejected, Extra Usage out of credits', { status: 'rejected', overageStatus: 'rejected', overageDisabledReason: 'out_of_credits', resetsAt: PLAN_RESET }, 'exhausted'],
   ['rejected, Extra Usage disabled by the org', { status: 'rejected', overageStatus: 'rejected', overageDisabledReason: 'org_level_disabled' }, 'exhausted'],
-  ['rejected with no overage fields at all', { status: 'rejected' }, 'exhausted'],
-  ['rejected, overage fields present but false', { status: 'rejected', isUsingOverage: false, overageInUse: false }, 'exhausted'],
+  // A 429 is the plan's limit only when the CLI names the window or the overage state. One that names neither is a
+  // temporary rate limit: CLI 2.1.354 words it "not your usage limit" and reports it as below, so the failed result
+  // that follows decides, and dsh may retry it.
+  ['2.1.354, a temporary 429 that names no limit', { status: 'rejected', isUsingOverage: false }, 'plan'],
+  ['2.1.354, a temporary 429 that states only a reset time', { status: 'rejected', resetsAt: PLAN_RESET, isUsingOverage: false }, 'plan'],
+  ['2.1.354, a limit that names its window and nothing about overage', { status: 'rejected', rateLimitType: 'five_hour', isUsingOverage: false }, 'exhausted'],
+  ['2.1.354, a limit that states only the overage as rejected', { status: 'rejected', overageStatus: 'rejected', isUsingOverage: false }, 'exhausted'],
   ['the CLI, plan control: allowed, claim five_hour, Extra Usage switched on', { status: 'allowed', resetsAt: SHAPE_RESET, unifiedRateLimitFallbackAvailable: false, rateLimitType: 'five_hour', overageStatus: 'allowed', isUsingOverage: false }, 'plan'],
   ['the CLI, allowed window with an overage claim', { status: 'allowed', resetsAt: SHAPE_RESET, unifiedRateLimitFallbackAvailable: false, rateLimitType: 'overage', overageStatus: 'allowed', isUsingOverage: false }, 'billed'],
   ['the CLI, overage claim with no overage-status header', { status: 'allowed', resetsAt: SHAPE_RESET, unifiedRateLimitFallbackAvailable: false, rateLimitType: 'overage', isUsingOverage: false }, 'billed'],

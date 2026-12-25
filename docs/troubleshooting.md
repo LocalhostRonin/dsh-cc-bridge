@@ -6,13 +6,14 @@ Start with the error code. The bridge raises every failure as a dsh error with a
 |---|---|
 | `AUTH` | [Not signed in](#not-signed-in) |
 | `UNKNOWN` with HTTP 404 | [Model not available](#model-not-available) |
-| `UNKNOWN` with HTTP 429 or 5xx | [Rate limits and overload](#rate-limits-and-overload) |
+| `RATE_LIMIT`, `SERVER` | [Rate limits and overload](#rate-limits-and-overload) |
+| `INVALID_REQUEST` with HTTP 400 | [Rejected requests](#rejected-requests) |
 | `QUOTA` | [QUOTA](#quota) |
 | `UNSUPPORTED_REASONING_EFFORT` | [UNSUPPORTED_REASONING_EFFORT](#unsupported_reasoning_effort) |
 | `IMAGE_OFFLOAD_REQUIRED`, `UNSUPPORTED_CONTENT` | [Images](#images) |
 | `CONTEXT_WINDOW_EXCEEDED` | [Context window](#context-window) |
 | `STREAM_CLOSED` | [STREAM_CLOSED](#stream_closed) |
-| `MALFORMED_RESPONSE`, `INVALID_REQUEST` | [Tool errors](#tool-errors) |
+| `MALFORMED_RESPONSE`, `INVALID_REQUEST` with no status | [Tool errors](#tool-errors) |
 
 ## Not signed in
 
@@ -38,12 +39,25 @@ The bridge passes a model id it does not list straight to the CLI, so a typo, a 
 
 ## Rate limits and overload
 
-An HTTP 429, or a 5xx or "overloaded" failure from Claude's API, comes back with the code `UNKNOWN` and a message that begins:
+An HTTP 429 from Claude's API comes back as `RATE_LIMIT`, and a 5xx or "overloaded" failure as `SERVER`. The messages begin:
 
-- `Claude's API rate limited the request, and the bridge does not retry it (HTTP 429)`
-- `Claude's API was overloaded or failing, and the bridge does not retry it`
+- `Claude's API rate limited the request (HTTP 429)`
+- `Claude's API was overloaded or failing`, followed by the status when the CLI reported one
 
-The bridge never retries a result. dsh decides what to retry from the error code, and its default policy retries only some codes (among them `RATE_LIMIT`, `SERVER`, `TIMEOUT` and `TRANSPORT`). These failures carry `UNKNOWN`, so dsh does not retry them either. Send the message again after a short wait.
+A plan limit is not one of these: it comes back as [`QUOTA`](#quota) and is not retried.
+
+Two programs retry before you see the error:
+
+1. Claude Code sends the request again itself. Measured with CLI 2.1.354 against a stand-in API: ten retries over about three minutes for a 500, a 529, or a 429 that names no plan limit.
+2. dsh then runs the whole request again for `RATE_LIMIT` and `SERVER`. Its default policy does so up to five times, waiting from half a second up to ten seconds in between. Each time Claude Code starts its own retries over.
+
+So a failure that does not clear can take about 18 minutes and up to 66 requests before the turn fails. Cancelling the turn stops it. To fail sooner, set `CLAUDE_CODE_MAX_RETRIES` to a smaller number in the environment dsh runs in; Claude Code reads it.
+
+A request dsh runs again continues the same Claude Code session, and what you sent is not repeated in it. See [how it works](how-it-works.md#a-request-dsh-runs-again).
+
+## Rejected requests
+
+An HTTP 400 comes back as `INVALID_REQUEST`, with a message beginning `Claude's API rejected the request as invalid (HTTP 400)` and then the CLI's own text. dsh does not retry it; Claude Code may send it a few times within a second before giving up. A 400 whose text says the credit balance is too low is [`QUOTA`](#quota) instead, and one that says the prompt is too long is [`CONTEXT_WINDOW_EXCEEDED`](#context-window).
 
 ## QUOTA
 
@@ -104,7 +118,7 @@ Both are codes dsh defines, and dsh's own DeepSeek provider raises the same code
 
 ## Other failures
 
-Other CLI failures come back as `UNKNOWN`. For a CLI error result, the message includes the CLI's own text, shortened to 400 characters. This includes a CLI that stopped for its own reasons (for example `error_max_turns`), and an HTTP 400 for a rejected request.
+Other CLI failures come back as `UNKNOWN`. For a CLI error result, the message includes the CLI's own text, shortened to 400 characters. This includes a CLI that stopped for its own reasons (for example `error_max_turns`), and an HTTP 413 for a request that is too large.
 
 The bridge also returns `UNKNOWN` if a standalone request tries to call a tool when none were offered, or if the SDK result does not establish completion. If the result says the model reached its output token limit, the bridge reports `max-tokens` to dsh rather than a normal stop.
 

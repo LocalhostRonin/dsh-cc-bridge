@@ -13,6 +13,10 @@
 //   6 NEW mutant      parked delivery without the prefix check (OLD-style resultsFor)
 //   7 NEW mutant      on an untaken result, restart fresh after output was streamed
 //   8 NEW mutant      records a user-role entry when it is written to the CLI input, not on its replay ack
+//   9 NEW + retry     after a failure the host retries: rewind the CC session to the last clean reply
+//                     (--resume-session-at) and restate everything the history holds after it
+//  10 retry mutant    keeps the record but resumes plainly: the CC session still holds the failed turn
+//  11 retry mutant    rewinds the CC session but keeps the failed turn's entries in the record
 //
 // NEW channel: user-role entries are written into the CLI's input stream
 // (priority 'next'); the CLI queues them and absorbs them into its next request, mid-turn right
@@ -20,6 +24,10 @@
 // (isReplay). An entry enters R only on that echo (action ack). No echo by the next
 // message_start/result (finish) = untaken: the record is deleted. A queued entry the CLI never
 // echoed may still be absorbed later (lateAbsorb, possibly as a turn of its own) or never (queueLost).
+//
+// RETRY channel (DESIGN >= 9): a failed request leaves the CC transcript holding the turn's input,
+// maybe part of a reply, and an error entry E. mark is how much of the transcript the last clean
+// reply closed; rewinding keeps that much. The bridge keeps the matching record as anchor.
 //
 // Entries are abstract: (kind, id, version). A rewrite bumps the version; a CC-written
 // tool result (the CLI answered the call itself) has version 1, host results start at 0.
@@ -29,18 +37,19 @@
 module session {
   const DESIGN: int
 
-  type Kind = U | I | A | T | S | P | X
+  type Kind = U | I | A | T | S | P | X | E
   type Entry = { k: Kind, n: int, v: int, calls: List[int] }
   // queued: written to the CLI input, not absorbed yet; stray: the CLI ran a turn no stream() call asked for
   type CC = { seen: List[Entry], alive: bool, onDisk: bool, calls: List[int], own: Set[int], purpose: bool,
-              queued: List[Entry], stray: bool }
-  type Mode = Fresh | Resume | Push | Deliver | Miss
+              queued: List[Entry], stray: bool, mark: int }
+  type Mode = Fresh | Resume | Push | Deliver | Rewind | Miss
   type Plan = { mode: Mode, cc: int, k: int }
   type Bridge = {
     ptrOn: bool, ptrCC: int, ptr: List[Entry],
     live: bool, liveCC: int, shown: List[Entry], expected: Set[int], handed: Set[int],
     recOn: bool, recCC: int, rec: List[Entry], parked: bool, expect: Set[int],
     sentExpect: Set[int], ownSeen: Set[int], tainted: bool, awaitAck: List[Entry],
+    anchorOn: bool, anchor: List[Entry], rewind: bool,
   }
   type Flight = { on: bool, cc: int, mode: Mode }
   type Ghost = {
@@ -95,7 +104,7 @@ module session {
       if (cc.own.contains(c)) acc.append({ k: T, n: c, v: 1, calls: List() })
       else acc.concat(hostTs.select(e => e.n == c)))
   pure val noCC: CC = { seen: List(), alive: false, onDisk: false, calls: List(), own: Set(), purpose: false,
-                        queued: List(), stray: false }
+                        queued: List(), stray: false, mark: 0 }
   // a dead process takes its input queue with it
   pure def dead(cc: CC): CC = { ...cc, alive: false, queued: List() }
 
@@ -125,7 +134,12 @@ module session {
     val br = s.br
     val usable = br.recOn and not(br.tainted) and isPrefix(canon(br.rec), canon(s.h))
     val newE = s.h.slice(br.rec.length(), s.h.length())
-    if (d == 6 and br.recOn and br.parked and alive(s, br.recCC) and resultsFor(s.h, br.expect).length() > 0)
+    if (br.rewind)
+      (if (usable and newE.length() > 0)
+         (if (ccOf(s, br.recCC).onDisk) { mode: Rewind, cc: br.recCC, k: br.rec.length() }
+          else { mode: Miss, cc: 0, k: 0 })
+       else { mode: Fresh, cc: 0, k: 0 })
+    else if (d == 6 and br.recOn and br.parked and alive(s, br.recCC) and resultsFor(s.h, br.expect).length() > 0)
       { mode: Deliver, cc: br.recCC, k: lastA(s.h) + 1 }
     else if (d != 6 and usable and br.parked and alive(s, br.recCC) and parkedOk(newE, br.expect)
              and br.expect.intersect(br.ownSeen) == Set())
@@ -138,7 +152,11 @@ module session {
   }
 
   pure def plan(d: int, s: Sys): Plan = if (d <= 3) planOld(s) else planNew(d, s)
-  pure def sendsInto(p: Plan): bool = p.mode == Resume or p.mode == Push or p.mode == Deliver
+  pure def sendsInto(p: Plan): bool =
+    p.mode == Resume or p.mode == Push or p.mode == Deliver or p.mode == Rewind
+  // the transcript the next request would carry: all of it, or what a rewind keeps
+  pure def heldBy(d: int, cc: CC, rewinding: bool): List[Entry] =
+    if (rewinding and d != 10) cc.seen.slice(0, cc.mark) else cc.seen
 
   // ---------- transitions (pure) ----------
   pure def fire(g: Ghost, name: str): Ghost = { ...g, fired: g.fired.union(Set(name)), last: name }
@@ -154,17 +172,20 @@ module session {
       { ...s.br, ptrOn: false, live: false, shown: s.h, expected: Set(), handed: Set() }
     else
       { ...s.br, recOn: true, recCC: c, rec: s.h, parked: false, expect: Set(),
-        sentExpect: Set(), ownSeen: Set(), tainted: false, awaitAck: List() }
+        sentExpect: Set(), ownSeen: Set(), tainted: false, awaitAck: List(),
+        anchorOn: false, anchor: List(), rewind: false }
     { ...s, ccs: ccs1, br: br1, fl: { on: true, cc: c, mode: Fresh }, nextCC: c + 1,
       g: fire({ ...s.g, nUsers: 0, ackedInj: false }, "fresh") }
   }
 
   pure def beginSend(d: int, s: Sys, p: Plan): Sys = {
     val c = p.cc
-    val cc0 = ccOf(s, c)
+    val cc0 = { ...ccOf(s, c), seen: heldBy(d, ccOf(s, c), p.mode == Rewind) }
     val newE = s.h.slice(p.k, s.h.length())
-    val ts = newE.select(e => e.k == T)
-    val users = newE.select(e => isUserRole(e))
+    val restated = p.mode == Rewind
+    val ts = if (restated) List() else newE.select(e => e.k == T)
+    // a rewound session holds nothing past the mark, so replies and results go in with the user entries
+    val users = if (restated) newE else newE.select(e => isUserRole(e))
     // NEW: user-role entries go into the CLI input queue and reach CC.seen only when absorbed (ack);
     // OLD: resume prompt, seen at once (an OLD delivery never carries user-role entries)
     val queue = d >= 4
@@ -185,13 +206,16 @@ module session {
         { ...s.br, ptrOn: false, live: false, shown: s.h, expected: Set(), handed: Set() }
       else
         { ...s.br, rec: s.br.rec.concat(if (d == 8) newE else ts), parked: false, expect: Set(),
-          sentExpect: if (p.mode == Deliver) s.br.expect else Set(), ownSeen: Set(), awaitAck: users }
+          sentExpect: if (p.mode == Deliver) s.br.expect else Set(), ownSeen: Set(), awaitAck: users,
+          rewind: false }
     val g0 = { ...s.g, badSend: bad,
                resumedAcross: s.g.resumedAcross or p.mode == Resume or p.mode == Push,
                delivered: s.g.delivered or p.mode == Deliver,
                nUsers: users.length(), ackedInj: false }
     val g1 = if (p.mode == Deliver and users.length() >= 2) fire(g0, "several-queued") else g0
-    val name = if (p.mode == Deliver) "deliver" else if (p.mode == Push) "push" else "resume"
+    val name = if (p.mode == Deliver) "deliver" else if (p.mode == Push) "push"
+      else if (p.mode == Rewind) (if (newE.select(e => e.k == T) == List()) "rewind" else "rewind-tools")
+      else "resume"
     { ...s, ccs: ccs1, br: br1, fl: { on: true, cc: c, mode: p.mode }, g: fire(g1, name) }
   }
 
@@ -253,10 +277,14 @@ module session {
         // a written entry not echoed by the first message_start/result is untaken
         val unacked = d != 8 and s.br.awaitAck != List()
         val tainted1 = s.br.tainted or untaken != Set() or unacked
+        val closes = d >= 9 and not(parks) and not(tainted1)
         val br1 = { ...s.br, rec: s.br.rec.append(a), parked: parks, expect: setOf(calls),
-                    sentExpect: Set(), ownSeen: Set(), tainted: tainted1, awaitAck: List() }
+                    sentExpect: Set(), ownSeen: Set(), tainted: tainted1, awaitAck: List(),
+                    anchorOn: closes or (s.br.anchorOn and not(tainted1)),
+                    anchor: if (closes) s.br.rec.append(a) else s.br.anchor }
+        val ccs3 = if (closes) ccs1.set(c, { ...ccs1.get(c), mark: ccs1.get(c).seen.length() }) else ccs1
         val g1 = { ...s.g, injSame: s.g.injSame or (s.fl.mode == Deliver and s.g.ackedInj and not(tainted1)) }
-        { ...s, h: h1, ccs: ccs1, br: br1, fl: fl0, nextN: s.nextN + 3,
+        { ...s, h: h1, ccs: ccs3, br: br1, fl: fl0, nextN: s.nextN + 3,
           g: fire(g1, if (untaken != Set()) "finish-untaken" else if (unacked) "finish-unacked" else "finish") }
       }
     }
@@ -275,10 +303,23 @@ module session {
       fl: { on: false, cc: 0, mode: Fresh }, nextN: s.nextN + 1, g: fire(g0, name) }
   }
 
+  // the request failed with a code the host retries; the history gains no reply
+  pure def failFlight(d: int, s: Sys, partial: bool): Sys = {
+    val c = s.fl.cc
+    val cc0 = ccOf(s, c)
+    val seen1 = (if (partial) cc0.seen.append(entry(P, s.nextN)) else cc0.seen).append(entry(E, s.nextN))
+    val br1 = if (s.br.anchorOn)
+        { ...s.br, rec: if (d == 11) s.br.rec else s.br.anchor, parked: false, expect: Set(),
+          sentExpect: Set(), ownSeen: Set(), tainted: false, awaitAck: List(), rewind: true }
+      else { ...s.br, recOn: false, awaitAck: List() }
+    { ...s, ccs: s.ccs.set(c, dead({ ...cc0, seen: seen1 })), br: br1, fl: { on: false, cc: 0, mode: Fresh },
+      nextN: s.nextN + 1, g: fire(s.g, if (s.br.anchorOn) "fail-kept" else "fail-forgot") }
+  }
+
   pure val initBridge: Bridge = {
     ptrOn: false, ptrCC: 0, ptr: List(), live: false, liveCC: 0, shown: List(), expected: Set(), handed: Set(),
     recOn: false, recCC: 0, rec: List(), parked: false, expect: Set(), sentExpect: Set(), ownSeen: Set(),
-    tainted: false, awaitAck: List(),
+    tainted: false, awaitAck: List(), anchorOn: false, anchor: List(), rewind: false,
   }
 
   // ---------- actions ----------
@@ -352,6 +393,11 @@ module session {
     }
   }
 
+  // only the retry designs: before them a failed turn drops the record, which abortFlight covers
+  action failRetryable(partial: bool): bool = all {
+    DESIGN >= 9, s.fl.on, alive(s, s.fl.cc), s' = failFlight(DESIGN, s, partial),
+  }
+
   action abortFlight(partial: bool): bool = all { s.fl.on, s' = cutFlight(DESIGN, s, partial, "abort-flight") }
 
   // a second stream() on the same key supersedes the running one (claim/redeem)
@@ -423,8 +469,18 @@ module session {
       begin, finish(nCalls, ownIdx), userMsg, inject, hostRunsTools(swap), hostAbortParked,
       abortFlight(partial), supersede(partial), childExit(c, partial), compaction(i), rewrite(i),
       branch(i), restart(partial), purposeCall, transcriptLost(c), observeOwn(oc),
-      ack(j), lateAbsorb(c, partial), queueLost(c),
+      ack(j), lateAbsorb(c, partial), queueLost(c), failRetryable(partial),
     }
+  }
+
+  // a narrower walk for the retry designs, so that more traces reach a rewind, with and without a tool round
+  action retryStep = {
+    nondet nCalls = 0.to(2).oneOf()
+    nondet partial = Set(true, false).oneOf()
+    nondet swap = Set(true, false).oneOf()
+    nondet i = 0.to(MAXH).oneOf()
+    nondet j = 0.to(2).oneOf()
+    any { begin, finish(nCalls, Set()), userMsg, inject, hostRunsTools(swap), ack(j), compaction(i), failRetryable(partial) }
   }
 
   // ---------- properties ----------
@@ -437,12 +493,13 @@ module session {
   val NO_LOST_RESULT: bool =
     (not(s.fl.on) and callable(s.h) and sendsInto(planNow)) implies
       s.h.slice(0, planNow.k).select(e => e.k == T)
-        .foldl(true, (ok, e) => ok and inList(e, ccOf(s, planNow.cc).seen))
+        .foldl(true, (ok, e) => ok and inList(e, heldBy(DESIGN, ccOf(s, planNow.cc), planNow.mode == Rewind)))
 
   // the record the bridge keeps (OLD pointer, NEW R) equals what its CC session saw
   val RECORD_EXACT: bool = not(s.fl.on) implies (
     if (DESIGN <= 3) (s.br.ptrOn implies canon(s.br.ptr) == canon(ccOf(s, s.br.ptrCC).seen))
-    else ((s.br.recOn and not(s.br.tainted)) implies canon(s.br.rec) == canon(ccOf(s, s.br.recCC).seen)))
+    else ((s.br.recOn and not(s.br.tainted)) implies
+      canon(s.br.rec) == canon(heldBy(DESIGN, ccOf(s, s.br.recCC), s.br.rewind))))
 
   val NO_SEND_AFTER_OUTPUT_ON_FALLBACK: bool = not(s.g.fallbackAfterOutput)
 
@@ -485,6 +542,10 @@ module session {
   val wLateNewTurn: bool = s.g.fired.contains("late-new-turn")
   val wQueueLost: bool = s.g.fired.contains("queue-lost")
   val wCutWithQueue: bool = s.g.fired.contains("cut-with-queue")
+  val wFailKept: bool = s.g.fired.contains("fail-kept")
+  val wFailForgot: bool = s.g.fired.contains("fail-forgot")
+  val wRewind: bool = s.g.fired.contains("rewind")
+  val wRewindTools: bool = s.g.fired.contains("rewind-tools")
 }
 
 module old1 { import session(DESIGN = 1).* }
@@ -495,3 +556,6 @@ module mut5 { import session(DESIGN = 5).* }
 module mut6 { import session(DESIGN = 6).* }
 module mut7 { import session(DESIGN = 7).* }
 module mut8 { import session(DESIGN = 8).* }
+module new9 { import session(DESIGN = 9).* }
+module mut10 { import session(DESIGN = 10).* }
+module mut11 { import session(DESIGN = 11).* }

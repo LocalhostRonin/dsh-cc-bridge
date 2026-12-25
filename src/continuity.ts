@@ -47,6 +47,12 @@ export type RecordState =
   | { readonly kind: 'running' }
   | { readonly kind: 'idle' }
   | { readonly kind: 'parked'; readonly calls: readonly string[] }
+  | { readonly kind: 'rewound'; readonly at: string; readonly cliSession: string }
+
+export interface Anchor {
+  readonly at: string
+  readonly seen: number
+}
 
 export interface SessionRecord {
   readonly fingerprint: Fingerprint
@@ -55,7 +61,9 @@ export interface SessionRecord {
   readonly seen: Seen[]
   state: RecordState
   sentCalls: readonly string[]
-  readonly awaitAck: Map<string, readonly UserEntry[]>
+  readonly awaitAck: Map<string, readonly Entry[]>
+  reply: string | undefined
+  anchor: Anchor | undefined
 }
 
 export type FreshReason =
@@ -76,13 +84,14 @@ export interface DeliverPlan {
   readonly users: readonly UserEntry[]
 }
 
-export interface ResumePlan {
+export type ResumePlan = {
   readonly mode: 'resume'
-  readonly reason: 'prefix'
   readonly record: SessionRecord
   readonly cliSession: string
-  readonly users: readonly UserEntry[]
-}
+} & (
+  | { readonly reason: 'prefix'; readonly users: readonly UserEntry[] }
+  | { readonly reason: 'rewind'; readonly at: string; readonly entries: readonly Entry[] }
+)
 
 export type Plan = FreshPlan | DeliverPlan | ResumePlan
 
@@ -161,6 +170,24 @@ const idlePlan = (record: SessionRecord, added: readonly Entry[]): Plan => {
   return { mode: 'resume', reason: 'prefix', record, cliSession: record.cliSession, users: added }
 }
 
+export const rewound = (record: SessionRecord): SessionRecord | undefined => {
+  const { anchor, cliSession } = record
+  if (anchor === undefined || cliSession === undefined) return undefined
+  return {
+    ...record,
+    seen: record.seen.slice(0, anchor.seen),
+    state: { kind: 'rewound', at: anchor.at, cliSession },
+    sentCalls: [],
+    awaitAck: new Map(),
+  }
+}
+
+const rewoundPlan = (
+  record: SessionRecord, { at, cliSession }: Extract<RecordState, { kind: 'rewound' }>, added: readonly Entry[],
+): Plan => added.length === 0
+  ? fresh('tail-empty')
+  : { mode: 'resume', reason: 'rewind', record, cliSession, at, entries: added }
+
 export const planFor = (
   record: SessionRecord | undefined, fingerprint: Fingerprint, entries: readonly Entry[],
 ): Plan => {
@@ -171,7 +198,11 @@ export const planFor = (
   const diverged = divergence(record.seen, entries)
   if (diverged !== -1) return fresh(`chain-mismatch:${diverged}`)
   const added = entries.slice(record.seen.length)
-  return record.state.kind === 'parked' ? parkedPlan(record, record.state.calls, added) : idlePlan(record, added)
+  switch (record.state.kind) {
+    case 'parked': return parkedPlan(record, record.state.calls, added)
+    case 'rewound': return rewoundPlan(record, record.state, added)
+    case 'idle': return idlePlan(record, added)
+  }
 }
 
 export const describePlan = (plan: Plan, key: string): string =>
@@ -198,6 +229,12 @@ export const replayedUuid = (message: unknown): string | undefined => {
   return echo['type'] === 'user' && echo['isReplay'] === true && typeof uuid === 'string' ? uuid : undefined
 }
 
+export const replyUuid = (message: unknown): string | undefined => {
+  const reply = fieldsOf(message)
+  const uuid = reply['uuid']
+  return reply['type'] === 'assistant' && typeof uuid === 'string' ? uuid : undefined
+}
+
 export const answeredCalls = (message: unknown): string[] => {
   const user = fieldsOf(message)
   if (user['type'] !== 'user') return []
@@ -209,13 +246,13 @@ export const answeredCalls = (message: unknown): string[] => {
   })
 }
 
-const NO_SESSION = /No conversation found with session ID/
+const NOT_FOUND = /No conversation found with session ID|No message found with message\.uuid of:/
 
 export const isResumeMiss = (message: unknown): boolean => {
   const result = fieldsOf(message)
   if (result['type'] !== 'result' || result['subtype'] !== 'error_during_execution' || result['is_error'] !== true) return false
   const { errors } = result
-  return Array.isArray(errors) && errors.some(error => typeof error === 'string' && NO_SESSION.test(error))
+  return Array.isArray(errors) && errors.some(error => typeof error === 'string' && NOT_FOUND.test(error))
 }
 
 export class ResumeMiss extends Error {

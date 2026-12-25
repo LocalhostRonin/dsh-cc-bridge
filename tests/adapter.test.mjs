@@ -1491,14 +1491,14 @@ const assertFailed = ({ chunks, error, round }, code, words) => {
 
 /** One row per class of failed result: what the CLI sends, the code the harness gets, a word the message keeps, and the HTTP status the error carries. */
 const FAILED_RESULTS = [
-  ['a 429 rate limit', failedResult('Request rejected (429) · this may be a temporary capacity issue', 429), 'UNKNOWN', /temporary capacity issue/, 429],
-  ['a 529 overload', failedResult('API Error: Repeated 529 Overloaded errors · check status.anthropic.com', 529), 'UNKNOWN', /529 Overloaded/, 529],
-  ['a 500', failedResult('API Error: 500 Internal server error', 500), 'UNKNOWN', /Internal server error/, 500],
+  ['a 429 rate limit', failedResult('Request rejected (429) · this may be a temporary capacity issue', 429), 'RATE_LIMIT', /temporary capacity issue/, 429],
+  ['a 529 overload', failedResult('API Error: Repeated 529 Overloaded errors · check status.anthropic.com', 529), 'SERVER', /529 Overloaded/, 529],
+  ['a 500', failedResult('API Error: 500 Internal server error', 500), 'SERVER', /Internal server error/, 500],
   ['a prompt that is too long', failedResult('Prompt is too long', 400), 'CONTEXT_WINDOW_EXCEEDED', /Prompt is too long/, 400],
   ['the model reaching its context window limit', failedResult('API Error: The model has reached its context window limit.', null), 'CONTEXT_WINDOW_EXCEEDED', /context window limit/, undefined],
   ['an invalid key', failedResult('Invalid API key · Please run /login', 401), 'AUTH', /Please run \/login/, 401],
   ['an exhausted usage limit', failedResult("You've hit your weekly limit · resets 3pm", 429), QUOTA_EXCEEDED_CODE, /hit your weekly limit/, 429],
-  ['a rejected request', failedResult('API Error: 400 invalid_request_error: messages.0: bad', 400), 'UNKNOWN', /invalid_request_error/, 400],
+  ['a rejected request', failedResult('API Error: 400 invalid_request_error: messages.0: bad', 400), 'INVALID_REQUEST', /invalid_request_error/, 400],
   ['max turns', stoppedResult('error_max_turns'), 'UNKNOWN', /error_max_turns/, undefined],
   ['an execution error', stoppedResult('error_during_execution', ['the child crashed']), 'UNKNOWN', /the child crashed/, undefined],
 ]
@@ -1508,16 +1508,17 @@ for (const [name, result, code, words, status] of FAILED_RESULTS) {
     const failed = await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushMessage(result))
     assertFailed(failed, code, words)
     assert.equal(failed.error.failure.status, status)
-    assert.ok(!RETRYABLE.includes(code), `${code} is retried by default`)
   })
 }
 
-test('a subscriber 429 is not described as retried by the CLI, which 2.1.141 never does for it', async () => {
-  const failed = await runTurn(new ClaudeBridgeAdapter({}), fake => fake.pushMessage(
-    failedResult('API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited', 429),
-  ))
-  assertFailed(failed, 'UNKNOWN', /temporarily limiting requests/)
-  assert.doesNotMatch(failed.error.message, /own retries|already retried|retries ran out/i)
+test('a temporary 429, which CLI 2.1.354 also reports as a rejected limit that names none, is a rate limit and not the plan\'s', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const failed = await runTurn(adapter, fake => {
+    fake.pushMessage(rateLimit({ status: 'rejected', isUsingOverage: false }))
+    fake.pushMessage(failedResult('API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited', 429))
+  })
+  assertFailed(failed, 'RATE_LIMIT', /temporarily limiting requests/)
+  assertFinished(await runTurn(adapter, fake => reply(fake, 'back again')), 'back again')
 })
 
 test('a failed result after some text ends the turn with the error, and the text already sent stays sent', async () => {
@@ -1525,7 +1526,7 @@ test('a failed result after some text ends the turn with the error, and the text
     fake.pushText('half an ans')
     fake.pushMessage(failedResult('API Error: Repeated 529 Overloaded errors', 529))
   })
-  assertFailed(failed, 'UNKNOWN', /529 Overloaded/)
+  assertFailed(failed, 'SERVER', /529 Overloaded/)
   assert.ok(failed.chunks.some(chunk => chunk.type === 'text-delta' && chunk.text === 'half an ans'))
 })
 
@@ -1539,7 +1540,7 @@ test('a failed result ends a resumed tool round too, and the parked child is clo
   parked.round.fake.pushMessage(failedResult('API Error: Repeated 529 Overloaded errors', 529))
   parked.round.fake.end()
 
-  assertFailed({ ...(await within(resumed)), round: parked.round }, 'UNKNOWN', /529 Overloaded/)
+  assertFailed({ ...(await within(resumed)), round: parked.round }, 'SERVER', /529 Overloaded/)
   assert.equal(calls.length, 1, 'no second query was started')
 })
 
@@ -1547,7 +1548,7 @@ test('a failed result does not hold later calls: the next one starts its own que
   const adapter = new ClaudeBridgeAdapter({})
   assertFailed(
     await runTurn(adapter, fake => fake.pushMessage(failedResult('Request rejected (429) · capacity', 429))),
-    'UNKNOWN', /capacity/,
+    'RATE_LIMIT', /capacity/,
   )
   assertFinished(await runTurn(adapter, fake => reply(fake, 'back again')), 'back again')
 })
@@ -3598,7 +3599,7 @@ const MISSING = sessionId => stoppedResult('error_during_execution', [`No conver
 
 const ENDINGS = {
   'a host abort mid-reply': (fake, controller) => { fake.pushText('part'); controller.abort(); fake.end() },
-  'an API failure': fake => { fake.pushText('part'); fake.pushMessage(failedResult('API Error: 500 Internal server error', 500)) },
+  'a failure the host does not run again': fake => { fake.pushText('part'); fake.pushMessage(failedResult('API Error: 400 invalid_request_error: messages.0: bad', 400)) },
   'a child that ends without reporting a result': fake => { fake.pushText('part'); fake.end() },
   'a child that crashes': fake => { fake.pushText('part'); fake.crash(new Error('the child exited')) },
   'a completed SDK result whose text hit the model token limit': fake => {
@@ -3787,7 +3788,7 @@ test('a session the CLI no longer has is started afresh in the same call, once, 
 })
 
 test('a fallback that fails fails the call, and no third query follows: the fresh query is not asked to resume anything', async () => {
-  for (const failure of [failedResult('API Error: 500 Internal server error', 500), MISSING(cliSession(1))]) {
+  for (const [failure, code] of [[failedResult('API Error: 500 Internal server error', 500), 'SERVER'], [MISSING(cliSession(1)), 'UNKNOWN']]) {
     calls.length = 0
     const adapter = new ClaudeBridgeAdapter({})
     const first = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(1))
@@ -3798,12 +3799,153 @@ test('a fallback that fails fails the call, and no third query follows: the fres
 
     const { chunks, error } = await within(turn)
     assert.ok(error, 'the call failed')
-    assert.equal(error.code, 'UNKNOWN')
+    assert.equal(error.code, code)
     assert.deepEqual(chunks, [])
     await queriesStarted(4, 50)
     assert.equal(calls.length, 3, 'one fallback, never a loop')
     assert.equal(calls[2].aborted, true)
   }
+})
+
+/*
+ * A request the host runs again. dsh retries a RATE_LIMIT or SERVER failure with the same history, sometimes with more
+ * runtime context. The CLI session still holds the failed turn, so it is taken back to its last clean reply
+ * (`resumeSessionAt`) and given what the history holds after it: the same session, each entry once.
+ */
+
+const OVERLOADED = failedResult('API Error: 529 Overloaded. This is a server-side issue, usually temporary — try again in a moment.', 529)
+const RATE_LIMITED = failedResult('API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited', 429)
+
+const answeredTurn = async (adapter, extra = { messages: [BRIEF, ask('one')] }) => {
+  let replied
+  const turn = await cleanTurn(adapter, extra, cliSession(1), fake => { replied = fake.pushText('two') })
+  return { ...turn, replied }
+}
+
+const failedTurn = async (adapter, messages, result, { say, signal, onceSent } = {}) => {
+  const { turn, round } = startTurn(adapter, { tools: TOOLS, messages, ...(signal === undefined ? {} : { signal }) })
+  round.fake.pushInit(cliSession(1))
+  await echoWritten(round)
+  // The adapter must be waiting on the stream, so that `onceSent` runs before it reads the result.
+  await letPass()
+  say?.(round.fake)
+  round.fake.pushMessage(result)
+  onceSent?.()
+  return { round, ...(await within(turn)) }
+}
+
+const resumedAt = round => [round.options.resume, round.options.resumeSessionAt]
+
+test('after a rate limit the request the host runs again continues the CLI session at its last clean reply, and sends the prompt once', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const first = await answeredTurn(adapter)
+  const history = [BRIEF, ask('one'), first.assistant, ask('three')]
+  assert.equal((await failedTurn(adapter, history, RATE_LIMITED)).error?.code, 'RATE_LIMIT')
+
+  const retry = await cleanTurn(adapter, { messages: history }, cliSession(1), 'four')
+  assert.deepEqual(resumedAt(retry.round), [cliSession(1), first.replied])
+  assert.deepEqual(await writtenTo(retry.round), [['<user>\nthree\n</user>']])
+  assert.equal(lines.at(-1), LOG('resume', 'rewind', 2))
+
+  const next = await cleanTurn(adapter, { messages: [...history, retry.assistant, ask('five')] }, cliSession(1))
+  assert.deepEqual(resumedAt(next.round), [cliSession(1), undefined], 'a session that ended cleanly is resumed whole')
+  assert.deepEqual(await writtenTo(next.round), [['<user>\nfive\n</user>']])
+})
+
+test('a server failure twice running, after text was streamed, goes back to the same reply and takes the context the host added', async () => {
+  const { adapter } = loggedAdapter()
+  const first = await answeredTurn(adapter)
+  const history = [BRIEF, ask('one'), first.assistant, ask('three')]
+  const say = fake => { fake.pushText('half an ans') }
+  assert.equal((await failedTurn(adapter, history, OVERLOADED, { say })).error?.code, 'SERVER')
+  const again = await failedTurn(adapter, [...history, ask('time')], OVERLOADED, { say })
+  assert.deepEqual(resumedAt(again.round), [cliSession(1), first.replied])
+
+  const last = await cleanTurn(adapter, { messages: [...history, ask('time')] }, cliSession(1))
+  assert.deepEqual(resumedAt(last.round), [cliSession(1), first.replied])
+  assert.deepEqual(await writtenTo(last.round), [['<user>\nthree\n</user>', '<user>\ntime\n</user>']])
+})
+
+test('a tool round that fails once its result is delivered is restated after the last clean reply', async () => {
+  const { adapter } = loggedAdapter()
+  const first = await answeredTurn(adapter)
+  const parked = await parkTurn(adapter, { messages: [BRIEF, ask('one'), first.assistant, ask('three')] })
+  const history = answered(parked, answerA)
+  const { closing, asked } = await callAgain(parked, history)
+  await within(Promise.all(asked))
+  parked.round.fake.pushMessage(OVERLOADED)
+  assert.equal((await within(closing)).error?.code, 'SERVER')
+
+  const retry = await cleanTurn(adapter, { messages: history }, cliSession(1))
+  assert.deepEqual(resumedAt(retry.round), [cliSession(1), first.replied])
+  assert.deepEqual(await writtenTo(retry.round), [[conversation(
+    '<user>\nthree\n</user>',
+    '<assistant>\n<tool_call id="toolu_A" name="alpha">{}</tool_call>\n</assistant>',
+    '<tool_result id="toolu_A" status="ok">\nanswer-A\n</tool_result>',
+  )]])
+
+  const next = await cleanTurn(adapter, { messages: [...history, retry.assistant, ask('five')] }, cliSession(1))
+  assert.deepEqual(resumedAt(next.round), [cliSession(1), undefined])
+  assert.deepEqual(await writtenTo(next.round), [['<user>\nfive\n</user>']])
+})
+
+test('a session that no longer holds the reply to go back to is started afresh in the same call', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const first = await answeredTurn(adapter)
+  const history = [BRIEF, ask('one'), first.assistant, ask('three')]
+  await failedTurn(adapter, history, OVERLOADED)
+
+  const { turn, round } = startTurn(adapter, { tools: TOOLS, messages: history })
+  round.fake.pushMessage(stoppedResult('error_during_execution', [`No message found with message.uuid of: ${first.replied}`]))
+  await queriesStarted(4)
+  const fresh = calls.at(-1)
+  assertFresh(fresh, 'the fallback')
+  await finishCall(fresh, { session: cliSession(2) })
+  assert.equal((await within(turn)).error, undefined)
+  assert.deepEqual(lines.slice(-2), [LOG('resume', 'rewind', 2), LOG('fresh', 'miss-fallback')])
+})
+
+test('a failure before any clean reply leaves nothing to go back to, so the request the host runs again starts fresh', async () => {
+  const { adapter, lines } = loggedAdapter()
+  await failedTurn(adapter, [BRIEF, ask('one')], RATE_LIMITED, { say: fake => { fake.pushText('half') } })
+
+  const retry = await cleanTurn(adapter, { messages: [BRIEF, ask('one')] }, cliSession(2))
+  assertFresh(retry.round)
+  assert.equal(lines.at(-1), LOG('fresh', 'no-record'))
+})
+
+test('a failure the host aborted over, after the CLI had sent it, keeps nothing to go back to', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const first = await answeredTurn(adapter)
+  const history = [BRIEF, ask('one'), first.assistant, ask('three')]
+  const controller = new AbortController()
+  const aborted = await failedTurn(adapter, history, OVERLOADED, { signal: controller.signal, onceSent: () => controller.abort() })
+  assert.equal(aborted.error?.name, 'AbortError')
+
+  const after = await cleanTurn(adapter, { messages: [...history, ask('five')] }, cliSession(2))
+  assertFresh(after.round)
+  assert.equal(lines.at(-1), LOG('fresh', 'no-record'))
+})
+
+test('a turn whose last reply carried no message keeps no earlier one to go back to, which would drop the tool result after it', async () => {
+  const { adapter, lines } = loggedAdapter()
+  const { turn, round } = startTurn(adapter, { tools: TOOLS, messages: [BRIEF, ask('one')] })
+  round.fake.pushInit(cliSession(1))
+  await echoWritten(round)
+  round.fake.pushAssistant('calling alpha')
+  round.fake.pushToolCalls(ROUND(['toolu_A']))
+  const parked = { adapter, round, ids: ['toolu_A'], messages: [BRIEF, ask('one')], called: assistantOf((await within(turn)).chunks), client: await clientFor(round) }
+  const history = answered(parked, answerA)
+  const { closing, asked } = await callAgain(parked, history)
+  await within(Promise.all(asked))
+  for (const event of [messageStart({ input_tokens: 1 }), messageDelta({ output_tokens: 1 }), { type: 'message_stop' }]) round.fake.push(event)
+  round.fake.pushClean()
+  assert.equal((await within(closing)).error, undefined)
+
+  await failedTurn(adapter, [...history, ask('five')], OVERLOADED)
+  const retry = await cleanTurn(adapter, { messages: [...history, ask('five')] }, cliSession(2))
+  assertFresh(retry.round)
+  assert.equal(lines.at(-1), LOG('fresh', 'no-record'))
 })
 
 test('a missing session found after the query began to answer is an error, not a reason to start again', async () => {

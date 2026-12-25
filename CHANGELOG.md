@@ -4,6 +4,16 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## Unreleased
 
+### Changed
+
+- Failures from Claude's API now carry the codes dsh's own provider uses: `RATE_LIMIT` for HTTP 429, `SERVER` for a 5xx or an overload, and `INVALID_REQUEST` for HTTP 400. All three were `UNKNOWN`. Usage and credit limits stay `QUOTA` and are not retried.
+- dsh's default policy now runs a `RATE_LIMIT` or `SERVER` failure again, up to five times. Claude Code already retries such a request ten times by itself, so a failure that does not clear can take about 18 minutes and up to 66 requests before the turn fails, where it took about three minutes and 11. Set `CLAUDE_CODE_MAX_RETRIES` in dsh's environment to fail sooner.
+- A request dsh runs again continues the same Claude Code session from its last clean reply, so your message is not in it twice and the tools are not run again.
+
+### Fixed
+
+- A temporary 429 is no longer reported as an exhausted plan limit. Claude Code 2.1.354 marks one as a rejected limit that names no limit, and the bridge ended the turn with `QUOTA`, which dsh does not retry. When the report carried a reset time, the bridge also refused new requests until then.
+
 ## 0.3.2 - 2026-12-22
 
 ### Added

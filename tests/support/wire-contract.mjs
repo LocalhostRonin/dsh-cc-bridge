@@ -45,6 +45,7 @@ export const FIELDS_READ = [
   { read: 'content of a user message', source: 'sdk', carries: message => message.type === 'user', path: ['message', 'content'], kind: 'array' },
   { read: 'isReplay of a replayed user message', source: 'sdk', carries: message => message.type === 'user' && message.isReplay !== undefined, path: ['isReplay'], kind: 'boolean' },
   { read: 'uuid of a replayed user message', source: 'sdk', carries: message => message.type === 'user' && message.isReplay === true, path: ['uuid'], kind: 'string' },
+  { read: 'uuid of an assistant message', source: 'sdk', carries: message => message.type === 'assistant', path: ['uuid'], kind: 'string' },
   { read: 'is_error of a result', source: 'sdk', carries: message => message.type === 'result', path: ['is_error'], kind: 'boolean' },
   { read: 'result text of a result', source: 'sdk', carries: message => message.type === 'result', path: ['result'], kind: 'string' },
   { read: 'terminal_reason of a result', source: 'sdk', carries: message => message.type === 'result', path: ['terminal_reason'], kind: 'string' },
@@ -158,7 +159,7 @@ export const UNRECORDED_CLASSES = [
  * a rate-limit report carries. A stream event, which is most of what the fake sends, must carry every key
  * that all recorded messages of its class carry.
  */
-const PARTIAL_BY_DESIGN = ['result/success', 'rate_limit_event', 'system/init']
+const PARTIAL_BY_DESIGN = ['result/success', 'rate_limit_event', 'system/init', 'assistant']
 
 /** Every way a message can differ from the wire the recordings and typings show: an empty list conforms. */
 export const problemsWith = message => {

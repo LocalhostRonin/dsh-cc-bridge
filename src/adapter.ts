@@ -12,7 +12,8 @@ import { MODELS, offeredEffort, cliModelId, contextWindowFor, inputModalitiesFor
 import { createToolServer } from './tools.ts'
 import { BridgeSession, SessionStore } from './session.ts'
 import {
-  ResumeMiss, answeredCalls, cleanResult, describePlan, fingerprintOf, fresh, initSession, isResumeMiss, planFor, replayedUuid, seenOf,
+  ResumeMiss, answeredCalls, cleanResult, describePlan, fingerprintOf, fresh, initSession, isResumeMiss, planFor, replayedUuid,
+  replyUuid, rewound, seenOf,
 } from './continuity.ts'
 import type {
   DeliverPlan, Entry, Fingerprint, FreshPlan, ResumePlan, SessionRecord, ToolEntry,
@@ -21,7 +22,7 @@ import type { BridgeConfig } from './config.ts'
 import {
   OUT_OF_EXTRA_USAGE_MESSAGE, classifyRateLimit, decide, isOutOfExtraUsage, resetOf, windowModelOf,
 } from './billing.ts'
-import { errorResultOf } from './failure.ts'
+import { errorResultOf, isRetried } from './failure.ts'
 import {
   NO_IMAGES, imageBlocksOf, imagePricing, joinLines, joinParts, mcpContentOf, renderImages, requestTargetFor,
 } from './images.ts'
@@ -484,6 +485,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         },
         ...(effort === undefined ? {} : { effort }),
         ...(resumed === undefined ? {} : { resume: resumed.cliSession }),
+        ...(resumed?.reason === 'rewind' ? { resumeSessionAt: resumed.at } : {}),
         ...(server === undefined ? {} : { mcpServers: { [server.config.name]: server.config } }),
         ...(this.config.pathToClaudeCodeExecutable === undefined
           ? {}
@@ -511,16 +513,26 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
       state: { kind: 'running' },
       sentCalls: [],
       awaitAck: new Map(),
+      reply: undefined,
+      anchor: resumed?.record.anchor,
     }
     const uuid = randomUUID()
-    if (resumed !== undefined) record.awaitAck.set(uuid, resumed.users)
-    const groups = resumed === undefined ? [freshPrompt(conversation)] : resumed.users.map(entry => entry.parts)
+    if (resumed === undefined) {
+      session.input.write(inputMessage([freshPrompt(conversation)], uuid))
+      return record
+    }
+    const unsent = resumed.reason === 'prefix' ? resumed.users : resumed.entries
+    record.awaitAck.set(uuid, unsent)
+    const groups = unsent.every(entry => entry.role === 'user')
+      ? unsent.map(entry => entry.parts)
+      : [freshPrompt({ instructions: [], entries: unsent })]
     session.input.write(inputMessage(groups, uuid))
     return record
   }
 
   private noteMessage(record: SessionRecord, message: unknown): void {
     record.cliSession = initSession(message) ?? record.cliSession
+    record.reply = replyUuid(message) ?? record.reply
     const uuid = replayedUuid(message)
     const echoed = uuid === undefined ? undefined : record.awaitAck.get(uuid)
     if (uuid === undefined || echoed === undefined) return
@@ -549,6 +561,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
     let lastMessageStop: unknown
     let outcome: FinishReason | LlmError
     let clean = false
+    let retried = false
     const onAbort = (): void => {
       if (session.holds(reading)) session.kill()
     }
@@ -576,6 +589,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         if (verdict.kind === 'refuse') {
           const { error, hold } = verdict.refusal
           if (hold !== undefined) this.holdUntil(hold.refusal, hold.resetMs, hold.family)
+          retried = isRetried(error.code)
           throw error
         }
         if (verdict.kind === 'result') {
@@ -663,7 +677,10 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
           lastMessageStop = undefined
           const inner = event['message'] as Record<string, unknown> | undefined
           round.usage = usageFrom(inner?.['usage'] as Record<string, unknown> | undefined)
-          if (record !== undefined) this.closeTakeChecks(key, record)
+          if (record !== undefined) {
+            record.reply = undefined
+            this.closeTakeChecks(key, record)
+          }
           continue
         }
 
@@ -722,7 +739,11 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
             void this.sessions.drop(key, session)
           })
         } else {
-          if (own !== undefined && !clean) this.forget(key, own)
+          if (own !== undefined && !clean) {
+            const back = retried && options.signal?.aborted !== true ? rewound(own) : undefined
+            if (back === undefined) this.forget(key, own)
+            else this.records.set(key, back)
+          }
           await this.sessions.drop(key, session)
         }
       }
@@ -737,6 +758,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
       if (closing !== undefined) {
         closing.seen.push(...seenOf(assistantEntries(round.surfaced)))
         closing.state = { kind: 'idle' }
+        closing.anchor = closing.reply === undefined ? undefined : { at: closing.reply, seen: closing.seen.length }
         committed = true
       }
       yield { type: 'finish', reason: outcome }

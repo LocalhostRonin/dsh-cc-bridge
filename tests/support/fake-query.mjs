@@ -13,6 +13,9 @@ const TOOL_PREFIX = 'mcp__harness-tools__'
 
 const uuidOf = serial => `00000000-0000-4000-8000-${String(serial).padStart(12, '0')}`
 
+// Reply uuids are unique across queries, as the CLI's are: a test can tell which reply a resume names.
+let replies = 0
+
 /** The events of one text block, as the CLI streams them. */
 export const textBlock = (text, index = 0) => [
   { type: 'content_block_start', index, content_block: { type: 'text', text: '' } },
@@ -115,9 +118,22 @@ export class FakeQuery {
     this.push({ type: 'message_stop' })
   }
 
+  /** The assistant message the CLI sends once a block of a reply is whole. Returns its uuid. */
+  pushAssistant(text) {
+    replies += 1
+    const uuid = `00000000-0000-4000-a000-${String(replies).padStart(12, '0')}`
+    this.pushMessage({
+      type: 'assistant', message: { id: MESSAGE_ID, type: 'message', role: 'assistant', content: [{ type: 'text', text }] },
+      parent_tool_use_id: null, session_id: SESSION_ID, uuid,
+    })
+    return uuid
+  }
+
   pushText(text) {
     for (const event of textBlock(text)) this.push(event)
+    const uuid = this.pushAssistant(text)
     this.push({ type: 'message_stop' })
+    return uuid
   }
 
   /** One assistant message that says `text`, then calls a tool anyway, as a model can whatever it was offered. */

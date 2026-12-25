@@ -55,6 +55,7 @@ const STOPPING_INFO = {
 /** What the support module produces: one sample per helper or builder, with the arguments a test would give. */
 const SAMPLES = [
   { builders: ['FakeQuery.pushText'], turn: sent(fake => fake.pushText('pong')) },
+  { builders: ['FakeQuery.pushAssistant'], turn: sent(fake => fake.pushAssistant('pong')) },
   { builders: ['FakeQuery.pushToolCalls'], turn: sent(fake => fake.pushToolCalls([{ id: 'toolu_A', name: 'alpha' }, { id: 'toolu_B', name: 'beta' }])) },
   { builders: ['FakeQuery.pushToolBlocks'], turn: sent(fake => fake.pushToolBlocks([{ id: 'toolu_A', name: 'alpha' }])) },
   { builders: ['FakeQuery.pushTextThenToolCall'], turn: sent(fake => fake.pushTextThenToolCall('before', { id: 'toolu_A', name: 'alpha' })) },
@@ -114,11 +115,6 @@ const NOT_SENT = [
   {
     what: 'system messages (status, thinking_tokens)',
     classes: ['system/status', 'system/thinking_tokens'],
-    reason: 'the adapter skips them, and the replay test feeds every recorded one through it',
-  },
-  {
-    what: 'assistant messages',
-    classes: ['assistant'],
     reason: 'the adapter skips them, and the replay test feeds every recorded one through it',
   },
   {

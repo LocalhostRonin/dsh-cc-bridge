@@ -9,7 +9,7 @@ import { test as nodeTest } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   ResumeMiss, answeredCalls, cleanResult, describePlan, divergence, fingerprintOf, fresh, initSession,
-  isResumeMiss, planFor, replayedUuid, seenOf,
+  isResumeMiss, planFor, replayedUuid, replyUuid, rewound, seenOf,
 } from '../src/continuity.ts'
 
 const TEST_TIMEOUT_MS = 3000
@@ -206,6 +206,45 @@ test('the decision is described by its mode, reason and how much the session had
   assert.equal(describePlan(fresh('fingerprint:model,tools'), 'k'), 'claude-bridge session: mode=fresh reason=fingerprint:model,tools session=k')
 })
 
+// A request the host runs again must continue the same CLI session and reach it once: a plain resume would keep the
+// failed turn in that session, so the prompt would arrive twice. The session is taken back to the last clean reply.
+const REPLY = '00000000-0000-4000-a000-000000000001'
+const ANCHOR = { at: REPLY, seen: SEEN.length }
+
+test('a record goes back to its last clean reply, and the plan resumes the CLI session there with all that came after', () => {
+  const failed = recordOf([...SEEN, user('three')], { kind: 'running' }, {
+    anchor: ANCHOR, sentCalls: ['toolu_A'], awaitAck: new Map([['uuid', [user('four')]]]),
+  })
+  const back = rewound(failed)
+  assert.deepEqual(back.seen, seenOf(SEEN))
+  assert.deepEqual([back.sentCalls, back.awaitAck.size, back.cliSession, back.anchor], [[], 0, 'cli-1', ANCHOR])
+  const added = [user('three'), assistant('calls'), tool('toolu_A')]
+  const plan = planFor(back, FINGERPRINT, [...SEEN, ...added])
+  assert.deepEqual(plan, { mode: 'resume', reason: 'rewind', record: back, cliSession: 'cli-1', at: REPLY, entries: added })
+  assert.equal(describePlan(plan, 'S'), 'claude-bridge session: mode=resume reason=rewind from=2 session=S')
+})
+
+test('a record with no clean reply to go back to, or no CLI session, cannot be taken back', () => {
+  assert.equal(rewound(recordOf(SEEN, { kind: 'running' })), undefined)
+  assert.equal(rewound(recordOf(SEEN, { kind: 'running' }, { anchor: ANCHOR, cliSession: undefined })), undefined)
+})
+
+test('a record taken back still starts fresh when the history before the reply changed, or nothing follows it', () => {
+  const back = rewound(recordOf([...SEEN, user('three')], { kind: 'running' }, { anchor: ANCHOR }))
+  assert.deepEqual(planFor(back, FINGERPRINT, [user('one'), assistant('changed'), user('three')]), fresh('chain-mismatch:1'))
+  assert.deepEqual(planFor(back, FINGERPRINT, SEEN), fresh('tail-empty'))
+  assert.deepEqual(planFor(back, fingerprintOf({ ...INPUT, system: 's' }), [...SEEN, user('three')]), fresh('fingerprint:system'))
+})
+
+test('the reply a session can be taken back to is named by an assistant message, and by nothing else', () => {
+  assert.equal(replyUuid({ type: 'assistant', uuid: REPLY, message: { content: [] } }), REPLY)
+  for (const other of [
+    { type: 'user', uuid: REPLY }, { type: 'stream_event', uuid: REPLY }, { type: 'assistant' }, { type: 'assistant', uuid: 7 }, null, 'assistant',
+  ]) {
+    assert.equal(replyUuid(other), undefined, JSON.stringify(other))
+  }
+})
+
 test('a result is a clean end only as success, not an error, completed', () => {
   const clean = { type: 'result', subtype: 'success', is_error: false, result: '', terminal_reason: 'completed' }
   assert.equal(cleanResult(clean), true)
@@ -249,9 +288,11 @@ test('the calls a user message answers are the ids of its tool_result blocks', (
   assert.deepEqual(answeredCalls(undefined), [])
 })
 
-test('the result the CLI sends for a session it does not have is told from every other result', () => {
+test('the result the CLI sends for a session, or a message in it, that it does not have is told from every other result', () => {
   const missing = { type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['No conversation found with session ID: 1234'] }
   assert.equal(isResumeMiss(missing), true)
+  // CLI 2.1.354, asked to resume at a message the session does not hold, refuses before any request.
+  assert.equal(isResumeMiss({ ...missing, errors: [`No message found with message.uuid of: ${REPLY}`] }), true)
   for (const other of [
     { ...missing, errors: ['API Error: 500'] }, { ...missing, errors: [] }, { ...missing, errors: 'No conversation found with session ID: 1' },
     { ...missing, errors: [3] }, { ...missing, is_error: false }, { ...missing, subtype: 'success' }, { ...missing, type: 'assistant' }, null,

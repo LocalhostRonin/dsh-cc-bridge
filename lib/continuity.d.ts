@@ -38,7 +38,15 @@ export type RecordState = {
 } | {
     readonly kind: 'parked';
     readonly calls: readonly string[];
+} | {
+    readonly kind: 'rewound';
+    readonly at: string;
+    readonly cliSession: string;
 };
+export interface Anchor {
+    readonly at: string;
+    readonly seen: number;
+}
 export interface SessionRecord {
     readonly fingerprint: Fingerprint;
     readonly query: BridgeSession;
@@ -46,7 +54,9 @@ export interface SessionRecord {
     readonly seen: Seen[];
     state: RecordState;
     sentCalls: readonly string[];
-    readonly awaitAck: Map<string, readonly UserEntry[]>;
+    readonly awaitAck: Map<string, readonly Entry[]>;
+    reply: string | undefined;
+    anchor: Anchor | undefined;
 }
 export type FreshReason = 'no-record' | 'running' | 'query-gone' | 'answered-by-cli' | 'results-mismatch' | 'tail-empty' | 'tail-not-user' | 'no-session' | 'miss-fallback' | `fingerprint:${string}` | `chain-mismatch:${number}`;
 export interface FreshPlan {
@@ -60,23 +70,30 @@ export interface DeliverPlan {
     readonly results: readonly ToolEntry[];
     readonly users: readonly UserEntry[];
 }
-export interface ResumePlan {
+export type ResumePlan = {
     readonly mode: 'resume';
-    readonly reason: 'prefix';
     readonly record: SessionRecord;
     readonly cliSession: string;
+} & ({
+    readonly reason: 'prefix';
     readonly users: readonly UserEntry[];
-}
+} | {
+    readonly reason: 'rewind';
+    readonly at: string;
+    readonly entries: readonly Entry[];
+});
 export type Plan = FreshPlan | DeliverPlan | ResumePlan;
 export declare const fingerprintOf: (input: FingerprintInput) => Fingerprint;
 export declare const seenOf: (entries: readonly Entry[]) => Seen[];
 export declare const divergence: (seen: readonly Seen[], entries: readonly Entry[]) => number;
 export declare const fresh: (reason: FreshReason) => FreshPlan;
+export declare const rewound: (record: SessionRecord) => SessionRecord | undefined;
 export declare const planFor: (record: SessionRecord | undefined, fingerprint: Fingerprint, entries: readonly Entry[]) => Plan;
 export declare const describePlan: (plan: Plan, key: string) => string;
 export declare const cleanResult: (message: unknown) => boolean;
 export declare const initSession: (message: unknown) => string | undefined;
 export declare const replayedUuid: (message: unknown) => string | undefined;
+export declare const replyUuid: (message: unknown) => string | undefined;
 export declare const answeredCalls: (message: unknown) => string[];
 export declare const isResumeMiss: (message: unknown) => boolean;
 export declare class ResumeMiss extends Error {
