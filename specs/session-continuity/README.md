@@ -48,7 +48,7 @@ The model also has witnesses (`wInjectedMidTurnSameSession`, `wPush`, `wDeliver`
 | `new4` | The current rule: an exact record of what the session has seen. |
 | `mut5` to `mut8` | The current rule with one safeguard removed each: no check that a result was taken, no prefix check on delivery, a fresh restart after output, a user entry recorded when written instead of when echoed. |
 | `new9` | The current rule: `new4`, plus taking a session back to its last clean reply when the host runs a failed request again. |
-| `mut10`, `mut11` | `new9` with one safeguard removed each: the session is resumed whole, with the failed request still in it; or the failed request's entries stay in the bridge's record. |
+| `mut10`, `mut11`, `mut12` | `new9` with one safeguard removed each: the session is resumed whole, with the failed request still in it; the failed request's entries stay in the bridge's record; or only the user's own entries are restated after a rewind. |
 
 The mutants show that the invariants can fail. Each one violates at least one invariant, so a pass on `new4` or `new9` means something.
 
@@ -94,12 +94,13 @@ quint run session.qnt --main=old1 --invariant=RECORD_EXACT --max-samples=20000 -
 quint run session.qnt --main=mut8 --invariant=NO_STRAY_TURN --max-samples=20000 --max-steps=30 --seed=1
 quint run session.qnt --main=mut10 --invariant=SEEN_MATCHES --max-samples=20000 --max-steps=30 --seed=1
 quint run session.qnt --main=mut11 --step=retryStep --invariant=ALL --max-samples=20000 --max-steps=30 --seed=1
+quint run session.qnt --main=mut12 --step=retryStep --invariant=ALL --max-samples=20000 --max-steps=30 --seed=1
 
 # check that a witness is reachable
 quint run session.qnt --main=new4 --invariant=ALL --witnesses wInjectedMidTurnSameSession --max-samples=300000 --max-steps=30 --seed=1
 ```
 
-Test modules are `old1_test`, `old2_test`, `old3_test`, `new4_test`, `mut8_test`, `new9_test`, `mut10_test` and `mut11_test`. A `quint run` explores random traces; it samples the state space and does not prove the invariants for every trace. More samples reach rarer cases.
+Test modules are `old1_test`, `old2_test`, `old3_test`, `new4_test`, `mut8_test`, `new9_test`, `mut10_test`, `mut11_test` and `mut12_test`. A `quint run` explores random traces; it samples the state space and does not prove the invariants for every trace. More samples reach rarer cases.
 
 ## What this does not cover
 

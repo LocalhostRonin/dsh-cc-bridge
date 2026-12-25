@@ -1,5 +1,5 @@
 // Three breaks of the old designs as fixed traces, plus the injected-entry witness.
-// Each module repeats the same traces against one DESIGN. Run: quint test session_test.qnt --main=<old1_test|old2_test|old3_test|new4_test|mut8_test|new9_test|mut10_test|mut11_test>
+// Each module repeats the same traces against one DESIGN. Run: quint test session_test.qnt --main=<old1_test|old2_test|old3_test|new4_test|mut8_test|new9_test|mut10_test|mut11_test|mut12_test>
 // new4_test also holds the queue-channel traces (ack, no ack, after-turn write, several queued, abort).
 // new9_test holds the retry traces: a failed request the host asks for again.
 
@@ -391,5 +391,16 @@ module mut11_test {
   run m11_stale_record_drops_prompt =
     init.then(userMsg).then(begin).then(finish(0, Set()))
       .then(userMsg).then(begin).then(ack(0)).then(failRetryable(false)).then(inject).then(begin)
+      .expect(not(SEEN_MATCHES))
+}
+
+module mut12_test {
+  import session(DESIGN = 12).* from "./session"
+
+  // the rewound request leaves out the call and its result, which the CC session no longer holds
+  run m12_partial_restatement_loses_tool_round =
+    init.then(userMsg).then(begin).then(finish(0, Set()))
+      .then(userMsg).then(begin).then(ack(0)).then(finish(1, Set())).then(hostRunsTools(false))
+      .then(begin).then(failRetryable(false)).then(begin)
       .expect(not(SEEN_MATCHES))
 }

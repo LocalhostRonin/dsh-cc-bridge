@@ -6,7 +6,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Changed
 
-- Failures from Claude's API now carry the codes dsh's own provider uses: `RATE_LIMIT` for HTTP 429, `SERVER` for a 5xx or an overload, and `INVALID_REQUEST` for HTTP 400. All three were `UNKNOWN`. Usage and credit limits stay `QUOTA` and are not retried.
+- Failures from Claude's API now carry the codes dsh's own provider uses: `RATE_LIMIT` for HTTP 429, `SERVER` for a 5xx or an overload, and `INVALID_REQUEST` for HTTP 400. A 5xx and a 400 were `UNKNOWN`, and a temporary 429 was `QUOTA`. Usage, credit and spend limits stay `QUOTA` and are not retried, including a usage tier's spend cap, which Anthropic reports as a 429.
 - dsh's default policy now runs a `RATE_LIMIT` or `SERVER` failure again, up to five times. Claude Code already retries such a request ten times by itself, so a failure that does not clear can take about 18 minutes and up to 66 requests before the turn fails, where it took about three minutes and 11. Set `CLAUDE_CODE_MAX_RETRIES` in dsh's environment to fail sooner.
 - A request dsh runs again continues the same Claude Code session from its last clean reply, so your message is not in it twice and the tools are not run again.
 

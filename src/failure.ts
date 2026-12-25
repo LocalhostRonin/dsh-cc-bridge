@@ -19,7 +19,7 @@ export const isRetried = (code: string): boolean => code === RATE_LIMIT_CODE || 
 
 const DETAIL_LIMIT = 400
 
-const QUOTA_WORDS = /\bhit your\b.{0,40}\blimit\b|\busage limit reached\b|\bcredit balance is too low\b|\bout of (?:extra )?usage\b|\brequires usage credits\b/i
+const QUOTA_WORDS = /\bhit your\b.{0,40}\blimit\b|\busage limit reached\b|\bcredit balance is too low\b|\bout of (?:extra )?usage\b|\brequires usage credits\b|\b(?:usage credits|extra usage) (?:is |are )?required\b|\breached your (?:specified )?(?:workspace )?API usage limits\b/i
 const CONTEXT_WORDS = /\bprompt is too long\b|\breached its context window limit\b/i
 const AUTH_WORDS = /\binvalid api key\b|\boauth token\b|\/login\b|\bnot logged in\b|\bauthentication required\b|\binvalid auth token\b/i
 const OVERLOAD_WORDS = /\boverloaded\b/i

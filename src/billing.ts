@@ -12,7 +12,9 @@ const record = (value: unknown): Record<string, unknown> | undefined =>
     ? value as Record<string, unknown>
     : undefined
 
-const LIMIT_FIELDS = ['rateLimitType', 'overageStatus', 'overageDisabledReason', 'overageResetsAt'] as const
+const LIMIT_FIELDS = [
+  'rateLimitType', 'overageStatus', 'overageDisabledReason', 'overageResetsAt', 'errorCode', 'limitScope',
+] as const
 
 export const classifyRateLimit = (info: unknown): BillingState => {
   const report = record(info)

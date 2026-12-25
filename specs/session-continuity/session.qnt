@@ -17,6 +17,7 @@
 //                     (--resume-session-at) and restate everything the history holds after it
 //  10 retry mutant    keeps the record but resumes plainly: the CC session still holds the failed turn
 //  11 retry mutant    rewinds the CC session but keeps the failed turn's entries in the record
+//  12 retry mutant    after a rewind restates only the user-role entries, so replies and results are lost
 //
 // NEW channel: user-role entries are written into the CLI's input stream
 // (priority 'next'); the CLI queues them and absorbs them into its next request, mid-turn right
@@ -185,14 +186,15 @@ module session {
     val restated = p.mode == Rewind
     val ts = if (restated) List() else newE.select(e => e.k == T)
     // a rewound session holds nothing past the mark, so replies and results go in with the user entries
-    val users = if (restated) newE else newE.select(e => isUserRole(e))
+    val users = if (restated and d != 12) newE else newE.select(e => isUserRole(e))
     // NEW: user-role entries go into the CLI input queue and reach CC.seen only when absorbed (ack);
     // OLD: resume prompt, seen at once (an OLD delivery never carries user-role entries)
     val queue = d >= 4
     val ccSeen1 = if (p.mode == Deliver) cc0.seen.concat(ccTakes(cc0, ts))
                   else if (queue) cc0.seen
                   else cc0.seen.concat(newE)
-    val bad = s.g.badSend or canon(cc0.seen.concat(newE)) != canon(s.h)
+    // what is handed over, not what ought to be: an entry left out of the send has to fail here
+    val bad = s.g.badSend or canon(cc0.seen.concat(ts).concat(users)) != canon(s.h)
     val ccs0 = if (d <= 3 and p.mode == Resume and s.br.live) kill(s.ccs, s.br.liveCC) else s.ccs
     val ccs1 = ccs0.set(c, { ...cc0, seen: ccSeen1, alive: true,
                              queued: if (queue) cc0.queued.concat(users) else cc0.queued })
@@ -559,3 +561,4 @@ module mut8 { import session(DESIGN = 8).* }
 module new9 { import session(DESIGN = 9).* }
 module mut10 { import session(DESIGN = 10).* }
 module mut11 { import session(DESIGN = 11).* }
+module mut12 { import session(DESIGN = 12).* }

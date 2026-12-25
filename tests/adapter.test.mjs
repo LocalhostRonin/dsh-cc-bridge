@@ -3847,9 +3847,17 @@ test('after a rate limit the request the host runs again continues the CLI sessi
   assert.deepEqual(await writtenTo(retry.round), [['<user>\nthree\n</user>']])
   assert.equal(lines.at(-1), LOG('resume', 'rewind', 2))
 
-  const next = await cleanTurn(adapter, { messages: [...history, retry.assistant, ask('five')] }, cliSession(1))
+  let newest
+  const later = [...history, retry.assistant, ask('five')]
+  const next = await cleanTurn(adapter, { messages: later }, cliSession(1), fake => { newest = fake.pushText('six') })
   assert.deepEqual(resumedAt(next.round), [cliSession(1), undefined], 'a session that ended cleanly is resumed whole')
   assert.deepEqual(await writtenTo(next.round), [['<user>\nfive\n</user>']])
+
+  const last = [...later, next.assistant, ask('seven')]
+  await failedTurn(adapter, last, OVERLOADED)
+  const third = await cleanTurn(adapter, { messages: last }, cliSession(1))
+  assert.deepEqual(resumedAt(third.round), [cliSession(1), newest], 'the reply to go back to is the newest clean one')
+  assert.deepEqual(await writtenTo(third.round), [['<user>\nseven\n</user>']])
 })
 
 test('a server failure twice running, after text was streamed, goes back to the same reply and takes the context the host added', async () => {

@@ -57,7 +57,7 @@ A request dsh runs again continues the same Claude Code session, and what you se
 
 ## Rejected requests
 
-An HTTP 400 comes back as `INVALID_REQUEST`, with a message beginning `Claude's API rejected the request as invalid (HTTP 400)` and then the CLI's own text. dsh does not retry it; Claude Code may send it a few times within a second before giving up. A 400 whose text says the credit balance is too low is [`QUOTA`](#quota) instead, and one that says the prompt is too long is [`CONTEXT_WINDOW_EXCEEDED`](#context-window).
+An HTTP 400 comes back as `INVALID_REQUEST`, with a message beginning `Claude's API rejected the request as invalid (HTTP 400)` and then the CLI's own text. dsh does not retry it; Claude Code may send it a few times within a second before giving up. A 400 whose text says the credit balance is too low, or that a spend limit is reached, is [`QUOTA`](#quota) instead, and one that says the prompt is too long is [`CONTEXT_WINDOW_EXCEEDED`](#context-window).
 
 ## QUOTA
 
@@ -69,7 +69,7 @@ Code `QUOTA`. dsh's default policy does not retry it, and the bridge raises it o
 | `Your plan limit is reached and usage credits are on, so this request would bill usage credits` | The plan limit is hit and usage credits would pay. Stopped before anything was billed. |
 | `Your plan limit is reached and usage credits are off or empty, so nothing was billed` | The plan limit is hit and nothing can pay. This stops even with `allowExtraUsage: true`. |
 | `Claude refused the request with "You're out of extra usage" (HTTP 400)` | Anthropic's own refusal. It usually means the plan limit is reached and usage credits are off or empty; Anthropic's text still uses the old name, Extra Usage. It can also mean Anthropic treated the request as third-party use. |
-| `Claude Code stopped on a usage or credit limit, and the request was not retried because a retry could bill` | Claude Code reported a usage or credit limit (HTTP 402, or wording such as "You've hit your weekly limit", "usage limit reached", "credit balance is too low", "requires usage credits"). |
+| `Claude Code stopped on a usage or credit limit, and the request was not retried because a retry could bill` | Claude Code reported a usage or credit limit (HTTP 402, or wording such as "You've hit your weekly limit", "usage limit reached", "credit balance is too low", "requires usage credits", "Usage credits required for 1M context", "You have reached your API usage limits" or "your specified API usage limits"). A spend limit can reach the bridge as a 429 or a 400, and is `QUOTA` either way. |
 
 What to do depends on the cause:
 

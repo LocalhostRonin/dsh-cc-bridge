@@ -60,6 +60,13 @@ const FINAL = [
   ['an org out of usage credits (2.1.336 only)', failedResult('Your org is out of usage · add funds to continue', 429), QUOTA_EXCEEDED_CODE, 429],
   ['out of extra usage inside an error subtype, off the billing path', stoppedResult('error_during_execution', ["You're out of extra usage · resets 3pm"]), QUOTA_EXCEEDED_CODE, undefined],
   ['out of extra usage under a retryable status', failedResult("API Error: 429 You're out of extra usage. Add more at claude.ai/settings/usage", 429), QUOTA_EXCEEDED_CODE, 429],
+  // Read from 2.1.354 against a local API: it sends a 1M request whose credits are missing once, and words the refusal this way.
+  ['a 1M context window that needs usage credits', failedResult('API Error: Usage credits required for 1M context · turn on usage credits at https://claude.ai/settings/usage?from=cc_cli_limit_message (they take effect in a new session)', 429), QUOTA_EXCEEDED_CODE, 429],
+  // Anthropic's rate-limit docs give these spend-limit messages: a tier's cap is a 429, a limit the account set is a
+  // 400, and one on the Claude Code workspace can be a 429.
+  ["a usage tier's monthly spend cap", failedResult("API Error: Server is temporarily limiting requests (not your usage limit) · You have reached your API usage limits: your organization has crossed its monthly API usage threshold, set based on your organization's API tier. You will regain access on 2027-01-01 at 00:00 UTC.", 429), QUOTA_EXCEEDED_CODE, 429],
+  ['a spend limit the account set', failedResult('API Error: 400 You have reached your specified API usage limits. You will regain access on 2027-01-01 at 00:00 UTC.', 400), QUOTA_EXCEEDED_CODE, 400],
+  ['a workspace spend limit reported as a 429', failedResult('API Error: Server is temporarily limiting requests (not your usage limit) · You have reached your specified workspace API usage limits. You will regain access on 2027-01-01 at 00:00 UTC.', 429), QUOTA_EXCEEDED_CODE, 429],
   ['a prompt that is too long', failedResult('Prompt is too long', 400, { terminal_reason: 'prompt_too_long' }), 'CONTEXT_WINDOW_EXCEEDED', 400],
   ['a prompt too long, stated only in the text', failedResult('API Error: 400 {"error":{"message":"prompt is too long: 213000 tokens > 200000 maximum"}}', 400), 'CONTEXT_WINDOW_EXCEEDED', 400],
   ['a prompt too long, stated only by the typed terminal reason', failedResult('API Error: 400 bad request', 400, { terminal_reason: 'prompt_too_long' }), 'CONTEXT_WINDOW_EXCEEDED', 400],
