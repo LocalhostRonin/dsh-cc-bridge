@@ -99,6 +99,8 @@ const FINAL = [
   ['a spend limit that only its error code names, as a 429', failedResult("API Error: Server is temporarily limiting requests (not your usage limit) · This request would exceed your account's rate limit. Please try again later.", 429, { api_error_code: 'contract_spend_limit_reached' }), QUOTA_EXCEEDED_CODE, 429],
   ['a spend limit that only its error code names, as a 400', failedResult("API Error: 400 This request would exceed your account's rate limit. Please try again later.", 400, { api_error_code: 'enforced_spend_limit_reached' }), QUOTA_EXCEEDED_CODE, 400],
   ['a plan limit as 2.1.354 words it', failedResult("You've hit your 5-hour limit · resets 4:25am (UTC)", 429), QUOTA_EXCEEDED_CODE, 429],
+  // The code a Claude gateway gives a user's own used-up cap, under an operator's own sentence.
+  ['a spend limit that only the bare code names', failedResult("API Error: Server is temporarily limiting requests (not your usage limit) · Your Claude allowance for this month is used up. It comes back on January 1. Ask the platform team for more.", 429, { api_error_code: 'spend_limit_reached' }), QUOTA_EXCEEDED_CODE, 429],
   ['a gateway group budget that is used up', failedResult("API Error: Server is temporarily limiting requests (not your usage limit) · This request exceeds your group's budget. Ask your organization's admins to raise it, or try again after it resets on January 1 at 00:00 UTC.", 429), QUOTA_EXCEEDED_CODE, 429],
   // From Claude Code's error reference or its 2.1.354 binary; no probe produced these.
   ["a team's shared budget", failedResult("You've hit your team's shared budget · ask your admin to raise it at https://claude.ai/admin-settings/usage", 429), QUOTA_EXCEEDED_CODE, 429],

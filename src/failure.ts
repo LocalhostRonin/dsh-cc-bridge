@@ -20,7 +20,7 @@ export const isRetried = (code: string): boolean => code === RATE_LIMIT_CODE || 
 const DETAIL_LIMIT = 400
 
 const QUOTA_WORDS = /\bhit your\b.{0,40}\b(?:limit|budget)\b|\busage limit reached\b|\bcredit balance (?:is )?too low\b|\bout of (?:extra )?usage\b|\brequires usage credits\b|\b(?:usage credits|extra usage) (?:is |are )?required\b|\bspend limit reached\b|\bexceeds your group's budget\b|\busage credits ran out\b|\busage (?:is paused|credit cap is reached|limit is set to \$0)\b|\breached your (?:specified[\w\s-]*?|API )usage limits\b/i
-const LIMIT_CODE = /_spend_limit_reached$|^credits_required$/
+const LIMIT_CODE = /(?:^|_)spend_limit_reached$|^credits_required$/
 const CONTEXT_WORDS = /\bprompt is too long\b|\breached its context window limit\b/i
 const AUTH_WORDS = /\binvalid api key\b|\boauth token\b|\/login\b|\bnot logged in\b|\bauthentication required\b|\binvalid auth token\b/i
 const OVERLOAD_WORDS = /\boverloaded\b/i
