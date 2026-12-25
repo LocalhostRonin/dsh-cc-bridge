@@ -88,6 +88,50 @@
         "cancel": "pass",
         "ambient": "pass"
       }
+    },
+    {
+      "dsh": "0.3.0-rc.4",
+      "dshLlm": "0.3.0-rc.4",
+      "cordis": "4.2.1",
+      "bridgeVersion": "0.3.2",
+      "bridgeCommit": "dcc992309b3a69650daea16f27a9e98853186dc6",
+      "sdk": "0.3.354",
+      "cli": "2.1.354",
+      "node": "25.5.0",
+      "model": "claude-haiku-5-5",
+      "date": "2026-12-25",
+      "requests": 9,
+      "status": "pass",
+      "checks": {
+        "load": "pass",
+        "continuity": "pass",
+        "tool-round": "pass",
+        "parallel-tools": "pass",
+        "cancel": "pass",
+        "ambient": "pass"
+      }
+    },
+    {
+      "dsh": "0.3.0-rc.5",
+      "dshLlm": "0.3.0-rc.5",
+      "cordis": "4.2.1",
+      "bridgeVersion": "0.3.2",
+      "bridgeCommit": "dcc992309b3a69650daea16f27a9e98853186dc6",
+      "sdk": "0.3.354",
+      "cli": "2.1.354",
+      "node": "25.5.0",
+      "model": "claude-haiku-5-5",
+      "date": "2026-12-25",
+      "requests": 9,
+      "status": "pass",
+      "checks": {
+        "load": "pass",
+        "continuity": "pass",
+        "tool-round": "pass",
+        "parallel-tools": "pass",
+        "cancel": "pass",
+        "ambient": "pass"
+      }
     }
   ]
 }

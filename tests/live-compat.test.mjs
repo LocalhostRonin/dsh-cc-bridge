@@ -672,6 +672,15 @@ test('the claims guard accepts a README that claims nothing, wildcard peers, and
   assert.deepEqual(claims({ readme: readmeWith(`Tested with dsh 0.2.1-rc.2, 0.2.2-rc.5 and 0.2.3-alpha.4 on ${MODEL_NAME} (commit ${'a'.repeat(40)}).`), record: { schema: 1, results: ['0.2.1-rc.2', '0.2.2-rc.5', '0.2.3-alpha.4'].map(dsh => ({ ...RESULT, dsh })) } }), [])
 })
 
+/** A later dsh is recorded by a live run at a later commit than the earlier ones, and one line with one commit would claim versions for a commit they never ran at. */
+test('the claims guard holds each of several "Tested with" lines to the commit it names', () => {
+  const at = (dsh, bridgeCommit) => ({ ...RESULT, dsh, bridgeCommit })
+  const record = { schema: 1, results: [at('0.3.0-rc.2', 'a454c7aa0ae4e0ea183fa69f52b1ef89c7315e9b'), at('0.3.0-rc.5', 'dcc992309b3a69650daea16f27a9e98853186dc6')] }
+  const line = (version, commit) => `Tested with dsh ${version} on ${MODEL_NAME} (commit ${commit}).`
+  assert.deepEqual(claims({ record, readme: readmeWith(`${line('0.3.0-rc.2', 'a454c7a')}\n${line('0.3.0-rc.5', 'dcc9923')}`) }), [])
+  assert.deepEqual(claims({ record, readme: readmeWith(`${line('0.3.0-rc.2', 'a454c7a')}\n${line('0.3.0-rc.5', 'a454c7a')}`) }), ['README names commit a454c7a for dsh 0.3.0-rc.5; the record says dcc9923'])
+})
+
 test('the claims guard reports a README that claims more than the record shows', () => {
   const line = (versions, model = MODEL_NAME, commit = 'a'.repeat(7)) => readmeWith(`Tested with dsh ${versions} on ${model} (commit ${commit}).`)
   assert.deepEqual(claims({ readme: line('0.2.3-alpha.4') }), ['README says dsh 0.2.3-alpha.4 was tested; the record has no result for it'])
@@ -679,7 +688,7 @@ test('the claims guard reports a README that claims more than the record shows',
   assert.deepEqual(claims({ readme: line('0.2.2-rc.5'), record: { schema: 1, results: [{ ...RESULT, status: 'inconclusive', checks: { ...RESULT.checks, cancel: 'inconclusive' } }] } }), ['README says dsh 0.2.2-rc.5 was tested; the record has a inconclusive result for it'])
   assert.deepEqual(claims({ readme: line('0.2.2-rc.5', 'Claude Opus 5.5') }), [`README says dsh 0.2.2-rc.5 was tested on Claude Opus 5.5; the record says ${MODEL_NAME}`])
   assert.deepEqual(claims({ readme: line('0.2.2-rc.5', MODEL_NAME, 'b'.repeat(7)) }), ['README names commit bbbbbbb for dsh 0.2.2-rc.5; the record says aaaaaaa'])
-  assert.deepEqual(claims({ readme: `${line('0.2.2-rc.5')}\n${line('0.2.2-rc.5')}` }), ['README has more than one "Tested with" line'])
+  assert.deepEqual(claims({ readme: `${line('0.2.2-rc.5')}\n${line('0.2.2-rc.5')}` }), ['README names dsh 0.2.2-rc.5 as tested more than once'])
   assert.equal(claims({ readme: readmeWith('Tested against every dsh since 0.1.') }).length, 1)
   assert.match(claims({ readme: readmeWith('We tested on a few versions of dsh.') })[0], /in a form this guard cannot check/)
 })
@@ -740,17 +749,17 @@ const markdownBlocks = text => {
 /** `dsh 1`, `dsh-llm` next or `dsh-llm@latest`: a bare major or a dist-tag right after the package names a version without an N.N. */
 const NAMED_AFTER_DSH = /\bdsh(?:-llm)?(?:@|`?\s+)(?:v?\d+\b|(?:latest|next|beta|alpha|rc|canary|nightly)\b)/i
 
-/** A docs page may not say which dsh versions the bridge was tested with: the README line is the one place the record backs, and a list kept in prose falls behind it. Any N.N counts as a version, so `dsh 0.3` is caught and so is a CLI or model number in the same sentence; a bare major or a dist-tag right after dsh or dsh-llm counts too. */
+/** A docs page may not say which dsh versions the bridge was tested with: the tested lines in the README are the one place the record backs, and a list kept in prose falls behind them. Any N.N counts as a version, so `dsh 0.3` is caught and so is a CLI or model number in the same sentence; a bare major or a dist-tag right after dsh or dsh-llm counts too. */
 const docsTestedVersionProblems = (name, text) => markdownBlocks(text).flatMap(block => block.split(/(?<=\.)\s+/))
   .filter(sentence => /\btested\b/i.test(sentence) && /\bdsh\b/i.test(sentence) && (/\d+\.\d+/.test(sentence) || NAMED_AFTER_DSH.test(sentence)))
-  .map(sentence => `${name} says "${sentence.slice(0, 70)}"; only the README line, which the record backs, names the dsh versions the bridge was tested with`)
+  .map(sentence => `${name} says "${sentence.slice(0, 70)}"; only the tested lines in the README, which the record backs, name the dsh versions the bridge was tested with`)
 
 test('the docs guard reports a sentence that names a tested dsh version', () => {
   const page = text => docsTestedVersionProblems('docs/page.md', text)
   assert.deepEqual(page('The bridge is built and typechecked against `@deepseek-ai/dsh-llm` 0.2.1-rc.2. The tested floor is 2.1.336. A model was tested on dsh.'), [])
   assert.deepEqual(page('The README line reads `Tested with dsh <versions> on <model> (commit <sha>).` and nothing else.'), [])
   assert.deepEqual(page('The bridge was tested against `@deepseek-ai/dsh-llm` 0.2.1-rc.2. The peer range has no minimum.'), [
-    'docs/page.md says "The bridge was tested against `@deepseek-ai/dsh-llm` 0.2.1-rc.2."; only the README line, which the record backs, names the dsh versions the bridge was tested with',
+    'docs/page.md says "The bridge was tested against `@deepseek-ai/dsh-llm` 0.2.1-rc.2."; only the tested lines in the README, which the record backs, name the dsh versions the bridge was tested with',
   ])
   assert.equal(page('Tested with dsh 0.2.2-rc.5 and 0.2.3-alpha.4 on Claude Haiku 5.5.').length, 1)
   assert.equal(page('First line.\nIt was tested on dsh 0.2.1-rc.2 and 0.2.2-rc.5\nand more.').length, 1)

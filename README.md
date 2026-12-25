@@ -35,6 +35,7 @@ Node 22.19 or later in the 22 line, or else Node 24 and up, is required; plus ds
 The CLI that the bridge runs is the one bundled with the Agent SDK (Claude Code 2.1.354), rather than the `claude` installed on your `PATH`. Recorded test fixtures show it serving the 5.5 models. Claude Code 2.1.354 is the first build that knows Opus 5.6 and Sonnet 5.6. Set `pathToClaudeCodeExecutable` only when you want an alternative binary.
 
 Tested with dsh 0.2.1-rc.2, 0.2.2-rc.5, 0.2.3-alpha.4 and 0.3.0-rc.2 on Claude Haiku 5.5 (commit a454c7a).
+Tested with dsh 0.3.0-rc.4 and 0.3.0-rc.5 on Claude Haiku 5.5 (commit dcc9923).
 
 ## What works
 

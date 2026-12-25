@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## Unreleased
 
+### Added
+
+- dsh 0.3.0-rc.4 and 0.3.0-rc.5 passed the live compatibility test on Claude Haiku 5.5, and CI also runs lint, check, build and the tests against their dsh-llm. The bridge needed no change to run on them.
+
 ### Changed
 
 - Failures from Claude's API now carry the codes dsh's own provider uses: `RATE_LIMIT` for HTTP 429, `SERVER` for a 5xx or an overload, and `INVALID_REQUEST` for HTTP 400. A 5xx and a 400 were `UNKNOWN`, and a temporary 429 was `QUOTA`. Usage and credit limits stay `QUOTA` and are not retried, and so does a usage tier's spend cap, which Anthropic reports as a 429. A spend limit you set yourself, which Anthropic reports as a 400, was `UNKNOWN` and is now `QUOTA`, as is a refusal whose error code says a spend limit is reached or credits are required.

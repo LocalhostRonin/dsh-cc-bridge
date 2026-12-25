@@ -15,7 +15,7 @@ export interface ClaimsInput {
   readonly modelNames: Readonly<Record<string, string>>
 }
 
-/** The one README line that may claim a live test: `Tested with dsh 0.2.1-rc.2, 0.2.2-rc.5 and 0.2.3-alpha.4 on Claude Haiku 5.5 (commit 0123abc).` */
+/** A README line that may claim a live test, one for each commit versions were run at: `Tested with dsh 0.2.1-rc.2, 0.2.2-rc.5 and 0.2.3-alpha.4 on Claude Haiku 5.5 (commit 0123abc).` */
 const CANONICAL = /^Tested with dsh (\S.*?) on (.+?) \(commit ([0-9a-f]{7,40})\)\.$/
 
 const CLAIM_WORDS = /\btested (?:with|against|on)\b/i
@@ -36,9 +36,11 @@ const readmeProblems = (input: ClaimsInput): string[] => {
     const found = CANONICAL.exec(line)
     return found === null ? [] : [found]
   })
-  if (canonical.length > 1) problems.push('README has more than one "Tested with" line')
-  for (const [, versions, model, commit] of canonical.slice(0, 1)) {
+  const named = new Set<string>()
+  for (const [, versions, model, commit] of canonical) {
     for (const version of versionsIn(versions)) {
+      if (named.has(version)) problems.push(`README names dsh ${version} as tested more than once`)
+      named.add(version)
       const result = input.record.results.find(item => item.dsh === version)
       if (result === undefined || result.status !== 'pass') problems.push(`README says dsh ${version} was tested; the record has ${result === undefined ? 'no result' : `a ${result.status} result`} for it`)
       else if (input.modelNames[result.model] !== model) problems.push(`README says dsh ${version} was tested on ${model}; the record says ${input.modelNames[result.model] ?? result.model}`)
