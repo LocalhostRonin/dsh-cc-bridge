@@ -14,6 +14,8 @@ import { test as nodeTest, beforeEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { getEventListeners } from 'node:events'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import {
@@ -3523,6 +3525,22 @@ test('the fields that changed are all named, in the order the fingerprint lists 
     messages: [instructions('other'), ask('one'), opened.assistant, ask('three')], model: 'claude-sonnet-5-5', system: 'append this',
   }, cliSession(2))
   assert.equal(lines.at(-1), LOG('fresh', 'fingerprint:model,instructions,system'))
+})
+
+/** Whether upgrading dsh starts a fresh Claude session: an upgrade restarts dsh, and what the bridge knows of a Claude session lives only in the process that served it. */
+test('after dsh restarts, as an upgrade requires, a conversation served before starts a fresh session, with the same tools or with others', async () => {
+  const [bash, read, webFetch] = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures', 'dsh-tools.json'), 'utf8')).tools
+  for (const [what, tools] of [['the same tools', [bash, read]], ['another tool list', [bash, read, webFetch]]]) {
+    calls.length = 0
+    const before = loggedAdapter()
+    const opened = await cleanTurn(before.adapter, { messages: [BRIEF, ask('one')], tools: [bash, read] }, cliSession(1))
+
+    const after = loggedAdapter()
+    const next = await cleanTurn(after.adapter, { messages: [BRIEF, ask('one'), opened.assistant, ask('three')], tools }, cliSession(2))
+
+    assertFresh(next.round, what)
+    assert.deepEqual(after.lines, [LOG('fresh', 'no-record')], what)
+  }
 })
 
 test('an older message that was edited starts a fresh session, and the position it names is where the history parts from the session\'s', async () => {
