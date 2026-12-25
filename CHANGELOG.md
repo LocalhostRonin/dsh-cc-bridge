@@ -18,6 +18,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 - A temporary 429 is no longer reported as an exhausted plan limit. Claude Code 2.1.354 marks one as a rejected limit that names no limit, and the bridge ended the turn with `QUOTA`, which dsh does not retry. When the report carried a reset time, the bridge also refused new requests until then.
 - A reply whose stream breaks partway no longer ends the turn as a finished answer that holds only its first part. Claude Code asks for such a reply again by itself and reports success, but the bridge passed on only the first part, or nothing, or half of a tool call. The attempt now fails with `SERVER`, and dsh's default policy runs it again, so you get the whole reply or an error.
+- A reply that Claude Code received without streaming, for example through a proxy that refuses to stream, no longer ends the turn as an empty answer, or leaves it waiting when it called a tool. It fails with `SERVER` in the same way.
 
 ## 0.3.2 - 2026-12-22
 

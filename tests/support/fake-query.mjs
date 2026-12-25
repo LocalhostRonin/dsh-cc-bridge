@@ -129,6 +129,15 @@ export class FakeQuery {
     return uuid
   }
 
+  /** A block of a reply the CLI asked for without streaming: no stream event carries it, and its message states the stop reason, null in a streamed one. */
+  pushUnstreamed(block, stopReason) {
+    this.serial += 1
+    this.pushMessage({
+      type: 'assistant', message: { id: MESSAGE_ID, type: 'message', role: 'assistant', content: [block], stop_reason: stopReason },
+      parent_tool_use_id: null, session_id: SESSION_ID, uuid: uuidOf(this.serial),
+    })
+  }
+
   pushText(text) {
     for (const event of textBlock(text)) this.push(event)
     const uuid = this.pushAssistant(text)

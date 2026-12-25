@@ -270,8 +270,16 @@ const closedStream = (): LlmError => new LlmError('the CLI query was already clo
 const brokenReply = (): LlmError =>
   new LlmError("The stream of Claude's reply broke off before the reply was complete", 'SERVER')
 
-const isWholeReply = (message: Record<string, unknown>): boolean =>
-  message['type'] === 'assistant' && message['error'] === undefined
+const assistantMessage = (message: Record<string, unknown>): Record<string, unknown> | undefined =>
+  message['type'] === 'assistant' ? message['message'] as Record<string, unknown> | undefined : undefined
+
+const cameUnstreamed = (message: Record<string, unknown>): boolean =>
+  typeof assistantMessage(message)?.['stop_reason'] === 'string'
+
+const callsTool = (message: Record<string, unknown>): boolean => {
+  const content = assistantMessage(message)?.['content']
+  return Array.isArray(content) && content.some((block: Record<string, unknown>) => block['type'] === 'tool_use')
+}
 
 const TOOL_USE_FIELD_CONSEQUENCE = {
   id: 'its call cannot be paired with a result',
@@ -597,7 +605,8 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
           if (hold !== undefined) this.holdUntil(hold.refusal, hold.resetMs, hold.family)
           throw error
         }
-        if (round.message === 'lost' && (verdict.kind === 'result' || isWholeReply(message))) throw brokenReply()
+        if (round.message !== 'ended' && cameUnstreamed(message)) round.message = 'lost'
+        if (round.message === 'lost' && (verdict.kind === 'result' || callsTool(message))) throw brokenReply()
         if (verdict.kind === 'result') {
           const { reason } = verdict
           outcome = reason ?? new LlmError('Claude Code ended without a completed response', 'UNKNOWN')
@@ -680,6 +689,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         }
 
         if (event['type'] === 'message_start') {
+          if (round.message === 'lost' && round.surfaced.length > 0) throw brokenReply()
           round.message = 'open'
           lastMessageStop = undefined
           const inner = event['message'] as Record<string, unknown> | undefined
@@ -711,8 +721,10 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
 
         const onlyWholeCalls = round.sawToolCall && round.index === undefined
         if (event['type'] === 'message_stop' && round.message === 'open' && !onlyWholeCalls) {
-          if (round.surfaced.length > 0) throw brokenReply()
+          const wholeCallBeforeHalfCall = round.announced.length > 1
+          if (wholeCallBeforeHalfCall) throw brokenReply()
           round.message = 'lost'
+          continue
         }
 
         if (event['type'] === 'message_stop' && round.sawToolCall) {

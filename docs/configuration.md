@@ -87,6 +87,8 @@ Usage credits (formerly Extra Usage) are Anthropic's prepaid, pay-per-token over
 
 Unless you set `allowExtraUsage: true`, a request that usage credits are paying for, or would pay for because the plan limit is reached, is stopped with a non-retryable `QUOTA` error. The message names the plan's reset time when the CLI reports one. When the reset time is known and still in the future, new requests are refused until then. A weekly limit that belongs to one model family (Opus, Sonnet or Fable) refuses only that family.
 
+A connection that keeps breaking can delay the stop. Claude Code reports who paid only when a reply is complete. When a reply's stream breaks off, the bridge can end the attempt before that, and dsh runs the request again, up to five times by default. The first reply that arrives whole stops the turn. If none does, the turn ends with `SERVER` instead, and the next turn is not refused. Measured with every reply cut after its first words: 12 paid requests in one turn. See [how it works](how-it-works.md#a-request-dsh-runs-again).
+
 The refusal rests on the last state the bridge saw. A reset earlier than reported, or usage credits changed by hand, is not noticed until the reported reset passes or the plugin reloads. The refusal is held in memory per plugin instance.
 
 `allowExtraUsage: true` lets usage credits pay. It does not remove the stop when the plan limit is reached and usage credits are off or empty: there is nothing to pay with, so the request is stopped and nothing is billed.

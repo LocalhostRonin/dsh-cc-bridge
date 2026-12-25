@@ -54,7 +54,7 @@ Two programs retry before you see the error:
 
 So a failure that does not clear can take about 18 minutes and up to 66 requests before the turn fails. Cancelling the turn stops it. To fail sooner, set `CLAUDE_CODE_MAX_RETRIES` to a smaller number in the environment dsh runs in; Claude Code reads it.
 
-Only dsh runs a reply that broke off again, up to the same five times. If the turn still fails with that message, the last attempt was cut too: Claude's API may be overloaded, or a proxy, gateway or VPN may be closing long or quiet connections.
+A reply that broke off is asked for again by both programs too. Once part of the reply was streamed, Claude Code asks one more time in each of dsh's attempts, so a break that keeps coming back takes about 12 requests. Before any of it was streamed, Claude Code asks up to its own retry limit in each attempt. If the turn still fails with that message, the last attempt was cut too: Claude's API may be overloaded, or a proxy, gateway or VPN may be closing long or quiet connections, or refusing to stream.
 
 A request dsh runs again continues the same Claude Code session, and what you sent is not repeated in it. See [how it works](how-it-works.md#a-request-dsh-runs-again).
 

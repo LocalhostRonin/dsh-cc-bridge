@@ -1536,61 +1536,104 @@ test('a failed result after some text ends the turn with the error, and the text
  * A reply whose stream broke. Claude Code 2.1.354 ends such a message itself: it closes an open text block, leaves an open
  * tool call open, and sends message_stop with no message_delta before it, so no stop reason is ever stated. Then it asks
  * for the reply again, whole or streamed from the start, and reports success. The host has the first part by then and
- * keeps the first close of a block, so nothing said later can complete it. When the stream ended before any block, the CLI
- * may stream the reply again or bring it whole, and only a streamed one reaches the host. Read from the real CLI against a
- * stand-in API.
+ * keeps the first close of a block, so nothing said later can complete it. A stream that ends before its first event is not
+ * in the stream events at all: only the whole reply that follows is. A report of who pays comes just before a whole reply.
+ * Read from the real CLI against a stand-in API.
  */
 
 const breaksOff = (fake, events) => {
   for (const event of [messageStart({ input_tokens: 10, output_tokens: 1 }), ...events, { type: 'message_stop' }]) fake.push(event)
 }
-const saysWhole = (fake, events) => {
-  for (const event of [messageStart({ input_tokens: 10, output_tokens: 1 }), ...events, messageDelta({ output_tokens: 5 }), { type: 'message_stop' }]) fake.push(event)
+const saysWhole = (fake, text) => {
+  const [open, delta, close] = textBlock(text)
+  for (const event of [messageStart({ input_tokens: 10, output_tokens: 1 }), open, delta]) fake.push(event)
+  fake.pushAssistant(text)
+  for (const event of [close, messageDelta({ output_tokens: 5 }), { type: 'message_stop' }]) fake.push(event)
+}
+const comesWhole = fake => {
+  fake.pushUnstreamed({ type: 'text', text: 'FULL REPLY' }, 'end_turn')
+  fake.pushClean('FULL REPLY')
 }
 const halfCall = (id, index = 0) => toolBlock(id, index).slice(0, 2)
+const RECORDED_FAILURE = load('badmodel').map(line => line.message).find(message => message?.type === 'assistant')
 
-const BROKEN_REPLIES = {
-  'a reply that broke off in its text and came again whole, without streaming': fake => { breaksOff(fake, textBlock('HALF')); fake.pushAssistant('FULL REPLY') },
-  'a reply that broke off in its text and was streamed again from the start': fake => { breaksOff(fake, textBlock('HALF')); saysWhole(fake, textBlock('FULL REPLY')) },
-  'a reply that broke off in the arguments of a tool call': fake => { breaksOff(fake, halfCall('toolu_half')); fake.pushAssistant('FULL REPLY') },
-  'a reply that broke off before any of it was streamed and came again whole, without streaming': fake => { breaksOff(fake, []); fake.pushAssistant('FULL REPLY') },
-  'a reply that broke off in a second tool call, after a whole first one': fake => { breaksOff(fake, [...toolBlock('toolu_whole'), ...halfCall('toolu_half', 1)]) },
+const BREAKS = {
+  'in its text': fake => breaksOff(fake, textBlock('HALF')),
+  'in the arguments of a tool call': fake => breaksOff(fake, halfCall('toolu_half')),
+  'before its first block': fake => breaksOff(fake, []),
+  'before its first event': () => {},
 }
 
-for (const [what, say] of Object.entries(BROKEN_REPLIES)) {
-  test(`${what} is a failure the host retries, never a finished answer or a call to run`, async () => {
-    const failed = await runTurn(new ClaudeBridgeAdapter({}), fake => { say(fake); fake.pushClean('FULL REPLY') }, { tools: TOOLS })
+for (const [where, breakOff] of Object.entries(BREAKS)) {
+  test(`a reply that broke off ${where} and came again whole, without streaming, is a failure the host retries, never a finished answer or a call to run`, async () => {
+    const failed = await runTurn(new ClaudeBridgeAdapter({}), fake => { breakOff(fake); comesWhole(fake) }, { tools: TOOLS })
     assertFailed(failed, 'SERVER', /broke off/)
     assert.ok(RETRYABLE.includes(failed.error.code), `${failed.error.code} is not retried by default`)
   })
+
+  test(`a reply that broke off ${where} fails once the whole reply that follows calls a tool, whose result Claude Code would wait for without end`, async () => {
+    const { turn, round } = startTurn(new ClaudeBridgeAdapter({}), { tools: TOOLS })
+    breakOff(round.fake)
+    round.fake.pushUnstreamed({ type: 'tool_use', id: 'toolu_full', name: 'mcp__harness-tools__alpha', input: {} }, 'tool_use')
+    assertFailed({ round, ...(await within(turn)) }, 'SERVER', /broke off/)
+  })
+
+  test(`a reply that broke off ${where}, and that Claude Code then could not get at all, ends with the code of that failure`, async () => {
+    const failed = await runTurn(new ClaudeBridgeAdapter({}), fake => {
+      breakOff(fake)
+      fake.pushMessage(RECORDED_FAILURE)
+      fake.pushMessage(failedResult("You've hit your weekly limit · resets 3pm", 429))
+    }, { tools: TOOLS })
+    assertFailed(failed, QUOTA_EXCEEDED_CODE, /hit your weekly limit/)
+  })
 }
 
-test('a reply that broke off before any of it was streamed fails as soon as it comes again whole, without waiting for a result that a tool call in it would hold back', async () => {
+test('a reply that broke off in its text fails as soon as Claude Code streams it again, before it is written to its end once more than needed', async () => {
+  const { turn, round } = startTurn(new ClaudeBridgeAdapter({}), { tools: TOOLS })
+  breaksOff(round.fake, textBlock('HALF'))
+  round.fake.push(messageStart({ input_tokens: 10, output_tokens: 1 }))
+  const failed = { round, ...(await within(turn)) }
+  assertFailed(failed, 'SERVER', /broke off/)
+  assert.deepEqual(textsOf(failed.chunks), ['HALF'])
+})
+
+test('a report that usage credits pay for the whole reply that follows one that broke off stops the turn and the requests after it', async () => {
   const adapter = new ClaudeBridgeAdapter({})
-  const { turn, round } = startTurn(adapter, { tools: TOOLS })
-  breaksOff(round.fake, [])
-  round.fake.pushAssistant('LET ME LOOK')
-  assertFailed({ round, ...(await within(turn)) }, 'SERVER', /broke off/)
+  assertFailed(await runTurn(adapter, fake => {
+    breaksOff(fake, textBlock('HALF'))
+    fake.pushMessage(rateLimit(STOPPING_REPORTS(nowSeconds() + HOUR).billed))
+    comesWhole(fake)
+  }, { tools: TOOLS }), QUOTA_EXCEEDED_CODE, /usage credits/i)
+  const { error } = await refusal(adapter)
+  assert.equal(error?.code, QUOTA_EXCEEDED_CODE)
 })
 
-test('a reply that broke off before any of it was streamed, and then failed for good, ends with the code of that failure', async () => {
-  const apiError = load('badmodel').map(line => line.message).find(message => message?.type === 'assistant')
-  const failed = await runTurn(new ClaudeBridgeAdapter({}), fake => {
-    breaksOff(fake, [])
-    fake.pushMessage(apiError)
-    fake.pushMessage(failedResult("You've hit your weekly limit · resets 3pm", 429))
-  }, { tools: TOOLS })
-  assertFailed(failed, QUOTA_EXCEEDED_CODE, /hit your weekly limit/)
-})
-
-test('a reply that broke off before any of it was streamed, and was then streamed whole, reaches the host whole', async () => {
+test('a reply that broke off before its first block, and was then streamed whole, reaches the host whole', async () => {
   const turn = await runTurn(new ClaudeBridgeAdapter({}), fake => {
     breaksOff(fake, [])
-    saysWhole(fake, textBlock('FULL REPLY'))
+    saysWhole(fake, 'FULL REPLY')
     fake.pushClean('FULL REPLY')
   }, { tools: TOOLS })
   assertFinished(turn)
   assert.deepEqual(textsOf(turn.chunks), ['FULL REPLY'])
+})
+
+test('a reply that broke off before its first block, and was then streamed as a tool call, hands the host that call', async () => {
+  const recorded = load('tool').filter(line => line.kind === 'sdk').map(line => line.message)
+  const call = recorded.slice(recorded.findIndex(({ event }) => event?.type === 'message_start'), recorded.findIndex(({ event }) => event?.type === 'message_stop') + 1)
+  const { turn, round } = startTurn(new ClaudeBridgeAdapter({}), { tools: TOOLS })
+  breaksOff(round.fake, [])
+  for (const message of call) round.fake.pushMessage(message)
+  const { chunks, error } = await within(turn)
+  assert.equal(error, undefined, error?.message)
+  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } })
+})
+
+test('a reply that broke off in a second tool call, after a whole first one, fails at once, because Claude Code asks for nothing more and waits for the result of the first', async () => {
+  const { turn, round } = startTurn(new ClaudeBridgeAdapter({}), { tools: TOOLS })
+  breaksOff(round.fake, [...toolBlock('toolu_whole'), ...halfCall('toolu_half', 1)])
+  round.fake.pushMessage(RECORDED_FAILURE)
+  assertFailed({ round, ...(await within(turn)) }, 'SERVER', /broke off/)
 })
 
 test('a reply that broke off after a whole tool call still hands the host that call, which Claude Code is waiting on', async () => {
@@ -3964,7 +4007,7 @@ test('after a reply that broke off, the request the host runs again goes back to
   const { adapter } = loggedAdapter()
   const first = await answeredTurn(adapter)
   const history = [BRIEF, ask('one'), first.assistant, ask('three')]
-  const broken = await failedTurn(adapter, history, cleanResult('FULL REPLY'), { say: BROKEN_REPLIES['a reply that broke off in its text and came again whole, without streaming'] })
+  const broken = await failedTurn(adapter, history, cleanResult('FULL REPLY'), { say: fake => { breaksOff(fake, textBlock('HALF')); comesWhole(fake) } })
   assert.equal(broken.error?.code, 'SERVER')
 
   const retry = await cleanTurn(adapter, { messages: history }, cliSession(1), 'FULL REPLY')
