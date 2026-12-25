@@ -267,6 +267,12 @@ const judge = (message: unknown, allowExtraUsage: boolean, lastMessageStop?: unk
 
 const closedStream = (): LlmError => new LlmError('the CLI query was already closed', 'STREAM_CLOSED')
 
+const brokenReply = (): LlmError =>
+  new LlmError("The stream of Claude's reply broke off before the reply was complete", 'SERVER')
+
+const isWholeReply = (message: Record<string, unknown>): boolean =>
+  message['type'] === 'assistant' && message['error'] === undefined
+
 const TOOL_USE_FIELD_CONSEQUENCE = {
   id: 'its call cannot be paired with a result',
   name: 'the host cannot tell which tool to run',
@@ -589,9 +595,9 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         if (verdict.kind === 'refuse') {
           const { error, hold } = verdict.refusal
           if (hold !== undefined) this.holdUntil(hold.refusal, hold.resetMs, hold.family)
-          retried = isRetried(error.code)
           throw error
         }
+        if (round.message === 'lost' && (verdict.kind === 'result' || isWholeReply(message))) throw brokenReply()
         if (verdict.kind === 'result') {
           const { reason } = verdict
           outcome = reason ?? new LlmError('Claude Code ended without a completed response', 'UNKNOWN')
@@ -674,6 +680,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         }
 
         if (event['type'] === 'message_start') {
+          round.message = 'open'
           lastMessageStop = undefined
           const inner = event['message'] as Record<string, unknown> | undefined
           round.usage = usageFrom(inner?.['usage'] as Record<string, unknown> | undefined)
@@ -685,6 +692,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         }
 
         if (event['type'] === 'message_delta') {
+          round.message = 'ended'
           const delta = event['delta'] as Record<string, unknown> | undefined
           lastMessageStop = delta?.['stop_reason'] ?? lastMessageStop
           const raw = event['usage'] as Record<string, unknown> | undefined
@@ -699,6 +707,12 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
             }
           }
           continue
+        }
+
+        const onlyWholeCalls = round.sawToolCall && round.index === undefined
+        if (event['type'] === 'message_stop' && round.message === 'open' && !onlyWholeCalls) {
+          if (round.surfaced.length > 0) throw brokenReply()
+          round.message = 'lost'
         }
 
         if (event['type'] === 'message_stop' && round.sawToolCall) {
@@ -727,6 +741,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         }
       }
     } catch (error) {
+      retried = error instanceof LlmError && isRetried(error.code)
       if (session.holds(reading)) options.signal?.throwIfAborted()
       throw error
     } finally {

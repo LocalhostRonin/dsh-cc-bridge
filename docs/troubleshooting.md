@@ -43,6 +43,7 @@ An HTTP 429 from Claude's API comes back as `RATE_LIMIT`, and a 5xx or "overload
 
 - `Claude's API rate limited the request (HTTP 429)`
 - `Claude's API was overloaded or failing`, followed by the status when the CLI reported one
+- `The stream of Claude's reply broke off before the reply was complete`, also `SERVER`
 
 A plan limit is not one of these: it comes back as [`QUOTA`](#quota) and is not retried.
 
@@ -52,6 +53,8 @@ Two programs retry before you see the error:
 2. dsh then runs the whole request again for `RATE_LIMIT` and `SERVER`. Its default policy does so up to five times, waiting from half a second up to ten seconds in between. Each time Claude Code starts its own retries over.
 
 So a failure that does not clear can take about 18 minutes and up to 66 requests before the turn fails. Cancelling the turn stops it. To fail sooner, set `CLAUDE_CODE_MAX_RETRIES` to a smaller number in the environment dsh runs in; Claude Code reads it.
+
+Only dsh runs a reply that broke off again, up to the same five times. If the turn still fails with that message, the last attempt was cut too: Claude's API may be overloaded, or a proxy, gateway or VPN may be closing long or quiet connections.
 
 A request dsh runs again continues the same Claude Code session, and what you sent is not repeated in it. See [how it works](how-it-works.md#a-request-dsh-runs-again).
 

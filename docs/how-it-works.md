@@ -88,6 +88,11 @@ The records live in memory. Reloading the plugin or restarting dsh clears them, 
 
 dsh's retry policy runs a `RATE_LIMIT` or `SERVER` failure again, with the same history and sometimes more runtime context. By then the Claude Code session holds the failed request: its input, perhaps part of a reply, and an error. Resuming it as it is would give Claude the input twice.
 
+A reply whose stream breaks off is such a failure too. When that happens, Claude Code ends the message without a stop reason, asks for the reply again by itself, sometimes without streaming, and reports success. dsh may have the first part by then, and a block it has seen end cannot be reopened, so the second reply cannot replace it. The bridge therefore fails the attempt with `SERVER` as soon as a message ends that way, and dsh drops the part it was given. In two cases the reply goes on instead:
+
+- Nothing of the reply had been streamed yet, and Claude Code streams it again from the start. If it brings the reply whole instead, without streaming, the attempt fails like the others.
+- The break came after a whole tool call, with no other call left half-written. Claude Code goes on with that call, so dsh runs it.
+
 So after such a failure the bridge takes its record back to the last clean reply, and the next call resumes the CLI session at that reply (`--resume-session-at`). Nothing the session holds after it counts. The bridge sends what the history holds after it:
 
 - user entries as one message, as in any resume;
