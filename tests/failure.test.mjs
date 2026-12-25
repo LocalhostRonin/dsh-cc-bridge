@@ -99,6 +99,14 @@ const FINAL = [
   ['a spend limit that only its error code names, as a 429', failedResult("API Error: Server is temporarily limiting requests (not your usage limit) · This request would exceed your account's rate limit. Please try again later.", 429, { api_error_code: 'contract_spend_limit_reached' }), QUOTA_EXCEEDED_CODE, 429],
   ['a spend limit that only its error code names, as a 400', failedResult("API Error: 400 This request would exceed your account's rate limit. Please try again later.", 400, { api_error_code: 'enforced_spend_limit_reached' }), QUOTA_EXCEEDED_CODE, 400],
   ['a plan limit as 2.1.354 words it', failedResult("You've hit your 5-hour limit · resets 4:25am (UTC)", 429), QUOTA_EXCEEDED_CODE, 429],
+  ['a gateway group budget that is used up', failedResult("API Error: Server is temporarily limiting requests (not your usage limit) · This request exceeds your group's budget. Ask your organization's admins to raise it, or try again after it resets on January 1 at 00:00 UTC.", 429), QUOTA_EXCEEDED_CODE, 429],
+  // From Claude Code's error reference or its 2.1.354 binary; no probe produced these.
+  ["a team's shared budget", failedResult("You've hit your team's shared budget · ask your admin to raise it at https://claude.ai/admin-settings/usage", 429), QUOTA_EXCEEDED_CODE, 429],
+  ['usage credits that ran out during a response', failedResult('Usage credits ran out before the response was finished.', null), QUOTA_EXCEEDED_CODE, undefined],
+  ['the short credit balance wording', failedResult('Credit balance too low · Add funds: https://platform.claude.com/settings/billing', 400), QUOTA_EXCEEDED_CODE, 400],
+  ['usage paused for the organization', failedResult('Usage is paused for your organization. For help, please contact support.', 429), QUOTA_EXCEEDED_CODE, 429],
+  ["an organization's usage credit cap", failedResult("Your organization's usage credit cap is reached for this period. Contact your admin to raise it.", 429), QUOTA_EXCEEDED_CODE, 429],
+  ['a group usage limit of nothing', failedResult("Your group's usage limit is set to $0", 429), QUOTA_EXCEEDED_CODE, 429],
 ]
 
 const CLASSES = [...TRANSIENT, ...FINAL]
