@@ -89,14 +89,14 @@ Unless you set `allowExtraUsage: true`, a request that usage credits are paying 
 
 A connection that keeps breaking can delay the stop, or keep it from coming. Claude Code reports who paid only at the end of a reply, so a reply that breaks off can go unreported. When Claude Code streams it again after dsh was given part of it, the bridge ends the attempt without reading that second reply either. Paid requests can then go on: Claude Code asks again by itself, dsh runs a failed request again, and a turn can go on with a tool call that came whole before the break. The stop comes once a report reaches the bridge. If none does before the turn ends, the next turn is not refused.
 
-These requests add up, and a turn with many tool rounds has no fixed limit. Examples measured against a stand-in API, with the default retries and credits paying throughout:
+These requests add up, and a turn with many tool rounds has no fixed limit. Examples measured against a stand-in API, with the connection dropped at each break, the default retries, and credits paying throughout:
 
 | What kept breaking | Paid requests |
 |---|---|
 | Every reply, or every second one starting with the first, after its first words | 12 in each turn, no stop |
 | Every stream before any output, while a request without streaming is answered | 12, the last of which brought the stop |
 | Five streams before any output, then two after their first words, over and over | 42 in one turn, no stop |
-| In turn, one reply after a whole tool call and two after their first words, over 15 tool rounds | 43 in one turn, no stop |
+| In turn, one reply after a whole tool call and two after their first words | 43 up to the 15th tool call, no stop, and the turn still going |
 
 See [how it works](how-it-works.md#a-request-dsh-runs-again) for what follows a break.
 
