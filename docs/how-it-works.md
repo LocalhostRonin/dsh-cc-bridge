@@ -93,7 +93,9 @@ So after such a failure the bridge takes its record back to the last clean reply
 - user entries as one message, as in any resume;
 - if a tool round ran since then, its calls and results too, restated in a `<conversation>` block, because the session no longer counts them. The tools are not run again.
 
-A reply whose stream breaks off is such a failure too. Claude Code then ends the message without a stop reason, asks for the reply again by itself, sometimes without streaming, and reports success. dsh may have the first part by then, and a block it has seen end cannot be reopened, so the second reply cannot replace it. The bridge fails the attempt with `SERVER`, and dsh drops the part it was given. A reply that arrives without any of it having been streamed fails the same way.
+The log shows `mode=resume reason=rewind`. With no clean reply yet, as on the first call of a session, the record is dropped and the next call is fresh. So it is after any other failure, and after an abort.
+
+A reply whose stream breaks off is such a failure too. Claude Code then ends the message without a stop reason, asks for the reply again by itself, sometimes without streaming, and reports success. dsh may have the first part by then, and a block it has seen end cannot be reopened, so the second reply cannot replace it. The bridge fails the attempt with `SERVER`, and dsh drops the part it was given. A reply that arrives without streaming, whole or in part, fails the same way.
 
 When the attempt fails depends on what Claude Code does next. If it streams the reply again, the attempt fails as soon as that starts, so the reply is not written to its end only to be dropped. If it asks without streaming, the bridge reads on until the answer is there, because Claude Code may report a refusal instead, or that usage credits (formerly Extra Usage) are paying. The attempt then ends with that failure's own code. If the break came inside one tool call after another was whole, Claude Code asks for nothing and waits for a tool result, so the attempt fails at once.
 
@@ -101,8 +103,6 @@ In two cases the attempt goes on instead:
 
 - Nothing of the reply had been streamed yet, and Claude Code streams it again from the start.
 - The break came after a whole tool call, with no other call left half-written. Claude Code goes on with that call, so dsh runs it.
-
-The log shows `mode=resume reason=rewind`. With no clean reply yet, as on the first call of a session, the record is dropped and the next call is fresh. So it is after any other failure, and after an abort.
 
 ### Reading the log
 

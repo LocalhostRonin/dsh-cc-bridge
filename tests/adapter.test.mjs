@@ -1608,6 +1608,31 @@ test('a report that usage credits pay for the whole reply that follows one that 
   assert.equal(error?.code, QUOTA_EXCEEDED_CODE)
 })
 
+test('a reply that broke off before its first block, and came again without streaming only up to the output limit, fails as soon as Claude Code streams the rest, never a finished answer that holds only the rest', async () => {
+  const { turn, round } = startTurn(new ClaudeBridgeAdapter({}), { tools: TOOLS })
+  breaksOff(round.fake, [])
+  round.fake.pushUnstreamed({ type: 'text', text: 'PART ONE' }, 'max_tokens')
+  round.fake.push(messageStart({ input_tokens: 10, output_tokens: 1 }))
+  assertFailed({ round, ...(await within(turn)) }, 'SERVER', /broke off/)
+})
+
+test('a reply cut at the output limit, whose rest broke off before its first event and came without streaming, is a failure the host retries, never a finished answer that holds only the first part', async () => {
+  const failed = await runTurn(new ClaudeBridgeAdapter({}), fake => {
+    for (const event of [messageStart({ input_tokens: 10, output_tokens: 1 }), ...textBlock('PART ONE'), messageDelta({ output_tokens: 5 }, 'max_tokens'), { type: 'message_stop' }]) fake.push(event)
+    fake.pushUnstreamed({ type: 'text', text: ' PART TWO' }, 'end_turn')
+    fake.pushClean(' PART TWO')
+  }, { tools: TOOLS })
+  assertFailed(failed, 'SERVER', /broke off/)
+})
+
+test('a reply after a tool result that broke off before its first event and came without streaming is a failure the host retries, never an empty answer', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_A'])
+  const resumed = collect(adapter.stream(baseOptions({ tools: parked.tools, messages: [...parked.history, answer('toolu_A', 'file contents')] })))
+  comesWhole(parked.round.fake)
+  assertFailed({ ...(await within(resumed)), round: parked.round }, 'SERVER', /broke off/)
+})
+
 test('a reply that broke off before its first block, and was then streamed whole, reaches the host whole', async () => {
   const turn = await runTurn(new ClaudeBridgeAdapter({}), fake => {
     breaksOff(fake, [])
@@ -1641,6 +1666,18 @@ test('a reply that broke off after a whole tool call still hands the host that c
   assert.equal(turn.error, undefined)
   assert.deepEqual(turn.chunks.filter(chunk => chunk.type === 'block-end').map(chunk => chunk.block.id), ['toolu_whole'])
   assert.deepEqual(turn.chunks.at(-1), { type: 'finish', reason: { kind: 'tool-calls' } })
+})
+
+test('the error text Claude Code adds after a reply that broke off behind a whole tool call does not fail the reply to the result of that call', async () => {
+  const adapter = new ClaudeBridgeAdapter({})
+  const parked = await parkRound(adapter, ['toolu_whole'])
+  const resumed = collect(adapter.stream(baseOptions({ tools: parked.tools, messages: [...parked.history, answer('toolu_whole', 'file contents')] })))
+  parked.round.fake.pushMessage(RECORDED_FAILURE)
+  saysWhole(parked.round.fake, 'FULL REPLY')
+  parked.round.fake.pushClean('FULL REPLY')
+  const { chunks, error } = await within(resumed)
+  assert.equal(error, undefined, error?.message)
+  assert.deepEqual(textsOf(chunks), ['FULL REPLY'])
 })
 
 test('a failed result ends a resumed tool round too, and the parked child is closed', async () => {

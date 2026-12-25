@@ -87,7 +87,18 @@ Usage credits (formerly Extra Usage) are Anthropic's prepaid, pay-per-token over
 
 Unless you set `allowExtraUsage: true`, a request that usage credits are paying for, or would pay for because the plan limit is reached, is stopped with a non-retryable `QUOTA` error. The message names the plan's reset time when the CLI reports one. When the reset time is known and still in the future, new requests are refused until then. A weekly limit that belongs to one model family (Opus, Sonnet or Fable) refuses only that family.
 
-A connection that keeps breaking can delay the stop. Claude Code reports who paid only when a reply is complete. When a reply's stream breaks off, the bridge can end the attempt before that, and dsh runs the request again, up to five times by default. The first reply that arrives whole stops the turn. If none does, the turn ends with `SERVER` instead, and the next turn is not refused. Measured with every reply cut after its first words: 12 paid requests in one turn. See [how it works](how-it-works.md#a-request-dsh-runs-again).
+A connection that keeps breaking can delay the stop, or keep it from coming. Claude Code reports who paid only at the end of a reply, so a reply that breaks off can go unreported. When Claude Code streams it again after dsh was given part of it, the bridge ends the attempt without reading that second reply either. Paid requests can then go on: Claude Code asks again by itself, dsh runs a failed request again, and a turn can go on with a tool call that came whole before the break. The stop comes once a report reaches the bridge. If none does before the turn ends, the next turn is not refused.
+
+These requests add up, and a turn with many tool rounds has no fixed limit. Examples measured against a stand-in API, with the default retries and credits paying throughout:
+
+| What kept breaking | Paid requests |
+|---|---|
+| Every reply, or every second one starting with the first, after its first words | 12 in each turn, no stop |
+| Every stream before any output, while a request without streaming is answered | 12, the last of which brought the stop |
+| Five streams before any output, then two after their first words, over and over | 42 in one turn, no stop |
+| In turn, one reply after a whole tool call and two after their first words, over 15 tool rounds | 43 in one turn, no stop |
+
+See [how it works](how-it-works.md#a-request-dsh-runs-again) for what follows a break.
 
 The refusal rests on the last state the bridge saw. A reset earlier than reported, or usage credits changed by hand, is not noticed until the reported reset passes or the plugin reloads. The refusal is held in memory per plugin instance.
 

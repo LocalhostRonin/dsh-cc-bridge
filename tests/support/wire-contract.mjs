@@ -48,6 +48,7 @@ export const FIELDS_READ = [
   { read: 'uuid of an assistant message', source: 'sdk', carries: message => message.type === 'assistant', path: ['uuid'], kind: 'string' },
   { read: 'content of an assistant message', source: 'sdk', carries: message => message.type === 'assistant', path: ['message', 'content'], kind: 'array' },
   { read: 'non-null stop reason of an assistant message', source: 'sdk', carries: message => message.type === 'assistant' && message.message.stop_reason != null, path: ['message', 'stop_reason'], kind: 'string' },
+  { read: 'error of an assistant message that reports one', source: 'sdk', carries: message => message.type === 'assistant' && message.error !== undefined, path: ['error'], kind: 'string' },
   { read: 'is_error of a result', source: 'sdk', carries: message => message.type === 'result', path: ['is_error'], kind: 'boolean' },
   { read: 'result text of a result', source: 'sdk', carries: message => message.type === 'result', path: ['result'], kind: 'string' },
   { read: 'terminal_reason of a result', source: 'sdk', carries: message => message.type === 'result', path: ['terminal_reason'], kind: 'string' },

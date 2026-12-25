@@ -26,7 +26,7 @@ export declare class Round {
     } | undefined;
     parts: string[];
     sawToolCall: boolean;
-    message: 'open' | 'ended' | 'lost' | undefined;
+    message: 'open' | 'ended' | 'broken' | 'unstreamed' | undefined;
     announced: string[];
     surfaced: StreamChunk[];
     surface(chunk: StreamChunk): StreamChunk;

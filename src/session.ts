@@ -96,7 +96,7 @@ export class Round {
   call: { id: string; name: string } | undefined
   parts: string[] = []
   sawToolCall = false
-  message: 'open' | 'ended' | 'lost' | undefined
+  message: 'open' | 'ended' | 'broken' | 'unstreamed' | undefined
   announced: string[] = []
   surfaced: StreamChunk[] = []
 

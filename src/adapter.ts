@@ -274,7 +274,7 @@ const assistantMessage = (message: Record<string, unknown>): Record<string, unkn
   message['type'] === 'assistant' ? message['message'] as Record<string, unknown> | undefined : undefined
 
 const cameUnstreamed = (message: Record<string, unknown>): boolean =>
-  typeof assistantMessage(message)?.['stop_reason'] === 'string'
+  message['error'] === undefined && typeof assistantMessage(message)?.['stop_reason'] === 'string'
 
 const callsTool = (message: Record<string, unknown>): boolean => {
   const content = assistantMessage(message)?.['content']
@@ -605,8 +605,9 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
           if (hold !== undefined) this.holdUntil(hold.refusal, hold.resetMs, hold.family)
           throw error
         }
-        if (round.message !== 'ended' && cameUnstreamed(message)) round.message = 'lost'
-        if (round.message === 'lost' && (verdict.kind === 'result' || callsTool(message))) throw brokenReply()
+        if (cameUnstreamed(message)) round.message = 'unstreamed'
+        const lost = round.message === 'broken' || round.message === 'unstreamed'
+        if (lost && (verdict.kind === 'result' || callsTool(message))) throw brokenReply()
         if (verdict.kind === 'result') {
           const { reason } = verdict
           outcome = reason ?? new LlmError('Claude Code ended without a completed response', 'UNKNOWN')
@@ -689,7 +690,8 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         }
 
         if (event['type'] === 'message_start') {
-          if (round.message === 'lost' && round.surfaced.length > 0) throw brokenReply()
+          const brokenUnseen = round.message === 'broken' && round.surfaced.length === 0
+          if (lost && !brokenUnseen) throw brokenReply()
           round.message = 'open'
           lastMessageStop = undefined
           const inner = event['message'] as Record<string, unknown> | undefined
@@ -723,7 +725,7 @@ export class ClaudeBridgeAdapter extends LlmAdapter {
         if (event['type'] === 'message_stop' && round.message === 'open' && !onlyWholeCalls) {
           const wholeCallBeforeHalfCall = round.announced.length > 1
           if (wholeCallBeforeHalfCall) throw brokenReply()
-          round.message = 'lost'
+          round.message = 'broken'
           continue
         }
 
