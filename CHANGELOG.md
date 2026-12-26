@@ -4,15 +4,18 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## Unreleased
 
+## 0.3.3 - 2026-12-26
+
 ### Added
 
 - dsh 0.3.0-rc.4 and 0.3.0-rc.5 passed the live compatibility test on Claude Haiku 5.5, and CI also runs lint, check, build and the tests against their dsh-llm. The bridge needed no change to run on them.
 
 ### Changed
 
-- Failures from Claude's API now carry the codes dsh's own provider uses: `RATE_LIMIT` for HTTP 429, `SERVER` for a 5xx or an overload, and `INVALID_REQUEST` for HTTP 400. A 5xx and a 400 were `UNKNOWN`, and a temporary 429 was `QUOTA`. Usage and credit limits stay `QUOTA` and are not retried, and so does a usage tier's spend cap, which Anthropic reports as a 429. A spend limit you set yourself, which Anthropic reports as a 400, was `UNKNOWN` and is now `QUOTA`, as is a refusal whose error code says a spend limit is reached or credits are required.
+- Failures from Claude's API now carry the codes dsh's own provider uses: `RATE_LIMIT` for HTTP 429, `SERVER` for a 5xx or an overload, and `INVALID_REQUEST` for HTTP 400. A 5xx and a 400 were `UNKNOWN`, and a temporary 429 was `QUOTA`. Usage and credit limits stay `QUOTA` and are not retried, and so does a usage tier's spend cap, which Anthropic reports as a 429. A spend limit you set yourself, which Anthropic reports as a 400, was `UNKNOWN` and is now `QUOTA`, as is a refusal whose error code says a spend limit is reached or credits are required. So is a refusal that says credits or a budget ran out in words the bridge did not know before, such as a Claude apps gateway's group budget or `Usage credits required for 1M context`, which 0.3.2 reported as `UNKNOWN`.
 - dsh's default policy now runs a `RATE_LIMIT` or `SERVER` failure again, up to five times. Claude Code already retries such a request ten times by itself, so a failure that does not clear can take about 18 minutes and up to 66 requests before the turn fails, where it took about three minutes and 11. Set `CLAUDE_CODE_MAX_RETRIES` in dsh's environment to fail sooner.
 - A request dsh runs again continues the same Claude Code session from its last clean reply, so your message is not in it twice and the tools are not run again.
+- While usage credits are paying and the connection keeps dropping, the stop for paid requests can come late or not at all, because Claude Code reports who paid only at the end of a reply. A reply that breaks off is now run again, so paid requests can add up. `docs/configuration.md` gives the counts measured.
 
 ### Fixed
 
